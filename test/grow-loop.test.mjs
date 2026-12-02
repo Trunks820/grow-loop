@@ -33,7 +33,7 @@ import {
 } from '../src/router.mjs';
 import { ALLOWED_GATE_REASONS, checkApprovalEnvelope } from '../src/gate.mjs';
 import { addLesson } from '../src/lessons.mjs';
-import { buildTaskPrompt, parseBlockedParts, parseImplementBlockedReason, taskBriefWarnings } from '../src/task-builder.mjs';
+import { buildTaskPrompt, parseBlockedParts, parseCompletionNote, parseImplementBlockedReason, taskBriefWarnings } from '../src/task-builder.mjs';
 import { buildRedactor } from '../src/redact.mjs';
 import { generateEvidencePack } from '../src/evidence.mjs';
 import { classifyInfraError, resolveExecutable } from '../src/adapters/base.mjs';
@@ -1393,7 +1393,8 @@ test('running Codex dispatch keeps its task and route while final markdown produ
     }
     const run = JSON.parse((await running).stdout);
     assert.equal(run.transition.outcome, 'ready_for_verify');
-    assert.equal(run.warnings.length, 3);
+    assert.equal(run.warnings.length, 4);
+    assert.ok(run.warnings.includes('执行者的完成说明缺：原因、怎么解决的、怎么验证的。'));
     const task = fs.readFileSync(path.join(run.run_dir, 'task.md'), 'utf8');
     assert.match(task, /REPAIR \(tier1 attempt 1\)/);
     assert.match(task, /`## 超范围没改`.*`- 位置：说明`/);
@@ -1487,6 +1488,45 @@ test('an unfinished report keeps where the executor is stuck and what a person h
     const body = cli('status', '--format', 'shell').question.body;
     assert.ok(body.includes('- 需要人做什么：给一个能连的测试地址'));
     assert.ok(!body.includes('执行者没写「需要人做什么」'));
+  } finally {
+    fs.rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
+test('completion notes reach the review brief and the evidence pack next to the loop verification', () => {
+  assert.deepEqual(parseCompletionNote('# 进度\n## 原因\n旧版不查验收。\n\n## 怎么解决的：\n- 加了检查\n## 怎么验证的\n无\n## 超范围没改\n- a：b'), {
+    note: { reason: '旧版不查验收。', solution: '- 加了检查' }, missing: ['怎么验证的']
+  });
+  assert.deepEqual(parseCompletionNote(null), { note: {}, missing: ['原因', '怎么解决的', '怎么验证的'] });
+
+  const { repoDir, ctx } = setupCtx([{ id: 'A', title: '补检查', scope_files: ['src/a.mjs'] }], {
+    redaction: { extra_patterns: ['fixture-private-marker'] }
+  });
+  const cli = (...args) => runCli(args, repoDir);
+  const fail = (...args) => runCliFailure(args, repoDir);
+  const noteFile = path.join(repoDir, 'final.md');
+  try {
+    fs.writeFileSync(noteFile, '## 原因\n旧版不查 fixture-private-marker 的验收。\n\n## 怎么解决的\n开工前加一道检查。\n', 'utf8');
+    cli('next');
+    assert.match(fail('record', 'implement', '--blocked', '缺数据', '--note-file', noteFile).stderr, /--note-file only with --passed/);
+    assert.match(fail('record', 'implement', '--passed', '--note-file', path.join(repoDir, 'missing.md')).stderr, /readable Markdown/);
+    const done = cli('record', 'implement', '--passed', '--summary', '已补检查', '--note-file', noteFile);
+    assert.equal(done.outcome, 'ready_for_verify');
+    assert.deepEqual(done.warnings, ['执行者的完成说明缺：怎么验证的。']);
+    assert.deepEqual(readJsonSafe(ctx.paths.statePath).packs.A.completion_note, {
+      reason: '旧版不查 [REDACTED:INTERNAL] 的验收。', solution: '开工前加一道检查。', missing: ['怎么验证的']
+    });
+    const completed = readEvents(ctx.paths.eventsPath).find(({ type }) => type === 'implement_completed');
+    assert.equal(completed.completion_note.solution, '开工前加一道检查。');
+
+    cli('record', 'verify', '--passed', '--allow-self-report', '--command', 'npm test', '--summary', '全过');
+    const review = fs.readFileSync(path.join(cli('dispatch', '--dry-run').run_dir, 'task.md'), 'utf8');
+    assert.match(review, /## 执行者的完成说明\n### 原因\n```text\n旧版不查 \[REDACTED:INTERNAL\] 的验收。\n```/);
+    assert.match(review, /### 怎么验证的\n执行者没写。/);
+    assert.match(review, /## loop 自己跑的验证\n- 结果：通过（自报）\n- 命令：`npm test`/);
+
+    const evidence = fs.readFileSync(cli('evidence').path, 'utf8');
+    assert.match(evidence, /### 7\. 每包完成说明\n\n#### A · 补检查\n\n- 原因：旧版不查 \[REDACTED:INTERNAL\] 的验收。\n- 怎么解决的：开工前加一道检查。\n- 怎么验证的：执行者没写\n- loop 验证：PASS · 自报 · `npm test`/);
   } finally {
     fs.rmSync(repoDir, { recursive: true, force: true });
   }

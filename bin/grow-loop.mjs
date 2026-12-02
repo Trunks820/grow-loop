@@ -46,7 +46,7 @@ import {
 import { EXECUTABLE_NOT_FOUND } from '../src/adapters/base.mjs';
 import { getAdapter } from '../src/adapters/index.mjs';
 import { probeAllInstances, probeDispatchVersion } from '../src/probe.mjs';
-import { buildTaskPrompt, isScopeDirectory, parseImplementBlockedReason, parseOutOfScopeItems, taskBriefWarnings } from '../src/task-builder.mjs';
+import { buildTaskPrompt, isScopeDirectory, parseCompletionNote, parseImplementBlockedReason, parseOutOfScopeItems, taskBriefWarnings } from '../src/task-builder.mjs';
 import { addLesson, loadLessons, updateLesson } from '../src/lessons.mjs';
 import { generateEvidencePack } from '../src/evidence.mjs';
 import { buildRedactor } from '../src/redact.mjs';
@@ -118,7 +118,7 @@ Usage:
   grow-loop dispatch  [--repo <dir>] [--state-dir <dir>] [--stage implement|review] [--dry-run] [--resume [<session-id>]] [--task-file <path>]
   grow-loop verify    [--repo <dir>] [--state-dir <dir>] [--pack <id>] [--timeout <sec>] [--mark-env "<reason>" | --record-baseline]
   grow-loop record    <implement|verify|review|commit|external|lesson> [flags]
-  grow-loop record implement (--passed | --blocked "<reason>") [--executor-tool <tool>] [--executor-model <model>] [--executor-effort <effort>]
+  grow-loop record implement (--passed [--note-file <final.md>] | --blocked "<reason>") [--executor-tool <tool>] [--executor-model <model>] [--executor-effort <effort>]
   grow-loop record review --report <report.md> [--reviewer <instance>] [--executor-tool <tool>] [--executor-model <model>] [--executor-effort <effort>]
   grow-loop record external --pack <ID> --note "<what was completed outside the loop>"
   grow-loop record lesson --summary "<text>" [--pack <ID>] [--rule "<text>"] [--scope global|tags] [--tags a,b]
@@ -822,8 +822,10 @@ async function cmdDispatch(flags) {
           const passed = result.status === 'completed';
           const blockedReason = passed && result.exit_code === 0 && !result.infra_error && markdown !== null
             ? parseImplementBlockedReason(markdown) : null;
+          const completionNote = passed && !blockedReason && !result.infra_error ? parseCompletionNote(markdown) : null;
+          if (completionNote?.missing.length) warnings.push(completionWarning(completionNote));
           transition = recordImplementOutcome(ctx, {
-            packId, passed: passed && !blockedReason, blockedReason, infraError: result.infra_error || null,
+            packId, passed: passed && !blockedReason, blockedReason, completionNote, infraError: result.infra_error || null,
             sessionId: startedSessionId || result.session_id || resumeSessionId, runId, dispatch, executor,
             summary: result.summary ?? (result.infra_error
               ? `Adapter ${instanceId} hit ${result.infra_error}` : `Adapter ${instanceId} exited with code ${result.exit_code}`)
@@ -854,6 +856,10 @@ async function cmdDispatch(flags) {
 
   outJson({ run_id: runId, run_dir: runDir, result, transition, warnings, ...gitCheck,
     ...(transition?.question && { question: transition.question }) });
+}
+
+function completionWarning({ missing }) {
+  return `执行者的完成说明缺：${missing.join('、')}。`;
 }
 
 function readFinalReply(finalMd) {
@@ -910,9 +916,18 @@ function cmdRecord(sub, flags) {
     if ('blocked' in flags && 'passed' in flags) {
       throw new Error('Use either --blocked "<reason>" or --passed.');
     }
+    const passed = Boolean(flags.passed) && !flags.failed && !flags['infra-error'];
+    let completionNote = null;
+    if (flags['note-file'] !== undefined) {
+      if (!passed) throw new Error('Use --note-file only with --passed.');
+      const markdown = readFinalReply(path.resolve(requireText(flags['note-file'], 'note-file')));
+      if (markdown === null) throw new Error('--note-file must point to a readable Markdown file.');
+      completionNote = parseCompletionNote(markdown);
+    }
     const res = recordImplementOutcome(ctx, {
       packId,
-      passed: Boolean(flags.passed) && !flags.failed && !flags['infra-error'],
+      passed,
+      completionNote,
       blockedReason: flags.blocked === undefined ? null : requireText(flags.blocked, 'blocked'),
       infraError: flags['infra-error'] || null,
       sessionId: flags['session-id'] || null,
@@ -921,7 +936,7 @@ function cmdRecord(sub, flags) {
       summary: flags.summary || '',
       rule: flags.rule || ''
     });
-    outJson(res);
+    outJson(completionNote?.missing.length ? { ...res, warnings: [completionWarning(completionNote)] } : res);
     return;
   }
 

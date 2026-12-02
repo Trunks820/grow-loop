@@ -15,6 +15,7 @@ const briefFields = {
 };
 
 const emptyReport = /^(?:无|没有|暂无)[。.!！]?$/;
+export const completionSections = { reason: '原因', solution: '怎么解决的', verification: '怎么验证的' };
 
 function textItems(value) {
   return Array.isArray(value) ? value.filter((item) => typeof item === 'string' && item.trim()) : [];
@@ -137,6 +138,23 @@ export function parseImplementBlockedReason(markdown) {
 }
 
 /**
+ * Read the three sections a finished implementation reply ends with. Each section keeps its text,
+ * and `missing` lists the headings that are absent, empty or written as 无.
+ */
+export function parseCompletionNote(markdown) {
+  const note = {};
+  const missing = [];
+  for (const [key, heading] of Object.entries(completionSections)) {
+    const section = typeof markdown === 'string'
+      ? reportSection(markdown, (text) => text.replace(/\s*[:：]\s*$/, '') === heading) : null;
+    const text = (section?.entries ?? []).map(({ line }) => line.trim()).filter(Boolean).join('\n');
+    if (text && !emptyReport.test(reportItemText(text))) note[key] = text;
+    else missing.push(heading);
+  }
+  return { note, missing };
+}
+
+/**
  * Read the two fixed lines of a `## 没做完` reason: where the executor is stuck and what a person
  * has to do. A line written as 无 counts as missing.
  */
@@ -190,6 +208,30 @@ function addDecisions(lines, packDef, pack) {
     addVerbatim(lines, decision);
   }
   if (!decisions.length && !gateDecisions.length) lines.push('暂无决定记录。', '');
+}
+
+function addCompletionCheck(lines, pack) {
+  lines.push('## 执行者的完成说明');
+  const note = pack.completion_note;
+  if (!note) {
+    lines.push('没有记录。', '');
+  } else {
+    for (const [key, heading] of Object.entries(completionSections)) {
+      lines.push(`### ${heading}`);
+      if (note[key]) addVerbatim(lines, note[key]);
+      else lines.push('执行者没写。', '');
+    }
+  }
+  lines.push('## loop 自己跑的验证');
+  const verify = pack.last_verify;
+  if (verify) {
+    lines.push(`- 结果：${verify.passed ? '通过' : '没通过'}（${verify.source === 'cli' ? 'loop 实跑' : '自报'}）`);
+    lines.push(`- 命令：${verify.command ? `\`${verify.command}\`` : '无记录'}`);
+    lines.push(`- 摘要：${verify.summary || '无记录'}`);
+  } else {
+    lines.push('没有记录。');
+  }
+  lines.push('', '核对执行者写的「怎么验证的」和 loop 实跑的结果是否对得上。说跑过、但 loop 没跑或结果不同的，按严重程度报告。', '');
 }
 
 function addArtifactDirectory(lines, stateDir, packId) {
@@ -252,6 +294,7 @@ export function buildTaskPrompt(ctx, { pack, packDef, stage, runDir }) {
       ? '在本轮收尾范围内逐条核对下列旧行为，报告修复新引入且达到本包阻断级别的回归。'
       : '逐条核对下列旧行为，未保住的按严重程度报告。');
     addDecisions(lines, packDef, pack);
+    addCompletionCheck(lines, pack);
     addArtifactDirectory(lines, stateDir, pack.id);
 
     addReviewFindings(lines, 'Prior Round Blocking Findings to Verify Closed', pack.pending_blocking_findings);
@@ -401,6 +444,7 @@ export function buildTaskPrompt(ctx, { pack, packDef, stage, runDir }) {
       '- 卡在哪：具体到文件、命令或缺的信息',
       '- 需要人做什么：写成人能直接照做的动作，比如把某个文件加进范围、提供某项配置、在两个做法里选一个',
       '完成目标时省略该节。');
+    lines.push('', '完成目标时，在最终回复末尾固定写三节：`## 原因`（为什么要改，修问题就写根因）、`## 怎么解决的`（改了哪些地方、为什么这么改）、`## 怎么验证的`（跑了哪些命令、看到什么结果，没跑的写没跑）。写了「没做完」时省略这三节。');
   }
 
   const lessons = selectLessonsForPack(stateDir, packDef);

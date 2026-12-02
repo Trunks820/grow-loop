@@ -523,6 +523,17 @@ function stateFor(ctx) {
   return ctx.state;
 }
 
+// Keep the executor's completion sections bounded and redacted; `missing` names absent headings.
+function completionRecord(config, completion) {
+  if (!completion) return null;
+  const redactor = buildRedactor(config?.redaction?.extra_patterns || []);
+  const record = Object.fromEntries(Object.entries(completion.note).map(([key, text]) => {
+    const chars = [...redactor.redactString(text)];
+    return [key, chars.length > 1500 ? `${chars.slice(0, 1500).join('').trimEnd()}…` : chars.join('')];
+  }));
+  return { ...record, missing: [...completion.missing] };
+}
+
 function getWritablePack(ctx, packId) {
   const { state, manifest } = ctx;
   const pack = state.packs[packId || state.active_pack_id];
@@ -684,6 +695,9 @@ export function recordImplementOutcome(ctx, payload) {
 
   if (payload.passed) {
     const scan = scanOutOfScopeChanges(ctx, pack, getPackDef(ctx.manifest, pack.id));
+    const completion = completionRecord(config, payload.completionNote);
+    if (completion) pack.completion_note = completion;
+    else delete pack.completion_note;
     appendEvent(stateDir, config, {
       type: 'implement_completed',
       pack_id: pack.id,
@@ -692,7 +706,8 @@ export function recordImplementOutcome(ctx, payload) {
       session_id: payload.sessionId || (canResume ? pack.last_session_id : null),
       run_id: pack.last_run_id,
       ...executor,
-      summary: payload.summary || 'Implementation completed'
+      summary: payload.summary || 'Implementation completed',
+      ...(completion && { completion_note: completion })
     });
     if (scan.files?.length) return outOfScopeOutcome(ctx, pack, 'VERIFY', scan);
     pack.status = 'VERIFY';

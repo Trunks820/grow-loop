@@ -74,4 +74,4 @@ grow-loop record lesson --summary "Seed data missing in the staging fixture"
 
 ## 7. Evidence
 
-`grow-loop evidence` writes a redacted `evidence.md` in the state directory. The summary table shows each package's final implementer, commit, repair and review rounds, and status. Further sections trace lessons, closing reviews and tech debt, human gates, dispatches and infrastructure failures, verification results, and per-package rounds, elapsed time, and token use. Check that `scanHits` is empty before sharing it.
+`grow-loop evidence` writes a redacted `evidence.md` in the state directory. The summary table shows each package's final implementer, commit, repair and review rounds, and status. Further sections trace lessons, closing reviews and tech debt, human gates, dispatches and infrastructure failures, verification results, and per-package rounds, elapsed time, and token use. A per-package section puts each executor's completion notes (原因, 怎么解决的, 怎么验证的) next to the loop's last verification of that package, so a claimed check can be compared with what the loop ran. Check that `scanHits` is empty before sharing it.

@@ -75,7 +75,7 @@ grow-loop dispatch --stage implement --dry-run
 grow-loop dispatch --stage implement
 ```
 
-Check the dry-run brief before dispatching. After an interruption, check `grow-loop status` and dispatch again with `--resume`. With `self`, do the work and run `grow-loop record implement` with `--passed --summary "<summary>"`, `--failed --summary "<reason>"`, `--blocked "<reason>"`, or `--infra-error <code>`.
+Check the dry-run brief before dispatching. After an interruption, check `grow-loop status` and dispatch again with `--resume`. With `self`, do the work, write the three completion sections (`## 原因`, `## 怎么解决的`, `## 怎么验证的`) to a file, and run `grow-loop record implement` with `--passed --summary "<summary>" --note-file <file>`, `--failed --summary "<reason>"`, `--blocked "<reason>"`, or `--infra-error <code>`.
 
 Gates after implementation:
 
