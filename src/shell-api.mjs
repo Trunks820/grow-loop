@@ -160,6 +160,7 @@ function gateQuestion(ctx, pack) {
   if (gate.reason === 'INFRA_BLOCKED' && gate.summary) body.push('', gate.summary);
   if (gate.reason === 'EXECUTOR_BLOCKED') {
     body.push('', gate.summary);
+    if (!gate.human_action) body.push('', '执行者没写「需要人做什么」，请按上面的说明判断。');
     if (gate.allowed_resume_actions?.includes('continue')) {
       body.push('', '如果执行者因为范围外的文件停下，你同意改这些文件，请先用 grow-loop pack scope 扩范围，再选「接着写」。');
     }

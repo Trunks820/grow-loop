@@ -136,6 +136,22 @@ export function parseImplementBlockedReason(markdown) {
   return reason || (body.length || notes.length ? null : '执行者没写原因');
 }
 
+/**
+ * Read the two fixed lines of a `## 没做完` reason: where the executor is stuck and what a person
+ * has to do. A line written as 无 counts as missing.
+ */
+export function parseBlockedParts(reason) {
+  const parts = {};
+  for (const line of String(reason ?? '').split(/\r?\n/)) {
+    const text = reportItemText(line.trim().replace(/^(?:[-+*]|\d{1,9}[.)])[ \t]+/, ''));
+    const match = text.match(/^\*{0,2}(卡在哪|需要(?:人|你)做什么)\*{0,2}\s*[:：]\s*(.+)$/);
+    const value = match?.[2].trim();
+    if (!value || emptyReport.test(value)) continue;
+    parts[match[1] === '卡在哪' ? 'stuck_at' : 'human_action'] ??= value;
+  }
+  return parts;
+}
+
 function addBriefField(lines, packDef, field, guidance) {
   lines.push(`## ${briefFields[field]}`);
   if (guidance) lines.push(guidance, '');
@@ -278,6 +294,7 @@ export function buildTaskPrompt(ctx, { pack, packDef, stage, runDir }) {
     lines.push('- Work strictly within the authorized repository and package scope below.');
     lines.push('- Do NOT `git commit`, `git push`, merge branches, deploy, send external messages, or modify global user CLI configs.');
     lines.push('- Do NOT echo credentials, tokens, passwords, or internal addresses.');
+    lines.push('- 做不到就按下面的格式写「没做完」停下。不许删测试、放宽或注释掉断言、跳过测试，也不许用假数据或桩代码冒充完成。');
 
     const newTests = config?.verification?.new_tests || 'optional';
     if (newTests === 'forbidden') {
@@ -380,7 +397,10 @@ export function buildTaskPrompt(ctx, { pack, packDef, stage, runDir }) {
 
     lines.push('## 最终回复的报告方式');
     lines.push('发现需要改动但超出授权范围时，不要动这些位置。在最终回复末尾加入标题 `## 超范围没改`，每项单独一行，格式为 `- 位置：说明`。没有这类发现时省略该节。');
-    lines.push('', '因范围限制、信息不足或环境问题等原因无法完成目标时，请在最终回复末尾加入标题 `## 没做完`，如实写明原因和还差什么。完成目标时省略该节。');
+    lines.push('', '因范围限制、信息不足或环境问题等原因无法完成目标时，请在最终回复末尾加入标题 `## 没做完`，下面固定写两行：',
+      '- 卡在哪：具体到文件、命令或缺的信息',
+      '- 需要人做什么：写成人能直接照做的动作，比如把某个文件加进范围、提供某项配置、在两个做法里选一个',
+      '完成目标时省略该节。');
   }
 
   const lessons = selectLessonsForPack(stateDir, packDef);

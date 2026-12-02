@@ -33,7 +33,7 @@ import {
 } from '../src/router.mjs';
 import { ALLOWED_GATE_REASONS, checkApprovalEnvelope } from '../src/gate.mjs';
 import { addLesson } from '../src/lessons.mjs';
-import { buildTaskPrompt, parseImplementBlockedReason, taskBriefWarnings } from '../src/task-builder.mjs';
+import { buildTaskPrompt, parseBlockedParts, parseImplementBlockedReason, taskBriefWarnings } from '../src/task-builder.mjs';
 import { buildRedactor } from '../src/redact.mjs';
 import { generateEvidencePack } from '../src/evidence.mjs';
 import { classifyInfraError, resolveExecutable } from '../src/adapters/base.mjs';
@@ -1397,7 +1397,7 @@ test('running Codex dispatch keeps its task and route while final markdown produ
     const task = fs.readFileSync(path.join(run.run_dir, 'task.md'), 'utf8');
     assert.match(task, /REPAIR \(tier1 attempt 1\)/);
     assert.match(task, /`## 超范围没改`.*`- 位置：说明`/);
-    assert.match(task, /`## 没做完`.*原因和还差什么/);
+    assert.match(task, /`## 没做完`，下面固定写两行/);
     assert.doesNotMatch(task, /src\/b\.mjs/);
     const persisted = readJsonSafe(ctx.paths.statePath).packs.A;
     assert.equal(persisted.current_tier, 'tier2');
@@ -1463,6 +1463,35 @@ test('unfinished report ignores explicit empty replies and keeps empty or substa
   assert.equal(parseImplementBlockedReason('## 没做完：无\n## 没做完\n还差测试'), '还差测试');
 });
 
+test('an unfinished report keeps where the executor is stuck and what a person has to do', () => {
+  assert.deepEqual(parseBlockedParts('- 卡在哪：src/a.mjs 不在范围\n- 需要人做什么：把 src/a.mjs 加进范围'), {
+    stuck_at: 'src/a.mjs 不在范围', human_action: '把 src/a.mjs 加进范围'
+  });
+  assert.deepEqual(parseBlockedParts('**卡在哪**: 缺测试账号\n1. 需要你做什么：无\n- 需要人做什么：提供测试账号'), {
+    stuck_at: '缺测试账号', human_action: '提供测试账号'
+  });
+  assert.deepEqual(parseBlockedParts('缺少验收数据'), {});
+
+  const { repoDir, ctx } = setupCtx([{ id: 'A', scope_files: ['src/a.mjs'] }], {
+    redaction: { extra_patterns: ['fixture-private-marker'] }
+  });
+  const cli = (...args) => runCli(args, repoDir);
+  try {
+    cli('next');
+    const reason = '- 卡在哪：接口地址 fixture-private-marker 连不上\n- 需要人做什么：给一个能连的测试地址';
+    const paused = cli('record', 'implement', '--blocked', reason);
+    assert.equal(paused.outcome, 'paused_executor_blocked');
+    const gate = readJsonSafe(ctx.paths.statePath).packs.A.gate;
+    assert.equal(gate.stuck_at, '接口地址 [REDACTED:INTERNAL] 连不上');
+    assert.equal(gate.human_action, '给一个能连的测试地址');
+    const body = cli('status', '--format', 'shell').question.body;
+    assert.ok(body.includes('- 需要人做什么：给一个能连的测试地址'));
+    assert.ok(!body.includes('执行者没写「需要人做什么」'));
+  } finally {
+    fs.rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
 test('a Codex reply reporting unfinished implementation pauses with options and preserves scope todos', () => {
   const { repoDir, ctx } = setupCtx([{ id: 'A', scope_files: ['src/a.mjs'], co_change_files: ['src/companion.mjs'] }], {
     redaction: { extra_patterns: ['fixture-private-marker'] }
@@ -1498,7 +1527,11 @@ test('a Codex reply reporting unfinished implementation pauses with options and 
     const run = cli('dispatch');
     assert.equal(run.result.exit_code, 0);
     assert.equal(run.transition.outcome, 'paused_executor_blocked');
-    assert.match(fs.readFileSync(path.join(run.run_dir, 'task.md'), 'utf8'), /`## 没做完`.*原因和还差什么/);
+    const brief = fs.readFileSync(path.join(run.run_dir, 'task.md'), 'utf8');
+    assert.match(brief, /`## 没做完`，下面固定写两行/);
+    assert.match(brief, /^- 卡在哪：/m);
+    assert.match(brief, /^- 需要人做什么：/m);
+    assert.match(brief, /不许删测试、放宽或注释掉断言、跳过测试，也不许用假数据或桩代码冒充完成/);
     assert.deepEqual(cli('status').open_todos.map(({ run_id, content }) => [run_id, content]), [
       [run.run_id, 'src/shared.mjs：补共享校验']
     ]);
@@ -1509,6 +1542,8 @@ test('a Codex reply reporting unfinished implementation pauses with options and 
     assert.equal(shell.question.kind, 'EXECUTOR_BLOCKED');
     assert.match(shell.question.title, /没做完/);
     assert.ok(shell.question.body.includes(safeReason));
+    assert.ok(shell.question.body.includes('执行者没写「需要人做什么」'));
+    assert.equal(saved().gate.human_action, undefined);
     assert.match(shell.question.body, /grow-loop pack scope.*再选「接着写」/);
     assert.deepEqual(shell.question.options.map(({ id }) => id.split(':')[0]), [
       'continue', 'retry', 'approve', 'switch_instance', 'abort'

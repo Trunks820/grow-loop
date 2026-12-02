@@ -3,7 +3,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { appendEvent, expandPackScope, invalidateSession, readJsonSafe, readVerificationBaseline, rememberSession, saveState, writeJsonAtomic, writeManifestWithReason } from './state.mjs';
 import { buildRedactor } from './redact.mjs';
 import { packFillSteps, packNeeds } from './handoff.mjs';
-import { taskBriefWarnings } from './task-builder.mjs';
+import { parseBlockedParts, taskBriefWarnings } from './task-builder.mjs';
 import { getVerificationCommands } from './verify.mjs';
 import { ALLOWED_GATE_REASONS, createGate, PREFLIGHT_GATE_REASONS } from './gate.mjs';
 import { addLesson, closeLessonsForPack, deferInRoundTechDebt, recordReviewTechDebt, removeLesson, selectLessonsForPack } from './lessons.mjs';
@@ -661,11 +661,16 @@ export function recordImplementOutcome(ctx, payload) {
       ? `${characters.slice(0, 800).join('').trimEnd()}…（原因已截断）`
       : reason;
     const packDef = getPackDef(ctx.manifest, pack.id);
+    const parts = Object.fromEntries(Object.entries(parseBlockedParts(reason)).map(([key, value]) => {
+      const chars = [...value];
+      return [key, chars.length > 300 ? `${chars.slice(0, 300).join('').trimEnd()}…` : value];
+    }));
     pack.status = 'PAUSED_FOR_HUMAN';
     pack.gate = {
       ...createGate(ALLOWED_GATE_REASONS.EXECUTOR_BLOCKED, summary, {
         allowed_resume_actions: ['continue', 'retry', 'approve', 'switch_instance', 'abort']
       }),
+      ...parts,
       scope_files: Array.isArray(packDef?.scope_files) ? [...packDef.scope_files] : [],
       co_change_files: Array.isArray(packDef?.co_change_files) ? [...packDef.co_change_files] : []
     };
