@@ -55,6 +55,7 @@ node /path/to/grow-loop/bin/grow-loop.mjs next
 | 中途改动 | `grow-loop pack insert`、`grow-loop pack tier`、`grow-loop pack scope`、`grow-loop forward`、`grow-loop todo add`、`grow-loop todo list`、`grow-loop todo dismiss` | [中途改动示例](#中途改动) |
 | 沉淀教训 | `grow-loop lesson list`、`grow-loop lesson confirm`、`grow-loop lesson disable`、`grow-loop record lesson` | [确认草稿与选择适用范围](SKILL.md#step-5--confirm-and-scope-lesson-drafts) |
 | 回填决定 | `grow-loop status --format shell`、`grow-loop answer`、`grow-loop resume` | [壳接口](docs/SHELL-API.md) |
+| 汇报进度 | `grow-loop report` | 从台账算出的中文战报，汇报时贴原文 |
 | 导出证据 | `grow-loop evidence` | [本地提交与证据](SKILL.md#step-8--commit-locally-and-generate-evidence) |
 
 ## 中途改动

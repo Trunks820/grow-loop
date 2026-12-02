@@ -49,6 +49,7 @@ import { probeAllInstances, probeDispatchVersion } from '../src/probe.mjs';
 import { buildTaskPrompt, isScopeDirectory, parseCompletionNote, parseImplementBlockedReason, parseOutOfScopeItems, taskBriefWarnings } from '../src/task-builder.mjs';
 import { addLesson, loadLessons, updateLesson } from '../src/lessons.mjs';
 import { generateEvidencePack } from '../src/evidence.mjs';
+import { buildProgressReport } from '../src/report.mjs';
 import { buildRedactor } from '../src/redact.mjs';
 import { getVerificationCommands, recordVerificationBaseline, runVerification } from '../src/verify.mjs';
 import { parseReviewReport } from '../src/review-report.mjs';
@@ -124,6 +125,7 @@ Usage:
   grow-loop record lesson --summary "<text>" [--pack <ID>] [--rule "<text>"] [--scope global|tags] [--tags a,b]
   grow-loop resume    [--decision "<text>"] [--action approve|repair|continue|retry|commit|switch_instance|expand|revert|ignore|abort] [--instance <id>]
   grow-loop evidence  [--repo <dir>] [--state-dir <dir>] [--out <path>]
+  grow-loop report    [--repo <dir>] [--state-dir <dir>]
 
 Default state directory: <repo>/.loop/ (auto-added to .gitignore; override with --state-dir or GROW_LOOP_STATE_DIR)
 To replace an existing manifest and reset workspace state, use grow-loop init --force with --manifest <file> or --handoff <file>.
@@ -1087,6 +1089,11 @@ function cmdResume(flags) {
   outJson(res);
 }
 
+function cmdReport(flags) {
+  const ctx = loadWorkspace(flags.repo, flags['state-dir'], { allowPendingManifest: true });
+  process.stdout.write(buildProgressReport(ctx));
+}
+
 function cmdEvidence(flags) {
   const ctx = loadWorkspace(flags.repo, flags['state-dir']);
   const outPath = flags.out ? path.resolve(flags.out) : undefined;
@@ -1120,6 +1127,7 @@ async function main() {
     else if (cmd === 'record') cmdRecord(positionals[1], flags);
     else if (cmd === 'resume') cmdResume(flags);
     else if (cmd === 'evidence') cmdEvidence(flags);
+    else if (cmd === 'report') cmdReport(flags);
     else throw new Error(`Unknown command "${cmd}". Run "grow-loop --help".`);
   } catch (err) {
     if (err instanceof ManifestChangedError) {

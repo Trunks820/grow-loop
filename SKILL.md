@@ -70,6 +70,8 @@ Copy approved decisions verbatim into `decisions` (grow-me handoffs carry them).
 
 Run `grow-loop next` at each transition. Stop when it returns `ABORTED`, and generate evidence on `COMPLETED`.
 
+When you report progress to the human, paste the output of `grow-loop report`. Do not state counts it does not contain. When you cite another number, such as a test count or a commit, name the command that printed it.
+
 ```sh
 grow-loop dispatch --stage implement --dry-run
 grow-loop dispatch --stage implement

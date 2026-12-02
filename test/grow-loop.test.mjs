@@ -1532,6 +1532,50 @@ test('completion notes reach the review brief and the evidence pack next to the 
   }
 });
 
+test('report counts packages, repairs, verifications and missing notes straight from the ledger', () => {
+  const { repoDir, ctx } = setupCtx([
+    { id: 'A', title: '补检查', scope_files: ['src/a.mjs'] },
+    { id: 'B', title: '写文档 fixture-private-marker', depends_on: ['A'] },
+    { id: 'C', title: '收尾', depends_on: ['B'] }
+  ], { redaction: { extra_patterns: ['fixture-private-marker'] } });
+  const cli = (...args) => runCli(args, repoDir);
+  const report = () => execFileSync(process.execPath, [CLI_PATH, 'report'], {
+    cwd: repoDir, encoding: 'utf8', env: { ...process.env, GROW_LOOP_STATE_DIR: '' }
+  });
+  try {
+    const empty = report();
+    assert.match(empty, /- 工作包 3 个：已提交 0，进行中 0，等人 0，没开始 3（其中 2 个在等前置包）/);
+    assert.match(empty, /- 机器验证：还没有验证记录/);
+    assert.match(empty, /- 完成说明缺段：无/);
+
+    cli('next');
+    cli('record', 'implement', '--passed', '--summary', '第一次');
+    cli('record', 'verify', '--failed', '--summary', '断言没过');
+    const noteFile = path.join(repoDir, 'final.md');
+    fs.writeFileSync(noteFile, '## 原因\n旧版不查验收。\n## 怎么解决的\n加检查。\n', 'utf8');
+    cli('record', 'implement', '--passed', '--summary', '修好了', '--note-file', noteFile);
+    cli('record', 'verify', '--passed', '--allow-self-report', '--command', 'npm test', '--summary', '全过');
+
+    const text = report();
+    const state = readJsonSafe(ctx.paths.statePath);
+    const events = readEvents(ctx.paths.eventsPath);
+    assert.equal(state.packs.A.tier1_repairs, 1);
+    assert.match(text, /- 工作包 3 个：已提交 0，进行中 1，等人 0，没开始 2（其中 2 个在等前置包）/);
+    assert.match(text, /- 当前：A「补检查」，审查中/);
+    assert.match(text, /- 返工：一档 1 次，二档 0 次；审查 0 轮/);
+    const selfReports = events.filter(({ type, source }) => type === 'verify_recorded' && source !== 'cli').length;
+    assert.equal(selfReports, 2);
+    assert.match(text, /- 机器验证：最近一次 A 通过（自报，`npm test`）；累计 loop 实跑 0 次、自报 2 次/);
+    assert.match(text, /- 完成说明缺段：A（缺：怎么验证的）/);
+    assert.match(text, /\| A \| 审查中 \| 1\/0 \| 0 \| — \|/);
+    assert.match(text, /\| B \| 没开始 \| 0\/0 \| 0 \| — \|/);
+    assert.ok(!text.includes('fixture-private-marker'));
+    assert.match(text, /以上数字由 `grow-loop report` 从 state\.json 和 events\.jsonl 算出。/);
+  } finally {
+    fs.rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
 test('a Codex reply reporting unfinished implementation pauses with options and preserves scope todos', () => {
   const { repoDir, ctx } = setupCtx([{ id: 'A', scope_files: ['src/a.mjs'], co_change_files: ['src/companion.mjs'] }], {
     redaction: { extra_patterns: ['fixture-private-marker'] }
