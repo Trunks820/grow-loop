@@ -3,7 +3,8 @@ import { statSync } from 'node:fs';
 import { handoffNeeds } from './handoff.mjs';
 import { loadLessons } from './lessons.mjs';
 import { buildRedactor } from './redact.mjs';
-import { checkDependencies, getPackDef, resumeFromGate } from './router.mjs';
+import { getPackDef, resumeFromGate } from './router.mjs';
+import { checkDependencies, explainBlock, selectActivePack } from './schedule.mjs';
 import { readJsonSafe, readManifest, syncManifestIntoState, writeManifestWithReason } from './state.mjs';
 
 export const NEXT_COMMANDS = Object.freeze({
@@ -199,15 +200,31 @@ export function buildQuestion(ctx, pack) {
   if (pack.status !== 'PENDING' || !packDef) return null;
   const redactor = buildRedactor(ctx.config?.redaction?.extra_patterns || []);
   const packId = redactor.redactString(pack.id);
+  if (!checkDependencies(ctx.state, packDef).satisfied) return blockedQuestion(ctx, pack, redactor);
   const needs = handoffNeeds(packDef);
-  if (needs.length) {
-    return question(ctx, 'NEEDS_FILL', [pack.id, packDef, needs], '开工前请补齐清单字段',
-      `请在工作区的 manifest.json 里找到 ${packId}，补齐以下字段。\n${bullets(needs.map((field) => HANDOFF_FIELDS[field]))}\n这些字段在清单里填写。补完后确认清单改动，再运行 grow-loop next。`, []);
+  if (!needs.length) return null;
+  return question(ctx, 'NEEDS_FILL', [pack.id, packDef, needs], '开工前请补齐清单字段',
+    `请在工作区的 manifest.json 里找到 ${packId}，补齐以下字段。\n${bullets(needs.map((field) => HANDOFF_FIELDS[field]))}\n这些字段在清单里填写。补完后确认清单改动，再运行 grow-loop next。`, []);
+}
+
+function blockedQuestion(ctx, pack, redactor) {
+  const { stuck, blocked } = explainBlock(ctx.state, ctx.manifest, pack.id);
+  const ids = (list) => list.map(redactor.redactString).join('、');
+  const lines = blocked.map(({ id, waiting_on: waitingOn, unknown, removed, cycle }) => {
+    const reasons = [
+      ...(cycle ? [`和别的包互相等：${cycle.map(redactor.redactString).join(' → ')}`] : []),
+      ...(waitingOn.length ? [`等 ${ids(waitingOn)} 登记提交`] : []),
+      ...(unknown.length ? [`依赖的 ${ids(unknown)} 不存在`] : []),
+      ...(removed.length ? [`依赖的 ${ids(removed)} 已从清单移除，还没完成`] : [])
+    ];
+    return `${redactor.redactString(id)}：${reasons.join('；')}`;
+  });
+  if (!stuck) {
+    return question(ctx, 'BLOCKED_DEPENDENCY', [pack.id, stuck, blocked], '请先处理还没完成的前置包',
+      `${redactor.redactString(pack.id)} 还不能开工。\n${bullets(lines)}\n请运行 grow-loop next，先做能开工的包。`, []);
   }
-  const { missing } = checkDependencies(ctx.state, packDef);
-  if (!missing.length) return null;
-  return question(ctx, 'BLOCKED_DEPENDENCY', [pack.id, packDef, missing], '请先处理还没完成的前置包',
-    `${packId} 要等以下包登记提交。请先完成这些包，或修改并确认清单里的依赖顺序，再运行 grow-loop next。\n${bullets(missing.map(redactor.redactString))}`, []);
+  return question(ctx, 'BLOCKED_DEPENDENCY', [pack.id, stuck, blocked], '没有能开工的包',
+    `剩下的包都在等前置包，现在没有能开工的包。\n${bullets(lines)}\n请在清单里改这些包的依赖（depends_on）并确认清单改动；前置包已在 loop 外做完的，用 grow-loop record external 登记。之后再运行 grow-loop next。`, []);
 }
 
 export function dispatchStillRunning(run) {
@@ -257,7 +274,7 @@ function currentStop(ctx, pack, question) {
 
 export function buildShellStatus(ctx) {
   const { state, stateDir, config, manifest, paths } = ctx;
-  const activeId = state.active_pack_id ?? state.pack_order.find((id) => state.packs[id]?.status !== 'COMMITTED') ?? null;
+  const activeId = state.active_pack_id ?? selectActivePack(state, manifest);
   const activePack = state.packs[activeId];
   const question = buildQuestion(ctx, activePack);
   const redactor = buildRedactor(config?.redaction?.extra_patterns || []);

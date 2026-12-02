@@ -4,7 +4,7 @@
 [![Node.js >= 18](https://img.shields.io/badge/node-%3E%3D18-brightgreen.svg)](https://nodejs.org/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-`grow-loop` 帮助 Codex、Claude Code、DeepSeek Harness 等宿主按工作包完成代码交付。总控按 CLI 返回的动作派活，由 CLI 运行本机验证，再由审查者关包，总控登记本地提交。CLI 管理修复预算、人工门禁、教训和证据，其他宿主可以接着同一状态目录继续执行。[0.2.2 变更记录](CHANGELOG.md)
+`grow-loop` 帮助 Codex、Claude Code、DeepSeek Harness 等宿主按工作包完成代码交付。总控按 CLI 返回的动作派活，由 CLI 运行本机验证，再由审查者关包，总控登记本地提交。CLI 管理修复预算、人工门禁、教训和证据，其他宿主可以接着同一状态目录继续执行。[0.2.4 变更记录](CHANGELOG.md)
 
 ## 快速开始
 
@@ -31,6 +31,15 @@ node /path/to/grow-loop/bin/grow-loop.mjs next
 ```
 
 `next` 返回本包当前动作。按总控协议依次派发实现、运行验证、完成审查、登记本地提交，再读下一步。全部包完成后生成脱敏证据。外部操作遵守 [Approval Envelope 和 Zero-Custody 红线](SKILL.md#mandatory-security--governance-red-lines)。
+
+## 包的开工顺序
+
+`next` 按依赖挑包。清单顺序只在几个包都能开工时决定先后。
+
+- 还没开工的包，要等 `depends_on` 里的包都登记提交才能开工。排在前面但还在等的包会被跳过，先做后面能开工的包，前置包提交后再回来做它。依赖可以指向清单后面的包，CLI 不改清单顺序。
+- 当前包已经开工（实现、验证、审查、待提交）或停在人工关口时，`next` 一直返回它，不会跳到别的包。已经排到、前置包也齐了的包同样保留，改清单顺序不会把它换掉，只影响之后挑包。
+- 剩下的包都开不了工时，`next` 返回 `BLOCKED_DEPENDENCY`，逐个列出每个包卡在哪：在等哪个包、依赖的包不存在、依赖的包已从清单删掉但没做完，或者和别的包互相等。改清单里的 `depends_on` 并确认清单改动，或用 `record external` 登记已在 loop 外做完的前置包，再运行 `next`。
+- `init`、`import`、`manifest-ack`、`pack insert` 以及其他改到依赖的清单写入，遇到互相等的包或指向不存在的包会直接报错。`init --force` 会清掉提交记录，所以沿用的清单也要过这道检查。已经保存的旧工作区照常打开，改到依赖时才检查。
 
 ## 命令清单
 
@@ -82,6 +91,7 @@ grow-loop/
 │   ├── adapters/             # self / codex / claude / dsh / custom-cmd
 │   ├── state.mjs             # 原子持久化与事件流水账
 │   ├── router.mjs            # 状态流转、修复预算和审查路由
+│   ├── schedule.mjs          # 按依赖挑下一个包、依赖检查
 │   ├── gate.mjs              # 人工门禁
 │   ├── handoff.mjs           # 交接清单导入
 │   ├── task-builder.mjs      # 任务书生成

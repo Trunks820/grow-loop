@@ -54,6 +54,7 @@ import { parseReviewReport } from '../src/review-report.mjs';
 import { ALLOWED_GATE_REASONS } from '../src/gate.mjs';
 import { checkExternalCommits, readGitHeadCommit } from '../src/git-watch.mjs';
 import { handoffFillSteps, handoffNeeds, readHandoff } from '../src/handoff.mjs';
+import { packDependencies, validateDependencies } from '../src/schedule.mjs';
 import { acknowledgeManifest, answerQuestion, buildQuestion, buildShellStatus, dispatchStillRunning } from '../src/shell-api.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -93,7 +94,7 @@ function outJson(obj) {
 }
 
 function printHelp() {
-  process.stdout.write(`grow-loop v0.2.3 — Harness-agnostic multi-package delivery loop
+  process.stdout.write(`grow-loop v0.2.4 — Harness-agnostic multi-package delivery loop
 
 Usage:
   grow-loop init      [--repo <dir>] [--state-dir <dir>] [--profile standard-test|live-smoke] [--manifest <file> | --handoff <file>] [--project <name>] [--no-gitignore] [--force]
@@ -155,6 +156,15 @@ function cmdInit(flags) {
       if (!(error instanceof SyntaxError)) throw error;
     }
   }
+  // Input errors print before any config is written, so they follow the config still in effect.
+  // A replacement never depends on the old config, so an unreadable one falls back to the profile.
+  let inputRedactor;
+  try {
+    const current = replaceManifest ? readJsonSafe(paths.configPath) : existingConfig;
+    inputRedactor = buildRedactor((current || profileTemplate)?.redaction?.extra_patterns || []);
+  } catch {
+    inputRedactor = buildRedactor(profileTemplate?.redaction?.extra_patterns || []);
+  }
 
   let manifest = replaceManifest ? null : readManifest(paths.manifestPath);
   if (manifest) {
@@ -172,17 +182,19 @@ function cmdInit(flags) {
   const writeManifest = !manifest;
   if (writeManifest) {
     if (sourceFlag === 'handoff') {
-      manifest = readHandoff(path.resolve(sourceFile));
+      manifest = readHandoff(path.resolve(sourceFile), [], inputRedactor);
     } else if (sourceFile) {
       manifest = readManifest(path.resolve(sourceFile));
       if (!manifest) throw new Error('--manifest must point to a grow-loop JSON manifest.');
-      validateDecisions(manifest);
+      validateDecisions(manifest, inputRedactor);
     } else {
       manifest = { project: flags.project || path.basename(repoDir), upstream_source: flags.upstream || null, packs: [] };
     }
   }
 
   const existingState = flags.force ? null : readJsonSafe(paths.statePath);
+  // A rebuilt state forgets earlier commits, so a kept manifest must stand on its own too.
+  if (writeManifest || !existingState) validateDependencies(manifest, existingState?.packs, inputRedactor);
   if (!fs.existsSync(paths.configPath) || flags.force) {
     writeJsonAtomic(paths.configPath, profileTemplate);
   }
@@ -247,7 +259,7 @@ function cmdImport(flags) {
   for (const pack of Object.values(ctx.state.packs)) {
     if (pack.status === 'COMMITTED') existingIds.add(pack.id);
   }
-  const imported = readHandoff(path.resolve(file), existingIds);
+  const imported = readHandoff(path.resolve(file), existingIds, buildRedactor(ctx.config?.redaction?.extra_patterns || []));
   const summary = summarizeHandoff(imported.packs, ctx.config);
   const duplicateIndex = imported.packs.findIndex(({ id }) => Object.hasOwn(ctx.state.packs, id));
   if (duplicateIndex !== -1) {
@@ -373,29 +385,24 @@ function cmdPackInsert(ctx, flags, reason) {
   if (position === 'after' && !Object.hasOwn(newPack, 'depends_on')) newPack.depends_on = [anchorId];
 
   const index = anchorIndex + (position === 'after' ? 1 : 0);
-  const earlierIds = new Set(ctx.manifest.packs.slice(0, index).map((pack) => pack.id));
-  if (Object.hasOwn(newPack, 'depends_on') && (!Array.isArray(newPack.depends_on) || newPack.depends_on.some((id) =>
-    typeof id !== 'string' || (!earlierIds.has(id) && !(Object.hasOwn(ctx.state.packs, id) && ctx.state.packs[id].status === 'COMMITTED'))
-  ))) {
-    throw new Error('The inserted pack may depend only on earlier or committed packs.');
+  // Dependencies may point anywhere in the manifest; the manifest write rejects unknown IDs and cycles.
+  if (Object.hasOwn(newPack, 'depends_on') && (!Array.isArray(newPack.depends_on) || newPack.depends_on.some((id) => typeof id !== 'string'))) {
+    throw new Error('The inserted pack must list pack IDs in depends_on.');
   }
 
   const updatedDependencies = [];
-  const packs = ctx.manifest.packs.map((pack, packIndex) => {
-    const dependsOn = pack.depends_on || [];
+  const packs = ctx.manifest.packs.map((pack) => {
+    const dependsOn = packDependencies(pack);
     const rewired = position === 'before' ? pack.id === anchorId : dependsOn.includes(anchorId);
     if (!rewired || ctx.state.packs[pack.id].status === 'COMMITTED' || dependsOn.includes(newPack.id)) return pack;
-    if (ctx.state.packs[pack.id].status !== 'PENDING' || packIndex < index) {
+    if (ctx.state.packs[pack.id].status !== 'PENDING') {
       throw new Error(`Cannot make ${pack.id} wait for the inserted pack. Use --after ${pack.id}.`);
     }
     updatedDependencies.push(pack.id);
     return { ...pack, depends_on: [...dependsOn, newPack.id] };
   });
+  // The active package keeps its place unless the rewired dependencies make it wait.
   packs.splice(index, 0, newPack);
-  const activeId = ctx.state.active_pack_id;
-  if (ctx.state.packs[activeId]?.status === 'PENDING' && index <= ctx.state.pack_order.indexOf(activeId)) {
-    ctx.state.active_pack_id = null;
-  }
   const details = { pack_id: newPack.id, position, anchor_id: anchorId, index, updated_dependencies: updatedDependencies };
   writeManifestWithReason(ctx, { ...ctx.manifest, packs }, reason, 'pack_insert', details);
   outJson({ ok: true, ...details });

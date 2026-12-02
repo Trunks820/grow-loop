@@ -6,7 +6,7 @@ import { validateDecisions, validateManifest } from './state.mjs';
 const REPORT_FIELDS = ['valid', 'errors', 'requirements', 'criteria', 'work_entries', 'revision', 'limits'];
 const PACK_ARRAYS = ['depends_on', 'acceptance_criteria', 'open_questions', 'external_effects', 'scope_files', 'tags'];
 
-export function readHandoff(filePath, existingIds = []) {
+export function readHandoff(filePath, existingIds = [], redactor = defaultRedactor) {
   let input;
   try {
     input = JSON.parse(fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, ''));
@@ -22,15 +22,15 @@ export function readHandoff(filePath, existingIds = []) {
     if (!Array.isArray(errors)) throw new Error('Handoff validation output must have an errors array.');
     if (input.valid !== true || errors.length) {
       const messages = errors.map((error) => typeof error === 'string'
-        ? defaultRedactor.redactString(error)
-        : JSON.stringify(defaultRedactor.redactValue(error)));
+        ? redactor.redactString(error)
+        : JSON.stringify(redactor.redactValue(error)));
       throw new Error(`Handoff validation failed:\n- ${messages.join('\n- ') || 'Expected valid: true.'}`);
     }
   } else if (!input || !Object.hasOwn(input, 'project') || !Object.hasOwn(input, 'upstream_source')) {
     throw new Error('--handoff requires a grow-me task.manifest.json or validate-task.mjs --handoff output.');
   }
   validateManifest(input);
-  validateDecisions(input);
+  validateDecisions(input, redactor);
 
   const knownIds = new Set([...existingIds, ...input.packs.map(({ id }) => id)]);
 
@@ -41,7 +41,7 @@ export function readHandoff(filePath, existingIds = []) {
   const sourceRef = typeof source === 'string' ? source : JSON.stringify(source);
   const packs = input.packs.map((entry) => {
     const { id, title, goal } = entry;
-    const label = `Pack ${defaultRedactor.redactString(id)}`;
+    const label = `Pack ${redactor.redactString(id)}`;
     const fields = Object.fromEntries(PACK_ARRAYS.map((field) => {
       const value = ['scope_files', 'tags'].includes(field) ? entry[field] ?? [] : entry[field];
       if (value != null && !Array.isArray(value)) throw new Error(`${label} must have an array for ${field}.`);
@@ -49,7 +49,7 @@ export function readHandoff(filePath, existingIds = []) {
     }));
     for (const dep of fields.depends_on ?? []) {
       if (typeof dep !== 'string') throw new Error(`${label} must list pack IDs in depends_on.`);
-      if (!knownIds.has(dep)) throw new Error(`${label} depends on unknown pack ${defaultRedactor.redactString(dep)}.`);
+      if (!knownIds.has(dep)) throw new Error(`${label} depends on unknown pack ${redactor.redactString(dep)}.`);
     }
     // Confirmed plan answers keep their exact wording for the task brief.
     const decisions = (entry.decisions ?? []).map(({ question, decision, at = null }) => ({ question, decision, at }));

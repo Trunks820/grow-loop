@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { buildRedactor, defaultRedactor } from './redact.mjs';
+import { dependencyGraph, selectActivePack, validateDependencies } from './schedule.mjs';
 
 export const DEFAULT_STATE_DIR_NAME = '.loop';
 
@@ -91,10 +92,10 @@ export function validateManifest(manifest) {
  * Check plan decisions on manifests entering the workspace. Stored snapshots skip this check
  * so an older entry cannot block the command that repairs it.
  */
-export function validateDecisions(manifest) {
+export function validateDecisions(manifest, redactor = defaultRedactor) {
   for (const pack of manifest.packs) {
     if (pack.decisions === undefined) continue;
-    const label = `Pack ${defaultRedactor.redactString(pack.id)} decisions`;
+    const label = `Pack ${redactor.redactString(pack.id)} decisions`;
     if (!Array.isArray(pack.decisions)) throw new Error(`${label} must be an array.`);
     pack.decisions.forEach((entry, index) => {
       const item = `${label}[${index}]`;
@@ -233,7 +234,7 @@ export function createInitialState(repoDir, stateDir, profileName, manifest) {
     state_dir: path.resolve(stateDir),
     profile: profileName,
     loop_status: packOrder.length > 0 ? 'RUNNING' : 'IDLE',
-    active_pack_id: packOrder[0] || null,
+    active_pack_id: selectActivePack({ packs, pack_order: packOrder, active_pack_id: null }, manifest),
     pack_order: packOrder,
     packs,
     todos: [],
@@ -259,11 +260,9 @@ export function syncManifestIntoState(state, manifest) {
     }
   }
   state.pack_order = order;
-  const firstUnfinished = order.find((id) => state.packs[id].status !== 'COMMITTED') || null;
-  const restart = firstUnfinished && ['COMPLETED', 'IDLE'].includes(state.loop_status);
-  if (restart || !order.includes(state.active_pack_id) || state.packs[state.active_pack_id].status === 'COMMITTED') {
-    state.active_pack_id = firstUnfinished;
-  }
+  const restart = ['COMPLETED', 'IDLE'].includes(state.loop_status)
+    && order.some((id) => state.packs[id].status !== 'COMMITTED');
+  state.active_pack_id = selectActivePack(state, manifest);
   if (restart) state.loop_status = 'RUNNING';
   return state;
 }
@@ -370,7 +369,7 @@ export function writeManifestWithReason(ctx, manifest, reason, source, details) 
     throw new Error('Specify a non-empty --reason.');
   }
   validateManifest(manifest);
-  validateDecisions(manifest);
+  validateDecisions(manifest, buildRedactor(ctx.config?.redaction?.extra_patterns || []));
 
   const { paths, config, stateDir, state } = ctx;
   const current = readManifest(paths.manifestPath);
@@ -383,6 +382,10 @@ export function writeManifestWithReason(ctx, manifest, reason, source, details) 
   const previous = snapshot || current;
   const changed = !isDeepStrictEqual(previous, manifest);
   if (!changed && !details) return null;
+  // Check the graph only when it changes, so an older workspace keeps its other manifest writes.
+  if (!isDeepStrictEqual(dependencyGraph(previous), dependencyGraph(manifest))) {
+    validateDependencies(manifest, state.packs, buildRedactor(config?.redaction?.extra_patterns || []));
+  }
 
   const changes = pending?.changes || describeManifestChanges(previous, manifest, config);
   if (!alreadyWritten) writeJsonAtomic(paths.manifestPath, manifest);

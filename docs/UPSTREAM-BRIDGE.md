@@ -67,7 +67,7 @@ Use a loop manifest for a hand-authored package list, or import a JSON handoff f
 | `id` | Yes | Unique pack ID (e.g., `W01`, `W02`). Determines dependency graph and run directories. |
 | `title` | Yes | Short human-readable title shown in `status`, `task.md`, and `evidence.md`. |
 | `goal` | Yes | Bounded objective injected into `task.md`. |
-| `depends_on` | No | Pack IDs that must be `COMMITTED` before this pack starts. |
+| `depends_on` | No | Pack IDs that must be `COMMITTED` before this pack starts. They may name a later pack: `next` skips a waiting pack and starts the first one that can. Manifest writes reject a dependency cycle and an ID that is neither in the manifest nor a committed package. [Package start](LOOP-RULES.md#1-package-start) |
 | `risk` | For handoffs | `"low"` \| `"medium"` \| `"high"`. `"high"` auto-starts at `tier2`. |
 | `estimated_files` | No | `>= 25` auto-starts at `tier2`; `>= 50` triggers `PAUSED_FOR_HUMAN` (`BLAST_RADIUS_SPLIT`). |
 | `cross_module` | No | `true` auto-starts at `tier2` (configurable via `blast_radius.escalate_tier2_cross_module`). |
@@ -115,7 +115,7 @@ Run commands from the target repository or keep using the same `--repo` and `--s
 ### Conversion
 
 - The new manifest copies `project` and `upstream_source` when supplied. Validator output without those fields uses the filename stem for `project` and the filename with `revision` for `upstream_source`. On append, the workspace keeps its top-level metadata and each new package records its own source.
-- Packages keep their exported order. Each keeps `id`, `title`, `goal`, `depends_on`, `acceptance_criteria`, `open_questions`, and `external_effects`. Supplied `decisions` keep their question and verbatim text; a missing `at` becomes `null`. Dependencies must refer to another package in the handoff or to an existing workspace package when appending.
+- Packages keep their exported order. Each keeps `id`, `title`, `goal`, `depends_on`, `acceptance_criteria`, `open_questions`, and `external_effects`. Supplied `decisions` keep their question and verbatim text; a missing `at` becomes `null`. Dependencies must refer to another package in the handoff or to an existing workspace package when appending. They may point to a later package, and a dependency cycle is rejected.
 - The import keeps supplied `scope_files` and `tags`; absent values become empty arrays. Fill in `risk` in the workspace. Set `estimated_files` or `cross_module` there when needed for routing.
 - `upstream_ref` records the source and package ID. `handoff.needs` records the required fields missing at import.
 

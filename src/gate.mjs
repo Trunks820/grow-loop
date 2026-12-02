@@ -18,6 +18,13 @@ export const ALLOWED_GATE_REASONS = Object.freeze({
   RELEASE: 'RELEASE'                    // Push, merge to main branch, deploy
 });
 
+// Gates raised before implementation. Approving one returns the package to PENDING.
+export const PREFLIGHT_GATE_REASONS = new Set([
+  ALLOWED_GATE_REASONS.BLAST_RADIUS_SPLIT,
+  ALLOWED_GATE_REASONS.AMBIGUITY,
+  ALLOWED_GATE_REASONS.EXTERNAL_EFFECT
+]);
+
 export function isAllowedGateReason(reason) {
   return Boolean(reason && ALLOWED_GATE_REASONS[reason]);
 }

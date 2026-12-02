@@ -17,10 +17,13 @@ import {
   readJsonSafe,
   resolveStateDir,
   saveState,
+  syncManifestIntoState,
   writeJsonAtomic,
   writeManifestWithReason
 } from '../src/state.mjs';
+import { dependencyGraph, describeBlockedPacks, selectActivePack, validateDependencies } from '../src/schedule.mjs';
 import {
+  buildNextDirective,
   recordCommitOutcome,
   recordImplementOutcome,
   recordReviewOutcome,
@@ -573,6 +576,337 @@ test('the confirmed manifest replaces a removed active pack, preserves history, 
     assert.equal(runCli(['next'], repoDir).pack_id, 'FOLLOWUP');
   } finally {
     fs.rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
+test('package selection follows dependencies, keeps started packages, and explains a stuck plan', () => {
+  const plan = (...packs) => ({ project: 'schedule', packs });
+  const stateFor = (manifest) => createInitialState('.', '.loop', 'standard-test', manifest);
+  const commit = (state, manifest, id) => {
+    state.packs[id].status = 'COMMITTED';
+    return selectActivePack(state, manifest);
+  };
+
+  const chain = plan({ id: 'W1' }, { id: 'W2', depends_on: ['W1'] });
+  const ordered = stateFor(chain);
+  assert.equal(ordered.active_pack_id, 'W1');
+  assert.equal(commit(ordered, chain, 'W1'), 'W2');
+
+  const reversed = plan({ id: 'W2', depends_on: ['W1'] }, { id: 'W1', depends_on: [] });
+  const backwards = stateFor(reversed);
+  assert.equal(backwards.active_pack_id, 'W1');
+  assert.equal(commit(backwards, reversed, 'W1'), 'W2');
+
+  const independent = plan({ id: 'A' }, { id: 'B' }, { id: 'C' });
+  const parallel = stateFor(independent);
+  assert.deepEqual([parallel.active_pack_id, commit(parallel, independent, 'A'), commit(parallel, independent, 'B'),
+    commit(parallel, independent, 'C')], ['A', 'B', 'C', null]);
+
+  const join = plan({ id: 'W3', depends_on: ['W1', 'W2'] }, { id: 'W1' }, { id: 'W2' });
+  const joined = stateFor(join);
+  assert.equal(joined.active_pack_id, 'W1');
+  joined.active_pack_id = commit(joined, join, 'W1');
+  assert.equal(joined.active_pack_id, 'W2');
+  assert.equal(commit(joined, join, 'W2'), 'W3');
+
+  // An active package that has started, or is waiting for a human, is never skipped, even when a
+  // dependency was added after it started.
+  const busy = plan({ id: 'W1' }, { id: 'W2', depends_on: ['W4'] }, { id: 'W3', depends_on: ['W4'] }, { id: 'W4' });
+  for (const status of ['IMPLEMENT', 'VERIFY', 'REVIEW', 'READY_TO_COMMIT', 'PAUSED_FOR_HUMAN']) {
+    const state = stateFor(busy);
+    state.active_pack_id = 'W2';
+    state.packs.W2.status = status;
+    assert.equal(selectActivePack(state, busy), 'W2', status);
+  }
+  const waiting = stateFor(busy);
+  waiting.active_pack_id = 'W3';
+  assert.equal(selectActivePack(waiting, busy), 'W1');
+  waiting.packs.W1.status = 'COMMITTED';
+  waiting.packs.W4.status = 'IMPLEMENT';
+  assert.equal(selectActivePack(waiting, busy), 'W4');
+  // A ready active package keeps its place when the manifest is reordered.
+  const ready = plan({ id: 'B' }, { id: 'A' });
+  const kept = stateFor(plan({ id: 'A' }, { id: 'B' }));
+  syncManifestIntoState(kept, ready);
+  assert.equal(kept.active_pack_id, 'A');
+
+  // A started package no longer waits, so a cycle through it does not block the other package.
+  const looped = plan({ id: 'A', depends_on: ['B'] }, { id: 'B', depends_on: ['A'] });
+  const started = stateFor(looped);
+  started.packs.A.status = 'IMPLEMENT';
+  assert.deepEqual(describeBlockedPacks(started, looped),
+    [{ id: 'B', waiting_on: ['A'], unknown: [], removed: [], cycle: null }]);
+  assert.doesNotThrow(() => validateDependencies(looped, started.packs));
+  assert.deepEqual(dependencyGraph(plan({ id: 'A', depends_on: ['C', 'B', 'C'] }, { id: 'D', depends_on: null })),
+    dependencyGraph(plan({ id: 'A', depends_on: ['B', 'C'] }, { id: 'D' })));
+  assert.notDeepEqual(dependencyGraph(plan({ id: 'A', depends_on: 'B' })), dependencyGraph(plan({ id: 'A', depends_on: ['B'] })));
+  // Approving a preflight gate returns the package to PENDING, so a cycle through it still counts.
+  started.packs.A.status = 'PAUSED_FOR_HUMAN';
+  started.packs.A.gate = { reason: ALLOWED_GATE_REASONS.AMBIGUITY };
+  assert.throws(() => validateDependencies(looped, started.packs), /cycle: A -> B -> A\./);
+  assert.deepEqual(describeBlockedPacks(started, looped)[0].cycle, ['B', 'A', 'B']);
+  started.packs.A.gate = { reason: ALLOWED_GATE_REASONS.EXTERNAL_COMMIT, resume_status: 'PAUSED_FOR_HUMAN',
+    prior_gate: { reason: ALLOWED_GATE_REASONS.AMBIGUITY } };
+  assert.throws(() => validateDependencies(looped, started.packs), /cycle: A -> B -> A\./);
+  started.packs.A.gate = { reason: ALLOWED_GATE_REASONS.REVIEW_CAP_REACHED };
+  assert.doesNotThrow(() => validateDependencies(looped, started.packs));
+  assert.throws(() => validateDependencies(plan({ id: 'A', depends_on: ['constructor'] }, { id: 'constructor', depends_on: ['A'] })),
+    /cycle: A -> constructor -> A\./);
+
+  // A directive for a package other than the active one names it in every command.
+  const stateDir = makeTempDir('grow-loop-directive-');
+  const spaced = plan({ id: 'A' }, { id: 'Phase Two' });
+  const directive = (status, active, manifest = independent) => {
+    const state = stateFor(manifest);
+    const pack = state.packs[manifest.packs[1].id];
+    pack.status = status;
+    if (status === 'PAUSED_FOR_HUMAN') pack.gate = { reason: ALLOWED_GATE_REASONS.AMBIGUITY, allowed_resume_actions: ['approve'] };
+    state.active_pack_id = active;
+    return buildNextDirective({ stateDir, config: {}, state, manifest }, pack, manifest.packs[1]);
+  };
+  try {
+    assert.equal(directive('IMPLEMENT', 'B').next_command, 'grow-loop dispatch --dry-run (then grow-loop dispatch)');
+    assert.equal(directive('IMPLEMENT', 'A').next_command, 'grow-loop dispatch --dry-run --pack B (then grow-loop dispatch --pack B)');
+    assert.match(directive('REVIEW', 'A').next_command, /^grow-loop dispatch --stage review --pack B \(self: .* --pack B\)$/);
+    assert.match(directive('VERIFY', 'A').next_command, /^grow-loop verify --pack B .*"grow-loop record verify --failed --pack B \.\.\."/);
+    assert.match(directive('PAUSED_FOR_HUMAN', 'A', spaced).resume_hint, / --pack "Phase Two"$/);
+  } finally {
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+
+  const stuck = plan(
+    { id: 'W1', depends_on: ['W2'] }, { id: 'W2', depends_on: ['W1'] }, { id: 'W3', depends_on: ['W9'] },
+    { id: 'W4', depends_on: ['OLD'] }, { id: 'W5', depends_on: ['W1', 'DONE'] }, { id: 'DONE' }
+  );
+  const blocked = stateFor(plan(...stuck.packs, { id: 'OLD' }));
+  blocked.packs.DONE.status = 'COMMITTED';
+  syncManifestIntoState(blocked, stuck);
+  assert.equal(blocked.active_pack_id, 'W1');
+  assert.deepEqual(describeBlockedPacks(blocked, stuck), [
+    { id: 'W1', waiting_on: ['W2'], unknown: [], removed: [], cycle: ['W1', 'W2', 'W1'] },
+    { id: 'W2', waiting_on: ['W1'], unknown: [], removed: [], cycle: ['W2', 'W1', 'W2'] },
+    { id: 'W3', waiting_on: [], unknown: ['W9'], removed: [], cycle: null },
+    { id: 'W4', waiting_on: [], unknown: [], removed: ['OLD'], cycle: null },
+    { id: 'W5', waiting_on: ['W1'], unknown: [], removed: [], cycle: null }
+  ]);
+
+  assert.doesNotThrow(() => validateDependencies(reversed));
+  assert.doesNotThrow(() => validateDependencies(plan({ id: 'W1', depends_on: null })));
+  assert.doesNotThrow(() => validateDependencies(plan({ id: 'W1', depends_on: ['W0'] }), { W0: { status: 'COMMITTED' } }));
+  assert.doesNotThrow(() => validateDependencies(plan({ id: 'W1', depends_on: ['W2'] }, { id: 'W2', depends_on: ['W1'] }),
+    { W1: { status: 'COMMITTED' } }));
+  for (const [manifest, history, expected] of [
+    [plan({ id: 'W1', depends_on: ['W2'] }, { id: 'W2', depends_on: ['W1'] }), {}, /cycle: W1 -> W2 -> W1\./],
+    [plan({ id: 'W1', depends_on: ['W1'] }), {}, /cycle: W1 -> W1\./],
+    [plan({ id: 'W1', depends_on: ['W9'] }), {}, /Pack W1 depends on unknown pack W9\./],
+    [plan({ id: 'W1', depends_on: ['OLD'] }), { OLD: { status: 'PENDING' } }, /removed from the manifest before it was committed/],
+    [plan({ id: 'W1', depends_on: 'W0' }), {}, /must list pack IDs in depends_on/]
+  ]) assert.throws(() => validateDependencies(manifest, history), expected);
+});
+
+test('next runs a reverse-ordered plan through the full flow in dependency order and keeps a gated package', () => {
+  const repoDir = makeTempDir('grow-loop-dependency-flow-');
+  const planDir = makeTempDir('grow-loop-dependency-plan-');
+  const cli = (...args) => runCli(args, repoDir);
+  try {
+    fixtureGit(repoDir, 'init');
+    const planPath = path.join(planDir, 'delivery.json');
+    writeJsonAtomic(planPath, { project: 'login', packs: [
+      { id: 'W3', title: 'Login page', depends_on: ['W1', 'W2'], scope_files: ['page.txt'] },
+      { id: 'W2', title: 'Session store', depends_on: ['W1'], scope_files: ['session.txt'] },
+      { id: 'W1', title: 'Login API', open_questions: ['Keep the old endpoint?'], scope_files: ['api.txt'] },
+      { id: 'W4', title: 'Docs', scope_files: ['docs.txt'] }
+    ] });
+    cli('init', '--manifest', planPath);
+    fixtureCommit(repoDir, 'fixture baseline', '.gitignore');
+
+    const gate = cli('next');
+    assert.equal(gate.pack_id, 'W1');
+    assert.equal(gate.gate.reason, ALLOWED_GATE_REASONS.AMBIGUITY);
+    assert.equal(cli('next').pack_id, 'W1');
+    assert.equal(cli('status', '--format', 'shell').now.pack_id, 'W1');
+    assert.equal(cli('resume', '--decision', 'Keep it', '--action', 'approve').next.action, 'IMPLEMENT');
+
+    const order = [];
+    const chosenAtCommit = [];
+    for (const file of ['api.txt', 'session.txt', 'page.txt', 'docs.txt']) {
+      const next = cli('next');
+      assert.equal(next.action, 'IMPLEMENT');
+      order.push(next.pack_id);
+      fs.writeFileSync(path.join(repoDir, file), `${next.pack_id}\n`, 'utf8');
+      cli('record', 'implement', '--passed');
+      cli('record', 'verify', '--passed', '--allow-self-report');
+      assert.equal(cli('record', 'review', '--verdict', 'pass').outcome, 'review_passed');
+      fixtureCommit(repoDir, `feat(${next.pack_id}): fixture`, file);
+      chosenAtCommit.push(cli('record', 'commit', '--from-git').next_pack_id);
+    }
+    assert.deepEqual(order, ['W1', 'W2', 'W3', 'W4']);
+    assert.deepEqual(chosenAtCommit, ['W2', 'W3', 'W4', null]);
+    assert.equal(cli('next').action, 'COMPLETED');
+    assert.deepEqual(readEvents(path.join(repoDir, '.loop', 'events.jsonl')).filter(({ type }) => type === 'pack_committed')
+      .map(({ pack_id }) => pack_id), order);
+  } finally {
+    fs.rmSync(repoDir, { recursive: true, force: true });
+    fs.rmSync(planDir, { recursive: true, force: true });
+  }
+});
+
+test('a plan where no package can start names each reason, and dependency edits are checked on entry', () => {
+  const { repoDir, ctx } = setupCtx([
+    { id: 'W1', depends_on: ['W2'] }, { id: 'W2', depends_on: ['W1'] }, { id: 'W3', depends_on: ['W9'] }
+  ]);
+  const cli = (...args) => runCli(args, repoDir);
+  const fail = (...args) => runCliFailure(args, repoDir);
+  try {
+    const blocked = cli('next');
+    assert.equal(blocked.action, 'BLOCKED_DEPENDENCY');
+    assert.equal(blocked.pack_id, 'W1');
+    assert.deepEqual(blocked.missing_dependencies, ['W2']);
+    assert.deepEqual(blocked.blocked_packs.map(({ id, cycle, unknown }) => [id, cycle, unknown]), [
+      ['W1', ['W1', 'W2', 'W1'], []], ['W2', ['W2', 'W1', 'W2'], []], ['W3', null, ['W9']]
+    ]);
+    assert.match(blocked.message, /W1 is in a dependency cycle W1 -> W2 -> W1; waits for W2\./);
+    assert.match(blocked.message, /W3 depends on unknown pack W9\./);
+    assert.equal(blocked.question.title, '没有能开工的包');
+    assert.match(blocked.question.body, /- W1：和别的包互相等：W1 → W2 → W1；等 W2 登记提交/);
+    assert.match(blocked.question.body, /- W3：依赖的 W9 不存在/);
+    assert.match(blocked.question.body, /depends_on/);
+    assert.doesNotMatch(blocked.question.body, /顺序/);
+    assert.deepEqual(cli('next'), blocked);
+    const shell = cli('status', '--format', 'shell');
+    assert.deepEqual(shell.question, blocked.question);
+    assert.equal(shell.now.reason, 'BLOCKED_DEPENDENCY');
+
+    // Manifest writes that leave the dependency graph alone keep working in an older workspace.
+    cli('pack', 'scope', '--id', 'W3', '--add', 'src/w3.mjs', '--reason', '补范围');
+    const manifest = readJsonSafe(ctx.paths.manifestPath);
+    manifest.packs[2].depends_on = ['W1'];
+    writeJsonAtomic(ctx.paths.manifestPath, manifest);
+    assert.match(fail('manifest-ack', '--reason', '改依赖').stderr, /cycle: W1 -> W2 -> W1\./);
+    assert.ok(cli('status').manifest_change_pending);
+    manifest.packs[0].depends_on = [];
+    writeJsonAtomic(ctx.paths.manifestPath, manifest);
+    cli('manifest-ack', '--reason', '去掉环');
+    const next = cli('next');
+    assert.equal(next.action, 'IMPLEMENT');
+    assert.equal(next.pack_id, 'W1');
+
+    const handoff = path.join(repoDir, 'handoff.json');
+    const imported = (id, depends_on) => ({ id, title: id, goal: id, depends_on, acceptance_criteria: [],
+      open_questions: [], external_effects: [], scope_files: [`${id}.txt`], tags: ['x'] });
+    writeJsonAtomic(handoff, { project: 'x', upstream_source: 'plan', packs: [imported('W7', ['W8']), imported('W8', ['W7'])] });
+    assert.match(fail('import', '--handoff', handoff, '--reason', '追加').stderr, /cycle: W7 -> W8 -> W7\./);
+    assert.match(fail('init', '--force', '--handoff', handoff).stderr, /cycle: W7 -> W8 -> W7\./);
+    assert.deepEqual(readJsonSafe(ctx.paths.manifestPath).packs.map(({ id }) => id), ['W1', 'W2', 'W3']);
+
+    // With another package able to start, a blocked package reached by --pack names only its own wait.
+    manifest.packs.push(imported('W4', ['W3']));
+    manifest.packs[3].handoff = { source: 'plan', needs: [] };
+    writeJsonAtomic(ctx.paths.manifestPath, manifest);
+    cli('manifest-ack', '--reason', '追加 W4');
+    const early = JSON.parse(fail('dispatch', '--pack', 'W4', '--dry-run').stdout).question;
+    assert.equal(early.title, '请先处理还没完成的前置包');
+    assert.match(early.body, /W4 还不能开工。\n- W4：等 W3 登记提交\n请运行 grow-loop next/);
+  } finally {
+    fs.rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
+test('preflight approval, pack insert, forced init and redaction follow the dependency rules', () => {
+  const dirs = [];
+  const workspace = (packs, config) => {
+    const setup = setupCtx(packs, config);
+    dirs.push(setup.repoDir);
+    return { ...setup, cli: (...args) => runCli(args, setup.repoDir), fail: (...args) => runCliFailure(args, setup.repoDir) };
+  };
+  try {
+    // Approving a gate continues that package only, and says when it now waits for another.
+    const gated = workspace([{ id: 'A', open_questions: ['Keep the old flow?'] }, { id: 'B' }]);
+    assert.equal(gated.cli('next').gate.reason, ALLOWED_GATE_REASONS.AMBIGUITY);
+    const manifest = readJsonSafe(gated.ctx.paths.manifestPath);
+    manifest.packs[0].depends_on = ['B'];
+    manifest.packs[1].depends_on = ['A'];
+    writeJsonAtomic(gated.ctx.paths.manifestPath, manifest);
+    assert.match(gated.fail('manifest-ack', '--reason', 'Loop through the paused package').stderr, /cycle: A -> B -> A\./);
+    delete manifest.packs[1].depends_on;
+    writeJsonAtomic(gated.ctx.paths.manifestPath, manifest);
+    gated.cli('manifest-ack', '--reason', 'A needs B first');
+    const approved = gated.cli('resume', '--decision', 'Keep it', '--action', 'approve');
+    assert.equal(approved.next.action, 'BLOCKED_DEPENDENCY');
+    assert.equal(approved.next.pack_id, 'A');
+    assert.match(approved.next.message, /^Pack A cannot start yet\. Run "grow-loop next"/);
+    assert.equal(approved.next.question.title, '请先处理还没完成的前置包');
+    const afterApproval = readJsonSafe(gated.ctx.paths.statePath);
+    assert.equal(afterApproval.packs.B.started_at, null);
+    assert.equal(afterApproval.packs.A.resolved_gates.AMBIGUITY.decision, 'Keep it');
+    assert.equal(gated.cli('next').pack_id, 'B');
+
+    // An inserted package may depend on a later one; the manifest check still rejects a cycle.
+    const inserting = workspace([{ id: 'A', depends_on: ['B'] }, { id: 'B' }]);
+    const file = path.join(inserting.repoDir, 'pack.json');
+    const insert = (pack, ...args) => {
+      writeJsonAtomic(file, pack);
+      return ['pack', 'insert', '--file', file, ...args, '--reason', `Insert ${pack.id}`];
+    };
+    assert.deepEqual(inserting.cli(...insert({ id: 'X', depends_on: ['B'] }, '--before', 'A')).updated_dependencies, ['A']);
+    assert.deepEqual(inserting.cli(...insert({ id: 'Y' }, '--after', 'B')).updated_dependencies, ['X', 'A']);
+    assert.match(inserting.fail(...insert({ id: 'Z', depends_on: ['A'] }, '--after', 'B')).stderr, /cycle: X -> Y -> Z -> A -> X\./);
+    // An unrelated insertion ahead of the active package leaves it in place.
+    assert.equal(inserting.cli('status').active_pack_id, 'B');
+    inserting.cli(...insert({ id: 'W', depends_on: [] }, '--before', 'X'));
+    assert.equal(inserting.cli('status').active_pack_id, 'B');
+    assert.deepEqual(readJsonSafe(inserting.ctx.paths.manifestPath).packs.map(({ id, depends_on }) => [id, depends_on]), [
+      ['W', []], ['X', ['B', 'Y', 'W']], ['A', ['B', 'X', 'Y']], ['B', undefined], ['Y', ['B']]
+    ]);
+    assert.equal(inserting.cli('next').pack_id, 'B');
+    // A single ID saved by an older workspace is extended, not split into characters.
+    const legacy = workspace([{ id: 'A', depends_on: 'W1' }, { id: 'W1' }, { id: 'W' }, { id: '1' }]);
+    const legacyFile = path.join(legacy.repoDir, 'pack.json');
+    writeJsonAtomic(legacyFile, { id: 'X' });
+    legacy.cli('pack', 'insert', '--file', legacyFile, '--before', 'A', '--reason', 'Insert X');
+    assert.deepEqual(readJsonSafe(legacy.ctx.paths.manifestPath).packs[1].depends_on, ['W1', 'X']);
+
+    // A forced init forgets commits, so a kept manifest that relied on one is rejected.
+    const forced = workspace([{ id: 'A', depends_on: ['B'] }, { id: 'B' }]);
+    forced.cli('record', 'external', '--pack', 'B', '--note', 'Shipped by hand');
+    const kept = readJsonSafe(forced.ctx.paths.manifestPath);
+    kept.packs.pop();
+    writeJsonAtomic(forced.ctx.paths.manifestPath, kept);
+    forced.cli('manifest-ack', '--reason', 'B is done');
+    assert.equal(forced.cli('next').pack_id, 'A');
+    assert.match(forced.fail('init', '--force').stderr, /Pack A depends on unknown pack B\./);
+    assert.equal(readJsonSafe(forced.ctx.paths.statePath).packs.B.status, 'COMMITTED');
+    // Replacing the manifest does not depend on the old config, even when it cannot be used.
+    writeJsonAtomic(forced.ctx.paths.configPath, { ...forced.ctx.config, redaction: { extra_patterns: { broken: true } } });
+    const replacement = path.join(forced.repoDir, 'replacement.json');
+    writeJsonAtomic(replacement, { project: 'fresh', packs: [{ id: 'N' }] });
+    assert.equal(forced.cli('init', '--force', '--manifest', replacement).ok, true);
+
+    // New diagnostics use the workspace redaction patterns.
+    const marker = 'fixture-private-marker';
+    const hidden = workspace([{ id: 'A', depends_on: [`${marker}-1`, 'whole-id-secret'] }],
+      { redaction: { extra_patterns: [marker, '^whole-id-secret$'] } });
+    const blocked = hidden.cli('next');
+    assert.equal(blocked.action, 'BLOCKED_DEPENDENCY');
+    assert.doesNotMatch(JSON.stringify([blocked.message, blocked.blocked_packs, blocked.question]), new RegExp(`${marker}|whole-id-secret`));
+    const leakedHandoff = path.join(hidden.repoDir, 'handoff.json');
+    writeJsonAtomic(leakedHandoff, { project: 'x', upstream_source: 'plan', packs: [{ id: 'H', title: 'H', goal: 'H',
+      depends_on: [`${marker}-3`], acceptance_criteria: [], open_questions: [], external_effects: [] }] });
+    const importError = hidden.fail('import', '--handoff', leakedHandoff, '--reason', 'Append').stderr;
+    assert.match(importError, /depends on unknown pack \[REDACTED:INTERNAL\]/);
+    assert.doesNotMatch(importError, new RegExp(marker));
+    writeJsonAtomic(leakedHandoff, { project: 'x', upstream_source: 'plan', packs: [{ id: 'whole-id-secret', title: 'H', goal: 'H',
+      depends_on: [], acceptance_criteria: [], open_questions: [], external_effects: [], decisions: 'not a list' }] });
+    const decisionError = hidden.fail('import', '--handoff', leakedHandoff, '--reason', 'Append').stderr;
+    assert.match(decisionError, /Pack \[REDACTED:INTERNAL\] decisions must be an array\./);
+    const secret = readJsonSafe(hidden.ctx.paths.manifestPath);
+    secret.packs[0].depends_on = [`${marker}-2`];
+    writeJsonAtomic(hidden.ctx.paths.manifestPath, secret);
+    const rejected = hidden.fail('manifest-ack', '--reason', 'Point at another dependency').stderr;
+    assert.match(rejected, /Pack A depends on unknown pack \[REDACTED:INTERNAL\]/);
+    assert.doesNotMatch(rejected, new RegExp(marker));
+  } finally {
+    for (const dir of dirs) fs.rmSync(dir, { recursive: true, force: true });
   }
 });
 

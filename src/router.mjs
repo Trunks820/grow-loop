@@ -5,18 +5,13 @@ import { buildRedactor } from './redact.mjs';
 import { handoffFillSteps, handoffNeeds } from './handoff.mjs';
 import { taskBriefWarnings } from './task-builder.mjs';
 import { getVerificationCommands } from './verify.mjs';
-import { ALLOWED_GATE_REASONS, createGate } from './gate.mjs';
+import { ALLOWED_GATE_REASONS, createGate, PREFLIGHT_GATE_REASONS } from './gate.mjs';
 import { addLesson, closeLessonsForPack, deferInRoundTechDebt, recordReviewTechDebt, removeLesson, selectLessonsForPack } from './lessons.mjs';
 import { getBlockingReviewSeverities } from './review-report.mjs';
 import { checkExternalCommits, readCommitFiles, readGitPosition, readWorktreeSnapshot, scanCommitScope, scanOutOfScopeChanges } from './git-watch.mjs';
 import { EXECUTABLE_NOT_FOUND, writeRunResult } from './adapters/base.mjs';
 import { buildQuestion, dispatchStillRunning, NEXT_COMMANDS } from './shell-api.mjs';
-
-const PREFLIGHT_GATE_REASONS = new Set([
-  ALLOWED_GATE_REASONS.BLAST_RADIUS_SPLIT,
-  ALLOWED_GATE_REASONS.AMBIGUITY,
-  ALLOWED_GATE_REASONS.EXTERNAL_EFFECT
-]);
+import { checkDependencies, explainBlock, selectActivePack } from './schedule.mjs';
 
 export function getBudgets(config) {
   return {
@@ -97,24 +92,24 @@ export function evaluateBlastRadius(config, packDef, packState = null) {
   };
 }
 
-export function checkDependencies(state, packDef) {
-  const missing = [];
-  for (const depId of packDef.depends_on || []) {
-    const dep = state.packs[depId];
-    if (!dep || dep.status !== 'COMMITTED') {
-      missing.push(depId);
-    }
-  }
-  return { satisfied: missing.length === 0, missing };
+function describeBlock({ id, waiting_on: waitingOn, unknown, removed, cycle }) {
+  const reasons = [
+    ...(cycle ? [`is in a dependency cycle ${cycle.join(' -> ')}`] : []),
+    ...(waitingOn.length ? [`waits for ${waitingOn.join(', ')}`] : []),
+    ...(unknown.length ? [`depends on unknown pack ${unknown.join(', ')}`] : []),
+    ...(removed.length ? [`depends on ${removed.join(', ')}, removed from the manifest before commit`] : [])
+  ];
+  return `${id} ${reasons.join('; ')}.`;
 }
 
 /**
  * Advance a PENDING pack through PREFLIGHT -> GATE_CHECK -> IMPLEMENT (or PAUSED_FOR_HUMAN).
+ * Without `packId`, select the active pack; with it, advance that pack only.
  */
-export function startOrAdvanceActivePack(ctx) {
+export function startOrAdvanceActivePack(ctx, packId = null) {
   const { stateDir, config, manifest, state } = ctx;
   if (state.loop_status === 'ABORTED') return { action: 'ABORTED' };
-  const activeId = state.active_pack_id || state.pack_order.find((id) => state.packs[id]?.status !== 'COMMITTED');
+  const activeId = packId ?? selectActivePack(state, manifest);
   if (!activeId) {
     state.loop_status = 'COMPLETED';
     state.active_pack_id = null;
@@ -122,7 +117,7 @@ export function startOrAdvanceActivePack(ctx) {
     return { action: 'COMPLETED', message: 'All work packages are committed. Run "grow-loop evidence" to generate the evidence pack.' };
   }
 
-  state.active_pack_id = activeId;
+  if (!packId) state.active_pack_id = activeId;
   const pack = state.packs[activeId];
   let packDef = getPackDef(manifest, activeId);
   if (!packDef) {
@@ -130,6 +125,26 @@ export function startOrAdvanceActivePack(ctx) {
   }
 
   if (pack.status === 'PENDING') {
+    // Selection reaches a blocked package only when no package can advance; a resumed one may wait alone.
+    const deps = checkDependencies(state, packDef);
+    if (!deps.satisfied) {
+      const { stuck, blocked } = explainBlock(state, manifest, activeId);
+      const redactor = buildRedactor(config?.redaction?.extra_patterns || []);
+      // Redact each ID before composing, so patterns anchored to a whole ID still match.
+      const shown = redactor.redactValue(blocked);
+      const lead = stuck ? 'No work package can start.'
+        : `Pack ${redactor.redactString(activeId)} cannot start yet. Run "${NEXT_COMMANDS.next}" to start a package that can.`;
+      return {
+        action: 'BLOCKED_DEPENDENCY',
+        pack_id: activeId,
+        missing_dependencies: deps.missing,
+        blocked_packs: shown,
+        question: buildQuestion(ctx, pack),
+        warnings: taskBriefWarnings(packDef, config, state.repo_dir),
+        message: `${lead} ${shown.map(describeBlock).join(' ')}`
+      };
+    }
+
     const needs = handoffNeeds(packDef);
     if (needs.length) {
       return {
@@ -145,18 +160,6 @@ export function startOrAdvanceActivePack(ctx) {
       packDef = { ...packDef, handoff: { ...packDef.handoff, needs: [] } };
       const packs = manifest.packs.map((entry) => entry.id === activeId ? packDef : entry);
       writeManifestWithReason(ctx, { ...manifest, packs }, 'Required handoff fields are complete.', 'handoff_filled');
-    }
-
-    const deps = checkDependencies(state, packDef);
-    if (!deps.satisfied) {
-      return {
-        action: 'BLOCKED_DEPENDENCY',
-        pack_id: activeId,
-        missing_dependencies: deps.missing,
-        question: buildQuestion(ctx, pack),
-        warnings: taskBriefWarnings(packDef, config, state.repo_dir),
-        message: `Pack ${activeId} waiting on uncommitted dependencies: ${deps.missing.join(', ')}`
-      };
     }
 
     if (!pack.started_at) {
@@ -271,6 +274,9 @@ export function buildNextDirective(ctx, pack, packDef) {
   };
   const injectedLessons = () => selectLessonsForPack(stateDir, packDef)
     .map(({ id, summary, rule, scope, scope_tags }) => ({ id, summary, rule, scope, scope_tags }));
+  // Commands without --pack act on the active package, so a directive for another one names it.
+  const packArg = /^[\w.-]+$/.test(pack.id) ? pack.id : JSON.stringify(pack.id);
+  const forPack = (command) => pack.id === ctx.state.active_pack_id ? command : `${command} --pack ${packArg}`;
 
   if (pack.status === 'PAUSED_FOR_HUMAN') {
     const gate = pack.gate?.reason === ALLOWED_GATE_REASONS.OUT_OF_SCOPE_CHANGE
@@ -279,7 +285,7 @@ export function buildNextDirective(ctx, pack, packDef) {
       action: 'PAUSE_FOR_HUMAN',
       ...packInfo,
       gate,
-      resume_hint: `grow-loop resume --decision "<your decision>" --action <${(pack.gate?.allowed_resume_actions || ['approve']).join('|')}>`,
+      resume_hint: forPack(`grow-loop resume --decision "<your decision>" --action <${(pack.gate?.allowed_resume_actions || ['approve']).join('|')}>`),
       question: buildQuestion(ctx, pack)
     };
   }
@@ -301,7 +307,7 @@ export function buildNextDirective(ctx, pack, packDef) {
       new_tests_policy: config?.verification?.new_tests || 'optional',
       injected_lessons: injectedLessons(),
       pending_blocking_findings: pack.pending_blocking_findings || [],
-      next_command: `${NEXT_COMMANDS.dryRun} (then ${NEXT_COMMANDS.dispatch})`
+      next_command: `${forPack(NEXT_COMMANDS.dryRun)} (then ${forPack(NEXT_COMMANDS.dispatch)})`
     };
   }
 
@@ -315,7 +321,7 @@ export function buildNextDirective(ctx, pack, packDef) {
         commands: getVerificationCommands(config, packDef),
         new_tests, timeout_sec, output_encoding, retry_once
       }),
-      next_command: `${NEXT_COMMANDS.verify} (runs global and pack commands${baseline ? ' and checks the full suite for new failures' : ''} and records exit codes); use "grow-loop record verify --failed ..." only for failures found outside those commands`
+      next_command: `${forPack(NEXT_COMMANDS.verify)} (runs global and pack commands${baseline ? ' and checks the full suite for new failures' : ''} and records exit codes); use "${forPack('grow-loop record verify --failed')} ..." only for failures found outside those commands`
     };
   }
 
@@ -333,7 +339,7 @@ export function buildNextDirective(ctx, pack, packDef) {
       reviewer_instance: reviewerInstance,
       read_only: true,
       previous_blocking_findings: pack.pending_blocking_findings || [],
-      next_command: `${NEXT_COMMANDS.review} (self: ${NEXT_COMMANDS.report})`
+      next_command: `${forPack(NEXT_COMMANDS.review)} (self: ${forPack(NEXT_COMMANDS.report)})`
     };
   }
 
@@ -352,7 +358,7 @@ export function buildNextDirective(ctx, pack, packDef) {
       ...scan.notices,
       ...(gitWatch && { git_watch: gitWatch }),
       approval_note: 'Local commit ONLY (git add explicit files + git commit). NEVER git push / merge / deploy without RELEASE gate.',
-      next_command: `Commit locally, then call: ${NEXT_COMMANDS.commit}`
+      next_command: `Commit locally, then call: ${forPack(NEXT_COMMANDS.commit)}`
     };
   }
 
@@ -989,8 +995,8 @@ export function recordReviewOutcome(ctx, payload) {
   );
 }
 
-function advanceAfterCompletion({ state, stateDir }) {
-  const nextId = state.pack_order.find((id) => state.packs[id]?.status !== 'COMMITTED') || null;
+function advanceAfterCompletion({ state, stateDir, manifest }) {
+  const nextId = selectActivePack(state, manifest);
   state.active_pack_id = nextId;
   state.loop_status = nextId ? 'RUNNING' : 'COMPLETED';
   saveState(stateDir, state);
@@ -1357,7 +1363,7 @@ export function resumeFromGate(ctx, { packId, action, decision, instance }) {
   if (PREFLIGHT_GATE_REASONS.has(prevGate?.reason) && packDef) {
     pack.status = 'PENDING';
     saveState(stateDir, state);
-    const nextDirective = startOrAdvanceActivePack(ctx);
+    const nextDirective = startOrAdvanceActivePack(ctx, pack.id);
     return {
       outcome: nextDirective.action === 'PAUSE_FOR_HUMAN' ? 'paused_next_gate' : 'approved',
       pack_id: pack.id,

@@ -92,7 +92,7 @@
 | `RELEASE` | `approve` 记录批准并回到执行阶段，`abort` 终止。 |
 | `MANIFEST_CHANGED` | `confirm` 确认这份清单改动并登记原因（必填）。 |
 | `NEEDS_FILL` | `options` 为空。按正文补齐工作区的 `manifest.json`，确认改动后再运行 `next`。 |
-| `BLOCKED_DEPENDENCY` | `options` 为空。按正文处理未提交的前置包，再运行 `next`。 |
+| `BLOCKED_DEPENDENCY` | `options` 为空。只在没有包能开工时出现，正文逐个列出剩下的包卡在哪：在等哪个包、依赖的包不存在、依赖的包已从清单删掉但没做完，或者和别的包互相等。改清单里的依赖并确认，或用 `record external` 登记前置包，再运行 `next`。用 `--pack` 指到还在等的包而别的包能开工时，正文只列这个包在等什么，并请你先运行 `next`。 |
 
 如果执行者因为范围外的文件停下，人同意改这些文件，先用 `grow-loop pack scope` 扩范围，再选 `continue`。用 `answer` 回填时传 `--text`，用 `resume` 时传 `--decision`。继续后回到 `IMPLEMENT`，保留修复次数且不生成教训。下次派活默认续用当前实例保存的实现会话，找不到会话时会新开并在 `warnings` 提醒。任务书开头会列出停下的原因、决定原话和暂停后新加进范围的文件。旧状态里的关口仍可按原有选项回填。
 
