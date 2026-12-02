@@ -64,7 +64,7 @@ Read the code the package touches and fill these fields so the executor can act 
 | 要一起改的文件 | `co_change_files` | Files that need to change together. Keep the authorized paths in `scope_files`. |
 | 要保住的旧行为 | `preserve_behaviors` | Existing behavior the implementer and both review rounds must check. |
 
-Copy approved decisions verbatim into `decisions` (grow-me handoffs carry them). `NEEDS_FILL` blocks an imported package until `scope_files`, `risk`, and `tags` are filled. Acknowledge your own edits with `grow-loop manifest-ack --reason "<what you filled>"`. A change to a package's goal, scope, or acceptance needs the human's approval first. Record their words as the reason. [Manifest fields](docs/UPSTREAM-BRIDGE.md#fill-the-required-fields)
+Copy approved decisions verbatim into `decisions` (grow-me handoffs carry them). `NEEDS_FILL` blocks a package that lacks a `goal`, `scope_files` or `acceptance_criteria`, and an imported package that also lacks `risk` or `tags`. Acknowledge your own edits with `grow-loop manifest-ack --reason "<what you filled>"`. A change to a package's goal, scope, or acceptance needs the human's approval first. Record their words as the reason. [Manifest fields](docs/UPSTREAM-BRIDGE.md#fill-the-required-fields)
 
 ### Step 2 — Read the next action and dispatch implementation
 

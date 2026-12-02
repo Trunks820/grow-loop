@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { statSync } from 'node:fs';
-import { handoffNeeds } from './handoff.mjs';
+import { packNeeds } from './handoff.mjs';
 import { loadLessons } from './lessons.mjs';
 import { buildRedactor } from './redact.mjs';
 import { getPackDef, resumeFromGate } from './router.mjs';
@@ -81,7 +81,9 @@ const ACTION_LABELS = {
 };
 
 const HANDOFF_FIELDS = {
+  goal: '这个包要做成什么（goal，一句话）',
   scope_files: '允许改动的文件列表（scope_files，至少填一项）',
+  acceptance_criteria: '验收标准（acceptance_criteria，至少一条人能看到结果的检查）',
   risk: '风险等级（risk，填写 low、medium 或 high）',
   tags: '功能标签（tags，至少填一项）'
 };
@@ -201,7 +203,7 @@ export function buildQuestion(ctx, pack) {
   const redactor = buildRedactor(ctx.config?.redaction?.extra_patterns || []);
   const packId = redactor.redactString(pack.id);
   if (!checkDependencies(ctx.state, packDef).satisfied) return blockedQuestion(ctx, pack, redactor);
-  const needs = handoffNeeds(packDef);
+  const needs = packNeeds(packDef);
   if (!needs.length) return null;
   return question(ctx, 'NEEDS_FILL', [pack.id, packDef, needs], '开工前请补齐清单字段',
     `请在工作区的 manifest.json 里找到 ${packId}，补齐以下字段。\n${bullets(needs.map((field) => HANDOFF_FIELDS[field]))}\n这些字段在清单里填写。补完后确认清单改动，再运行 grow-loop next。`, []);
@@ -291,7 +293,7 @@ export function buildShellStatus(ctx) {
       tier1_repairs: pack.tier1_repairs ?? 0,
       tier2_repairs: pack.tier2_repairs ?? 0,
       review_rounds: pack.review_rounds ?? 0,
-      needs: handoffNeeds(packDefs.get(id)),
+      needs: pack.status === 'PENDING' ? packNeeds(packDefs.get(id)) : [],
       inflight_run: run ? { stage: run.stage ?? null, started_at: run.started_at ?? null } : null,
       commit: pack.commit?.sha ?? null,
       completed_externally: pack.completed_externally ?? null,

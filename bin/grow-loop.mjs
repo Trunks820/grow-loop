@@ -38,6 +38,7 @@ import {
   recordReviewOutcome,
   recordVerifyOutcome,
   requireHandoffPreflight,
+  requirePackFields,
   resolveTierInstance,
   resumeFromGate,
   startOrAdvanceActivePack
@@ -53,7 +54,7 @@ import { getVerificationCommands, recordVerificationBaseline, runVerification } 
 import { parseReviewReport } from '../src/review-report.mjs';
 import { ALLOWED_GATE_REASONS } from '../src/gate.mjs';
 import { checkExternalCommits, readGitHeadCommit } from '../src/git-watch.mjs';
-import { handoffFillSteps, handoffNeeds, readHandoff } from '../src/handoff.mjs';
+import { packFillSteps, packNeeds, readHandoff } from '../src/handoff.mjs';
 import { packDependencies, validateDependencies } from '../src/schedule.mjs';
 import { acknowledgeManifest, answerQuestion, buildQuestion, buildShellStatus, dispatchStillRunning } from '../src/shell-api.mjs';
 
@@ -245,9 +246,9 @@ function cmdInit(flags) {
 
 function summarizeHandoff(packs, config) {
   const redactor = buildRedactor(config?.redaction?.extra_patterns || []);
-  const importedPacks = packs.map((pack) => ({ id: redactor.redactString(pack.id), needs: handoffNeeds(pack) }));
+  const importedPacks = packs.map((pack) => ({ id: redactor.redactString(pack.id), needs: packNeeds(pack) }));
   const needs = importedPacks.flatMap((pack) => pack.needs);
-  return { imported_packs: importedPacks, next_steps: needs.length ? handoffFillSteps(needs) : [] };
+  return { imported_packs: importedPacks, next_steps: needs.length ? packFillSteps(needs) : [] };
 }
 
 function cmdImport(flags) {
@@ -289,7 +290,7 @@ function cmdStatus(flags) {
   const packDefs = new Map(ctx.manifest.packs.map((pack) => [pack.id, pack]));
   const summary = ctx.state.pack_order.map((id) => {
     const p = ctx.state.packs[id];
-    const needs = handoffNeeds(packDefs.get(id));
+    const needs = p.status === 'PENDING' ? packNeeds(packDefs.get(id)) : [];
     return {
       id: p.id,
       title: p.title,
@@ -675,6 +676,7 @@ async function cmdDispatch(flags) {
   if (pack.status === 'COMMITTED') throw new Error(`Pack ${packId} is already committed.`);
   if (ctx.state.loop_status === 'ABORTED') throw new Error('The loop was aborted.');
   requireHandoffPreflight(pack, packDef, ctx);
+  requirePackFields(pack, packDef, ctx);
 
   const stage = String(flags.stage || (pack.status === 'REVIEW' ? 'review' : 'implement')).toLowerCase();
   if (!['review', 'implement'].includes(stage)) throw new Error('Use --stage implement or review.');

@@ -66,19 +66,19 @@ Use a loop manifest for a hand-authored package list, or import a JSON handoff f
 |---|---|---|
 | `id` | Yes | Unique pack ID (e.g., `W01`, `W02`). Determines dependency graph and run directories. |
 | `title` | Yes | Short human-readable title shown in `status`, `task.md`, and `evidence.md`. |
-| `goal` | Yes | Bounded objective injected into `task.md`. |
+| `goal` | Yes | Bounded objective injected into `task.md`. A package without a non-empty goal stops at `NEEDS_FILL` before it starts. |
 | `depends_on` | No | Pack IDs that must be `COMMITTED` before this pack starts. They may name a later pack: `next` skips a waiting pack and starts the first one that can. Manifest writes reject a dependency cycle and an ID that is neither in the manifest nor a committed package. [Package start](LOOP-RULES.md#1-package-start) |
 | `risk` | For handoffs | `"low"` \| `"medium"` \| `"high"`. `"high"` auto-starts at `tier2`. |
 | `estimated_files` | No | `>= 25` auto-starts at `tier2`; `>= 50` triggers `PAUSED_FOR_HUMAN` (`BLAST_RADIUS_SPLIT`). |
 | `cross_module` | No | `true` auto-starts at `tier2` (configurable via `blast_radius.escalate_tier2_cross_module`). |
 | `tier` | No | `"tier1"` or `"tier2"`. Takes priority over automatic tier selection at preflight. The split and approval gates still apply. Use `pack tier` for in-progress changes. |
-| `scope_files` | For handoffs | File paths or glob patterns that define the package scope and appear in `task.md`. Also used as a lower bound for `estimated_files`. Dispatch warns about directory entries here or in `co_change_files`. |
+| `scope_files` | Yes | File paths or glob patterns that define the package scope and appear in `task.md`. A package without at least one entry stops at `NEEDS_FILL` before it starts. Also used as a lower bound for `estimated_files`. Dispatch warns about directory entries here or in `co_change_files`. |
 | `pitfalls` | No | Array of string warnings that name specific code using backticks, file paths, or identifiers such as `itemRepo.findById` or `findById()`. |
 | `co_change_files` | No | Array of repo-relative file paths or glob patterns for files that the coordinator expects to change together. Keep authorized files in `scope_files`. |
 | `preserve_behaviors` | No | Array of strings describing existing behavior. Included in implementation, repair, and both review rounds. |
 | `decisions` | No | Array of objects with `question`, verbatim `decision`, and an optional `at` timestamp (ISO 8601 or `null`). Task briefs include these alongside package questions and recorded gate decisions. `init`, `import`, `manifest-ack` and other manifest writes reject an entry without a non-empty `question` and `decision`. |
 | `forwarded_findings` | No | Findings added by `forward`. Each entry has `from_pack_id`, `content`, `reason`, and `at` (ISO 8601 timestamp). They appear in initial and repair implementation prompts. |
-| `acceptance_criteria` | No | Observable verification criteria injected into `task.md` and checked during `VERIFY`/`REVIEW`. |
+| `acceptance_criteria` | Yes | Observable verification criteria injected into `task.md` and checked during `VERIFY`/`REVIEW`. A package without at least one criterion stops at `NEEDS_FILL` before it starts. |
 | `verify_commands` | No | Array of local verification commands. Runs after global `verification.commands` and appears in implementation and repair briefs. Dispatch warns when a command names a test file that matches no path or glob in either scope list. Command arguments that are themselves patterns are skipped. |
 | `open_questions` | No | Non-empty array triggers `PAUSED_FOR_HUMAN` (`AMBIGUITY`) before `IMPLEMENT`. |
 | `external_effects` | No | Non-empty array (e.g., `["prod-db-migration", "webhook-notify"]`) triggers `PAUSED_FOR_HUMAN` (`EXTERNAL_EFFECT`) before `IMPLEMENT`. |
@@ -121,8 +121,8 @@ Run commands from the target repository or keep using the same `--repo` and `--s
 
 ### Fill the required fields
 
-1. Check the import output or run `grow-loop status` to see which packages need `scope_files`, `risk`, or `tags`.
-2. Set `scope_files` and `tags` to non-empty lists and `risk` to `low`, `medium`, or `high`. After editing `manifest.json`, run `grow-loop manifest-ack --reason "<reason>"` in the same workspace. To add scope files through the CLI, use `grow-loop pack scope --id <ID> --add <file> --reason "<reason>"`.
+1. Check the import output or run `grow-loop status` to see which packages need fields. Every package needs a `goal` and non-empty `scope_files` and `acceptance_criteria`, hand-written or imported. An imported package also needs `risk` and `tags`.
+2. Write `goal` as one sentence, set `scope_files`, `acceptance_criteria` and `tags` to non-empty lists, and set `risk` to `low`, `medium`, or `high`. After editing `manifest.json`, run `grow-loop manifest-ack --reason "<reason>"` in the same workspace. To add scope files through the CLI, use `grow-loop pack scope --id <ID> --add <file> --reason "<reason>"`.
 3. Run `grow-loop next`. `NEEDS_FILL` keeps the package pending and lists the remaining fields. Once the fields are complete, `next` clears `handoff.needs` and runs the regular preflight. Open questions trigger `AMBIGUITY`, and external effects trigger `EXTERNAL_EFFECT` before implementation.
 
 After a manual edit, use `grow-loop status` to review the diff before `manifest-ack`. Acknowledgment records the diff and reason as `manifest_changed` in `events.jsonl`, updates `manifest.snapshot.json`, and syncs the pack order and active pack. Committed and removed pack records are retained.

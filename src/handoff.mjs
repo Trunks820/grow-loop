@@ -57,7 +57,7 @@ export function readHandoff(filePath, existingIds = [], redactor = defaultRedact
       id, title, goal, ...fields, ...(decisions.length && { decisions }),
       upstream_ref: `${sourceRef}#${id}`, handoff: { source }
     };
-    pack.handoff.needs = handoffNeeds(pack);
+    pack.handoff.needs = packNeeds(pack);
     return pack;
   });
   const manifest = { project, upstream_source, packs };
@@ -69,18 +69,33 @@ function hasTextEntries(value) {
   return Array.isArray(value) && value.length > 0 && value.every((item) => typeof item === 'string' && item.trim());
 }
 
-export function handoffNeeds(pack) {
+/**
+ * Fields a package must have before it starts: what it delivers, which files it may change and
+ * how it is accepted. Imported packages also need a risk and tags.
+ */
+export function packNeeds(pack) {
   const needs = [];
-  if (!pack?.handoff) return needs;
+  if (!pack) return needs;
+  if (typeof pack.goal !== 'string' || !pack.goal.trim()) needs.push('goal');
   if (!hasTextEntries(pack.scope_files)) needs.push('scope_files');
+  if (!hasTextEntries(pack.acceptance_criteria)) needs.push('acceptance_criteria');
+  if (!pack.handoff) return needs;
   if (!['low', 'medium', 'high'].includes(pack.risk)) needs.push('risk');
   if (!hasTextEntries(pack.tags)) needs.push('tags');
   return needs;
 }
 
-export function handoffFillSteps(needs) {
+const FILL_HINTS = {
+  goal: 'goal is one sentence saying what the package delivers',
+  scope_files: 'scope_files lists the files the package may change',
+  acceptance_criteria: 'acceptance_criteria lists at least one check a person can observe',
+  risk: 'risk is low, medium, or high',
+  tags: 'tags lists at least one tag'
+};
+
+export function packFillSteps(needs) {
   return [
-    'Edit the listed fields in the workspace manifest.json. Set risk to low, medium, or high and use non-empty arrays for scope_files and tags.',
+    `Fill the package in the workspace manifest.json: ${[...new Set(needs)].map((field) => FILL_HINTS[field]).join('; ')}.`,
     'Run: grow-loop manifest-ack --reason "<reason>"',
     ...(needs.includes('scope_files') ? ['To add scope files via the CLI, run: grow-loop pack scope --id <ID> --add <file> --reason "<reason>"'] : [])
   ];

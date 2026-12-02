@@ -39,6 +39,7 @@ node /path/to/grow-loop/bin/grow-loop.mjs next
 - 还没开工的包，要等 `depends_on` 里的包都登记提交才能开工。排在前面但还在等的包会被跳过，先做后面能开工的包，前置包提交后再回来做它。依赖可以指向清单后面的包，CLI 不改清单顺序。
 - 当前包已经开工（实现、验证、审查、待提交）或停在人工关口时，`next` 一直返回它，不会跳到别的包。已经排到、前置包也齐了的包同样保留，改清单顺序不会把它换掉，只影响之后挑包。
 - 剩下的包都开不了工时，`next` 返回 `BLOCKED_DEPENDENCY`，逐个列出每个包卡在哪：在等哪个包、依赖的包不存在、依赖的包已从清单删掉但没做完，或者和别的包互相等。改清单里的 `depends_on` 并确认清单改动，或用 `record external` 登记已在 loop 外做完的前置包，再运行 `next`。
+- 包开工前要有目标（`goal`）、至少一个范围文件（`scope_files`）和至少一条验收标准（`acceptance_criteria`），从 grow-me 导入的包还要有 `risk` 和 `tags`。缺了 `next` 返回 `NEEDS_FILL` 并列出缺的字段，包不开工，`dispatch` 和 `record implement` 也不放行。已经开工的包不再检查。
 - `init`、`import`、`manifest-ack`、`pack insert` 以及其他改到依赖的清单写入，遇到互相等的包或指向不存在的包会直接报错。`init --force` 会清掉提交记录，所以沿用的清单也要过这道检查。已经保存的旧工作区照常打开，改到依赖时才检查。
 
 ## 命令清单

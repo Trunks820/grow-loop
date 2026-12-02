@@ -151,6 +151,17 @@ function fixtureCommit(repoDir, message, ...files) {
   return fixtureGit(repoDir, 'rev-parse', 'HEAD');
 }
 
+// A package needs a goal, scope and acceptance criteria before it starts. Fixtures for other rules
+// get placeholders. The placeholder scope file is never created, so real changes stay out of scope.
+function startablePack(pack) {
+  return {
+    goal: pack.title ?? pack.id,
+    ...(!pack.handoff && { scope_files: ['fixture-scope.txt'] }),
+    acceptance_criteria: ['Fixture acceptance'],
+    ...pack
+  };
+}
+
 function setupCtx(packs, configOverrides = {}) {
   const repoDir = makeTempDir('grow-loop-repo-');
   const stateDir = resolveStateDir(repoDir);
@@ -178,7 +189,7 @@ function setupCtx(packs, configOverrides = {}) {
     config.routing.tier2 = 'tier2-cli';
     config.routing.reviewer = 'reviewer-cli';
   }
-  const manifest = { project: 'unit-test-proj', packs };
+  const manifest = { project: 'unit-test-proj', packs: packs.map(startablePack) };
   fs.mkdirSync(stateDir, { recursive: true });
   writeJsonAtomic(path.join(stateDir, 'config.json'), config);
   writeJsonAtomic(path.join(stateDir, 'manifest.json'), manifest);
@@ -329,7 +340,7 @@ test('init --handoff preserves plan order and gates preflight until required fie
   };
   const second = {
     id: 'W2', title: 'Second package', goal: 'Verify the changes', depends_on: ['W9'],
-    acceptance_criteria: [], open_questions: [], external_effects: [],
+    acceptance_criteria: ['AC-16 · Verification passes'], open_questions: [], external_effects: [],
     scope_files: ['src/verify.mjs'], tags: ['verification']
   };
   const source = { project: 'test-project', upstream_source: 'test-plan', packs: [first, second] };
@@ -403,6 +414,62 @@ test('init --handoff preserves plan order and gates preflight until required fie
   }
 });
 
+test('a hand-written package without a goal, scope or acceptance criteria does not start', () => {
+  const repoDir = makeTempDir('grow-loop-pack-fields-');
+  const cli = (...args) => runCli(args, repoDir);
+  const fail = (...args) => runCliFailure(args, repoDir);
+  try {
+    const sourcePath = path.join(repoDir, 'delivery.json');
+    writeJsonAtomic(sourcePath, { project: 'fields', packs: [
+      { id: 'W1', title: 'Write the notice', goal: '  ', scope_files: [] },
+      { id: 'W2', title: 'Send the notice', goal: 'Send it', scope_files: ['src/send.mjs'], acceptance_criteria: ['  '] }
+    ] });
+    const init = cli('init', '--manifest', sourcePath);
+    const paths = getStatePaths(init.state_dir);
+    assert.deepEqual(cli('status').packs.map(({ id, needs }) => ({ id, needs })), [
+      { id: 'W1', needs: ['goal', 'scope_files', 'acceptance_criteria'] },
+      { id: 'W2', needs: ['acceptance_criteria'] }
+    ]);
+
+    const stop = cli('next');
+    assert.equal(stop.action, 'NEEDS_FILL');
+    assert.equal(stop.pack_id, 'W1');
+    assert.deepEqual(stop.needs, ['goal', 'scope_files', 'acceptance_criteria']);
+    assert.ok(stop.next_steps[0].includes('acceptance_criteria lists at least one check'));
+    assert.ok(stop.next_steps.some((step) => step.includes('pack scope')));
+    const shell = cli('status', '--format', 'shell');
+    assert.equal(shell.question.kind, 'NEEDS_FILL');
+    assert.ok(shell.question.body.includes('验收标准（acceptance_criteria'));
+    assert.ok(shell.question.body.includes('这个包要做成什么（goal'));
+    assert.match(fail('dispatch', '--dry-run').stderr, /fill the package fields/);
+    assert.match(fail('record', 'implement', '--passed').stderr, /fill the package fields/);
+    assert.match(fail('dispatch', '--dry-run', '--pack', 'W2').stderr, /fill the package fields/);
+    const state = readJsonSafe(paths.statePath);
+    assert.equal(state.packs.W1.status, 'PENDING');
+    assert.ok(!state.packs.W1.started_at);
+    assert.ok(!readEvents(paths.eventsPath).some(({ type }) => type === 'preflight_evaluated'));
+
+    const manifest = readJsonSafe(paths.manifestPath);
+    Object.assign(manifest.packs[0], { goal: 'Write the notice text', scope_files: ['src/notice.mjs'], acceptance_criteria: ['The notice names the event'] });
+    writeJsonAtomic(paths.manifestPath, manifest);
+    cli('manifest-ack', '--reason', 'Fill W1');
+    const started = cli('next');
+    assert.equal(started.action, 'IMPLEMENT');
+    assert.equal(started.pack_id, 'W1');
+    assert.equal(cli('status').packs[0].needs, undefined);
+
+    // A started package keeps going when its criteria are edited away.
+    manifest.packs[0].acceptance_criteria = [];
+    writeJsonAtomic(paths.manifestPath, manifest);
+    cli('manifest-ack', '--reason', 'Drop the old criterion');
+    assert.equal(cli('next').action, 'IMPLEMENT');
+    assert.equal(cli('status').packs[0].needs, undefined);
+    assert.equal(cli('record', 'implement', '--passed', '--summary', 'Notice written').outcome, 'ready_for_verify');
+  } finally {
+    fs.rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
 test('import --handoff audits appends and init --force --handoff shares the replacement rules', () => {
   const repoDir = makeTempDir('grow-loop-handoff-import-');
   const cli = (...args) => runCli(args, repoDir);
@@ -419,7 +486,7 @@ test('import --handoff audits appends and init --force --handoff shares the repl
     revision: 4, limits: {}, packs: [importedPack]
   };
   try {
-    writeJsonAtomic(path.join(repoDir, 'local.json'), { project: 'local', packs: [{ id: 'LOCAL' }] });
+    writeJsonAtomic(path.join(repoDir, 'local.json'), { project: 'local', packs: [startablePack({ id: 'LOCAL' })] });
     const { state_dir } = cli('init', '--manifest', 'local.json');
     const paths = getStatePaths(state_dir);
     const append = ['import', '--handoff', file, '--reason', 'Append planned review'];
@@ -482,7 +549,7 @@ test('handoff decisions reach the brief verbatim and malformed decisions stop at
   const decision = '你选：邮件 通知；短信\n你的原话：  都要 `notify()`\r ';
   const pack = {
     id: 'W1', title: 'Notify', goal: 'Send the notice', depends_on: [],
-    acceptance_criteria: [], open_questions: [], external_effects: [],
+    acceptance_criteria: ['A notice is sent'], open_questions: [], external_effects: [],
     decisions: [{ question: '用哪种通知？', decision }],
     scope_files: ['src/notify.mjs'], tags: ['notify']
   };
@@ -534,7 +601,7 @@ test('the confirmed manifest replaces a removed active pack, preserves history, 
         { id: 'REMOVED', title: 'Remove legacy checkout' },
         { id: 'DONE', title: 'Validate checkout', risk: 'low' },
         { id: 'KEEP', title: 'Update checkout docs' }
-      ]
+      ].map(startablePack)
     };
     const importPath = path.join(repoDir, 'delivery.json');
     writeJsonAtomic(importPath, manifest);
@@ -716,7 +783,7 @@ test('next runs a reverse-ordered plan through the full flow in dependency order
       { id: 'W2', title: 'Session store', depends_on: ['W1'], scope_files: ['session.txt'] },
       { id: 'W1', title: 'Login API', open_questions: ['Keep the old endpoint?'], scope_files: ['api.txt'] },
       { id: 'W4', title: 'Docs', scope_files: ['docs.txt'] }
-    ] });
+    ].map(startablePack) });
     cli('init', '--manifest', planPath);
     fixtureCommit(repoDir, 'fixture baseline', '.gitignore');
 
@@ -919,7 +986,7 @@ test('workspace commands block on manifest changes until a reason is recorded', 
         { id: 'A', acceptance_criteria: ['Refund is recorded'], tags: ['billing'] },
         { id: 'B' },
         { id: 'C' }
-      ]
+      ].map(startablePack)
     };
     const sourcePath = path.join(repoDir, 'source.json');
     writeJsonAtomic(sourcePath, manifest);
@@ -933,7 +1000,7 @@ test('workspace commands block on manifest changes until a reason is recorded', 
         { id: 'B' },
         { id: 'A', acceptance_criteria: ['Refund and receipt are recorded'], access_token: 'dummy-value' },
         { id: 'D' }
-      ],
+      ].map(startablePack),
       project: 'payments'
     };
     writeJsonAtomic(paths.manifestPath, edited);
@@ -1110,12 +1177,12 @@ test('mid-loop pack commands audit insertions, pending tier overrides, scope and
   const fail = (...args) => runCliFailure(args, repoDir);
   const definition = path.join(repoDir, 'pack.json');
   try {
-    fs.writeFileSync(definition, '\uFEFF' + JSON.stringify({ id: 'PRE', goal: '准备一份测试数据' }), 'utf8');
+    fs.writeFileSync(definition, '\uFEFF' + JSON.stringify(startablePack({ id: 'PRE', goal: '准备一份测试数据' })), 'utf8');
     const before = cli('pack', 'insert', '--file', definition, '--before', 'A', '--reason', '补前置数据');
     assert.deepEqual(before, { ok: true, pack_id: 'PRE', position: 'before', anchor_id: 'A', index: 0, updated_dependencies: ['A'] });
     assert.equal(cli('next').pack_id, 'PRE');
 
-    writeJsonAtomic(definition, { id: 'MID', goal: '核对回执' });
+    writeJsonAtomic(definition, startablePack({ id: 'MID', goal: '核对回执' }));
     assert.match(fail('pack', 'insert', '--file', definition, '--before', 'PRE', '--reason', '前插').stderr, /Use --after PRE/);
     const after = cli('pack', 'insert', '--file', definition, '--after', 'A', '--reason', '先核对回执');
     assert.deepEqual(after, { ok: true, pack_id: 'MID', position: 'after', anchor_id: 'A', index: 2, updated_dependencies: ['B', 'C'] });
@@ -2368,7 +2435,7 @@ test('grow-loop verify runs configured commands itself; self-reported passes nee
     const manifestPath = path.join(repoDir, 'verify-manifest.json');
     writeJsonAtomic(manifestPath, {
       project: 'verify-demo',
-      packs: [{ id: 'W01', title: 'Add a file checked by verification', acceptance_criteria: ['fixed.txt exists'] }]
+      packs: [startablePack({ id: 'W01', title: 'Add a file checked by verification', acceptance_criteria: ['fixed.txt exists'] })]
     });
     runCli(['init', '--repo', repoDir, '--profile', 'standard-test', '--manifest', manifestPath]);
     const configPath = path.join(repoDir, '.loop', 'config.json');
@@ -3164,7 +3231,7 @@ test('dispatch previews warn about incomplete briefs, scan references and create
   const cli = (...args) => runCli([...args, '--state-dir', stateDir], repoDir);
   try {
     fs.mkdirSync(path.join(repoDir, 'src', 'a'), { recursive: true });
-    const pack = { id: 'W3', scope_files: ['src\\a\\b.py', 'src/*.mjs', 'src/missing.ts'] };
+    const pack = startablePack({ id: 'W3', scope_files: ['src\\a\\b.py', 'src/*.mjs', 'src/missing.ts'] });
     const manifestPath = path.join(root, 'delivery.json');
     writeJsonAtomic(manifestPath, { packs: [pack] });
     cli('init', '--manifest', manifestPath);
@@ -3288,7 +3355,7 @@ test('dispatch warns about scope directories and unscoped tests named by package
     fs.mkdirSync(path.join(repoDir, 'tests', 'generated'), { recursive: true });
     pack.verify_commands.push(`pytest ${shellQuote(path.join(repoDir, 'test', 'test_allowed.py').replaceAll('\\', '/'))}`);
     pack.verify_commands.push(`pytest ${shellQuote(path.join(repoDir, 'tests', 'absolute.py').replaceAll('\\', '/'))}`);
-    writeJsonAtomic(ctx.paths.manifestPath, { ...ctx.manifest, packs: [pack, ctx.manifest.packs[1]] });
+    writeJsonAtomic(ctx.paths.manifestPath, { ...ctx.manifest, packs: [startablePack(pack), ctx.manifest.packs[1]] });
     cli('manifest-ack', '--reason', '确认验证命令');
     const initial = cli('next');
     assert.equal(initial.action, 'IMPLEMENT');
@@ -3895,7 +3962,7 @@ test('self dispatch records implementation and review time and commit checks fla
     const manifest = { packs: [
       { id: 'self-pack', scope_files: ['app.js'] },
       { id: 'external-pack', scope_files: ['next.js'], co_change_files: ['approved.log'] }
-    ] };
+    ].map(startablePack) };
     writeJsonAtomic(manifestPath, manifest);
     cli('init', '--manifest', manifestPath);
     const cfg = readJsonSafe(paths.configPath);
