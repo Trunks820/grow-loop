@@ -96,11 +96,6 @@ const FILL_HINTS = {
   tags: 'tags lists at least one tag'
 };
 
-// An implementation dispatched while pending, before these fields were required, keeps its run.
-export function startNeeds(pack, packDef, repoDir) {
-  return pack?.inflight_run?.stage === 'implement' ? [] : packNeeds(packDef, repoDir);
-}
-
 export function packFillSteps(needs) {
   return [
     `Fill the package in the workspace manifest.json: ${[...new Set(needs)].map((field) => FILL_HINTS[field]).join('; ')}.`,

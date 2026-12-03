@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { statSync } from 'node:fs';
-import { startNeeds } from './handoff.mjs';
+import { packNeeds } from './handoff.mjs';
 import { loadLessons } from './lessons.mjs';
 import { buildRedactor } from './redact.mjs';
 import { getPackDef, resumeFromGate } from './router.mjs';
@@ -208,7 +208,7 @@ export function buildQuestion(ctx, pack) {
   const redactor = buildRedactor(ctx.config?.redaction?.extra_patterns || []);
   const packId = redactor.redactString(pack.id);
   if (!checkDependencies(ctx.state, packDef).satisfied) return blockedQuestion(ctx, pack, redactor);
-  const needs = startNeeds(pack, packDef, ctx.state.repo_dir);
+  const needs = packNeeds(packDef, ctx.state.repo_dir);
   if (!needs.length) return null;
   return question(ctx, 'NEEDS_FILL', [pack.id, packDef, needs], '开工前请补齐清单字段',
     `请在工作区的 manifest.json 里找到 ${packId}，补齐以下字段。\n${bullets(needs.map((field) => HANDOFF_FIELDS[field]))}\n这些字段在清单里填写。补完后确认清单改动，再运行 grow-loop next。`, []);
@@ -298,7 +298,7 @@ export function buildShellStatus(ctx) {
       tier1_repairs: pack.tier1_repairs ?? 0,
       tier2_repairs: pack.tier2_repairs ?? 0,
       review_rounds: pack.review_rounds ?? 0,
-      needs: pack.status === 'PENDING' ? startNeeds(pack, packDefs.get(id), state.repo_dir) : [],
+      needs: pack.status === 'PENDING' ? packNeeds(packDefs.get(id), state.repo_dir) : [],
       inflight_run: run ? { stage: run.stage ?? null, started_at: run.started_at ?? null } : null,
       commit: pack.commit?.sha ?? null,
       completed_externally: pack.completed_externally ?? null,

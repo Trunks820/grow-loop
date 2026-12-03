@@ -75,7 +75,7 @@ export function buildProgressReport(ctx) {
   const notes = packs.flatMap((pack) => {
     const note = pack.completion_note;
     if (note) return note.missing?.length ? [`${show(pack.id)}（缺：${note.missing.join('、')}）`] : [];
-    const implemented = IMPLEMENTED.has(pack.status) || (pack.status === 'COMMITTED' && pack.commit);
+    const implemented = IMPLEMENTED.has(pack.status) || getRepairRounds(pack) > 0 || (pack.status === 'COMMITTED' && pack.commit);
     return implemented ? [`${show(pack.id)}（没有完成说明）`] : [];
   });
 

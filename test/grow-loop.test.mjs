@@ -154,12 +154,6 @@ function fixtureCommit(repoDir, message, ...files) {
 
 // A package needs a goal, scope and acceptance criteria before it starts. Fixtures for other rules
 // get placeholders. The placeholder scope file is never created, so real changes stay out of scope.
-function writeFixturePack(dir, pack) {
-  const file = path.join(dir, `pack-${pack.id}.json`);
-  writeJsonAtomic(file, pack);
-  return file;
-}
-
 function startablePack(pack) {
   return {
     goal: pack.title ?? pack.id,
@@ -1660,7 +1654,7 @@ test('report counts packages, repairs, verifications and missing notes straight 
   }
 });
 
-test('checks added in this version keep earlier runs working and reject scope outside the repository', () => {
+test('a pending package without its fields cannot record a result, and scope must name repository files', () => {
   const { repoDir, ctx } = setupCtx([{ id: 'A', scope_files: ['src/a.mjs'] }, { id: 'B', scope_files: ['src/b.mjs'] }]);
   const cli = (...args) => runCli(args, repoDir);
   try {
@@ -1668,26 +1662,20 @@ test('checks added in this version keep earlier runs working and reject scope ou
     assert.deepEqual(packNeeds({ goal: 'g', scope_files: ['../outside.mjs', 'src/new.mjs'], acceptance_criteria: ['x'] }, repoDir), []);
     assert.deepEqual(packNeeds({ goal: 'g', scope_files: [path.join(repoDir, 'src', 'in.mjs')], acceptance_criteria: ['x'] }, repoDir), []);
 
-    // A package dispatched while pending, before its fields were required, can still record its result.
+    // No exception for a run dispatched while pending: fill the fields, then record the result.
     cli('dispatch', '--pack', 'B');
     assert.equal(readJsonSafe(ctx.paths.statePath).packs.B.status, 'PENDING');
     const manifest = readJsonSafe(ctx.paths.manifestPath);
     manifest.packs[1].acceptance_criteria = [];
     writeJsonAtomic(ctx.paths.manifestPath, manifest);
     cli('manifest-ack', '--reason', 'Older manifest without criteria');
-    assert.equal(cli('status').packs[1].needs, undefined);
-    assert.deepEqual(cli('status', '--format', 'shell').packs[1].needs, []);
+    assert.deepEqual(cli('status').packs[1].needs, ['acceptance_criteria']);
+    assert.match(runCliFailure(['record', 'implement', '--pack', 'B', '--passed'], repoDir).stderr, /fill the package fields/);
+    assert.match(runCliFailure(['dispatch', '--pack', 'B'], repoDir).stderr, /fill the package fields/);
+    manifest.packs[1].acceptance_criteria = ['B works'];
+    writeJsonAtomic(ctx.paths.manifestPath, manifest);
+    cli('manifest-ack', '--reason', 'Restore B criteria');
     assert.equal(cli('record', 'implement', '--pack', 'B', '--passed', '--summary', 'done').outcome, 'ready_for_verify');
-
-    // A review run on a pending package does not stand in for the implementation.
-    cli('pack', 'insert', '--file', writeFixturePack(repoDir, startablePack({ id: 'C', scope_files: ['src/c.mjs'] })),
-      '--after', 'B', '--reason', 'Add C');
-    cli('dispatch', '--pack', 'C', '--stage', 'review');
-    const withC = readJsonSafe(ctx.paths.manifestPath);
-    withC.packs.find(({ id }) => id === 'C').acceptance_criteria = [];
-    writeJsonAtomic(ctx.paths.manifestPath, withC);
-    cli('manifest-ack', '--reason', 'Drop C criteria');
-    assert.match(runCliFailure(['record', 'implement', '--pack', 'C', '--passed'], repoDir).stderr, /fill the package fields/);
 
     fs.mkdirSync(path.join(repoDir, 'src'), { recursive: true });
     assert.deepEqual(packNeeds({ goal: 'g', scope_files: ['src/'], acceptance_criteria: ['x'] }, repoDir), ['scope_files']);

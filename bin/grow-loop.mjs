@@ -55,7 +55,7 @@ import { getVerificationCommands, recordVerificationBaseline, runVerification } 
 import { parseReviewReport } from '../src/review-report.mjs';
 import { ALLOWED_GATE_REASONS } from '../src/gate.mjs';
 import { checkExternalCommits, readGitHeadCommit } from '../src/git-watch.mjs';
-import { packFillSteps, packNeeds, readHandoff, startNeeds } from '../src/handoff.mjs';
+import { packFillSteps, packNeeds, readHandoff } from '../src/handoff.mjs';
 import { packDependencies, validateDependencies } from '../src/schedule.mjs';
 import { acknowledgeManifest, answerQuestion, buildQuestion, buildShellStatus, dispatchStillRunning } from '../src/shell-api.mjs';
 
@@ -292,7 +292,7 @@ function cmdStatus(flags) {
   const packDefs = new Map(ctx.manifest.packs.map((pack) => [pack.id, pack]));
   const summary = ctx.state.pack_order.map((id) => {
     const p = ctx.state.packs[id];
-    const needs = p.status === 'PENDING' ? startNeeds(p, packDefs.get(id), ctx.state.repo_dir) : [];
+    const needs = p.status === 'PENDING' ? packNeeds(packDefs.get(id), ctx.state.repo_dir) : [];
     return {
       id: p.id,
       title: p.title,
