@@ -54,7 +54,7 @@ export function requireHandoffPreflight(pack, packDef, ctx) {
 
 // Starting work on a package that `next` has not started must not skip its required fields.
 export function requirePackFields(pack, packDef, ctx) {
-  if (pack.status !== 'PENDING' || !packNeeds(packDef).length) return;
+  if (pack.status !== 'PENDING' || !packNeeds(packDef, ctx?.state?.repo_dir).length) return;
   const error = new Error('Run "grow-loop next" and fill the package fields it lists before starting this package.');
   if (ctx) error.question = buildQuestion(ctx, pack);
   throw error;
@@ -153,7 +153,7 @@ export function startOrAdvanceActivePack(ctx, packId = null) {
       };
     }
 
-    const needs = packNeeds(packDef);
+    const needs = packNeeds(packDef, state.repo_dir);
     if (needs.length) {
       return {
         action: 'NEEDS_FILL',
@@ -638,7 +638,8 @@ export function recordInfraFailure(ctx, pack, { instance, infraError, summary, c
 export function recordImplementOutcome(ctx, payload) {
   const { stateDir, config, state } = ctx;
   const pack = getWritablePack(ctx, payload.packId);
-  requirePackFields(pack, getPackDef(ctx.manifest, pack.id), ctx);
+  // A run dispatched before this check existed may still finish on a pending package.
+  if (!pack.inflight_run) requirePackFields(pack, getPackDef(ctx.manifest, pack.id), ctx);
   if (pack.gate?.reason === ALLOWED_GATE_REASONS.EXTERNAL_COMMIT) {
     return buildNextDirective(ctx, pack, getPackDef(ctx.manifest, pack.id));
   }

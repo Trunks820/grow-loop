@@ -46,7 +46,7 @@ import {
 import { EXECUTABLE_NOT_FOUND } from '../src/adapters/base.mjs';
 import { getAdapter } from '../src/adapters/index.mjs';
 import { probeAllInstances, probeDispatchVersion } from '../src/probe.mjs';
-import { buildTaskPrompt, isScopeDirectory, parseCompletionNote, parseImplementBlockedReason, parseOutOfScopeItems, taskBriefWarnings } from '../src/task-builder.mjs';
+import { buildTaskPrompt, isScopeDirectory, parseCompletionNote, parseImplementBlockedReason, parseOutOfScopeItems, TASK_BRIEF_FORMAT, taskBriefWarnings } from '../src/task-builder.mjs';
 import { addLesson, loadLessons, updateLesson } from '../src/lessons.mjs';
 import { generateEvidencePack } from '../src/evidence.mjs';
 import { buildProgressReport } from '../src/report.mjs';
@@ -221,7 +221,7 @@ function cmdInit(flags) {
     gitignore: gitignoreResult
   });
 
-  const handoff = sourceFlag === 'handoff' ? summarizeHandoff(manifest.packs, profileTemplate) : null;
+  const handoff = sourceFlag === 'handoff' ? summarizeHandoff(manifest.packs, profileTemplate, repoDir) : null;
   outJson({
     ok: true,
     repo_dir: repoDir,
@@ -246,9 +246,9 @@ function cmdInit(flags) {
   });
 }
 
-function summarizeHandoff(packs, config) {
+function summarizeHandoff(packs, config, repoDir) {
   const redactor = buildRedactor(config?.redaction?.extra_patterns || []);
-  const importedPacks = packs.map((pack) => ({ id: redactor.redactString(pack.id), needs: packNeeds(pack) }));
+  const importedPacks = packs.map((pack) => ({ id: redactor.redactString(pack.id), needs: packNeeds(pack, repoDir) }));
   const needs = importedPacks.flatMap((pack) => pack.needs);
   return { imported_packs: importedPacks, next_steps: needs.length ? packFillSteps(needs) : [] };
 }
@@ -263,7 +263,7 @@ function cmdImport(flags) {
     if (pack.status === 'COMMITTED') existingIds.add(pack.id);
   }
   const imported = readHandoff(path.resolve(file), existingIds, buildRedactor(ctx.config?.redaction?.extra_patterns || []));
-  const summary = summarizeHandoff(imported.packs, ctx.config);
+  const summary = summarizeHandoff(imported.packs, ctx.config, ctx.state.repo_dir);
   const duplicateIndex = imported.packs.findIndex(({ id }) => Object.hasOwn(ctx.state.packs, id));
   if (duplicateIndex !== -1) {
     throw new Error(`Pack ${summary.imported_packs[duplicateIndex].id} already exists.`);
@@ -292,7 +292,7 @@ function cmdStatus(flags) {
   const packDefs = new Map(ctx.manifest.packs.map((pack) => [pack.id, pack]));
   const summary = ctx.state.pack_order.map((id) => {
     const p = ctx.state.packs[id];
-    const needs = p.status === 'PENDING' ? packNeeds(packDefs.get(id)) : [];
+    const needs = p.status === 'PENDING' ? packNeeds(packDefs.get(id), ctx.state.repo_dir) : [];
     return {
       id: p.id,
       title: p.title,
@@ -612,6 +612,8 @@ function taskFingerprint(ctx, pack, stage) {
     decisions: pack.decisions,
     continue_pending: stage === 'implement' ? pack.continue_pending : undefined,
     gates: pack.resolved_gates,
+    completion_note: stage === 'review' ? pack.completion_note : undefined,
+    brief_format: TASK_BRIEF_FORMAT,
     config: ctx.config
   };
   const hash = createHash('sha256').update(JSON.stringify(inputs));
@@ -924,6 +926,9 @@ function cmdRecord(sub, flags) {
       if (!passed) throw new Error('Use --note-file only with --passed.');
       const markdown = readFinalReply(path.resolve(requireText(flags['note-file'], 'note-file')));
       if (markdown === null) throw new Error('--note-file must point to a readable Markdown file.');
+      if (parseImplementBlockedReason(markdown)) {
+        throw new Error('The note file has a 没做完 section. Record it with --blocked "<reason>" instead.');
+      }
       completionNote = parseCompletionNote(markdown);
     }
     const res = recordImplementOutcome(ctx, {
@@ -938,7 +943,10 @@ function cmdRecord(sub, flags) {
       summary: flags.summary || '',
       rule: flags.rule || ''
     });
-    outJson(completionNote?.missing.length ? { ...res, warnings: [completionWarning(completionNote)] } : res);
+    const warning = !passed || 'blocked' in flags ? null
+      : completionNote ? (completionNote.missing.length ? completionWarning(completionNote) : null)
+        : '没有登记完成说明：把原因、怎么解决的、怎么验证的写进文件，用 --note-file 传入。';
+    outJson(warning ? { ...res, warnings: [warning] } : res);
     return;
   }
 

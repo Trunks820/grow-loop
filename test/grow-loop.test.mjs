@@ -22,6 +22,7 @@ import {
   writeManifestWithReason
 } from '../src/state.mjs';
 import { dependencyGraph, describeBlockedPacks, selectActivePack, validateDependencies } from '../src/schedule.mjs';
+import { packNeeds } from '../src/handoff.mjs';
 import {
   buildNextDirective,
   recordCommitOutcome,
@@ -283,10 +284,12 @@ test('init --force --manifest replaces a pending manifest and resets the workspa
   const repoDir = makeTempDir('grow-loop-force-init-');
   try {
     const sourcePath = path.join(repoDir, 'source.json');
-    writeJsonAtomic(sourcePath, { packs: [{ id: 'OLD', title: 'Original package' }] });
+    writeJsonAtomic(sourcePath, { packs: [startablePack({ id: 'OLD', title: 'Original package' })] });
     const { state_dir } = runCli(['init', '--manifest', 'source.json'], repoDir);
     const paths = getStatePaths(state_dir);
-    assert.equal(runCli(['next'], repoDir).pack_id, 'OLD');
+    const first = runCli(['next'], repoDir);
+    assert.equal(first.pack_id, 'OLD');
+    assert.equal(first.action, 'IMPLEMENT');
 
     writeJsonAtomic(paths.manifestPath, { packs: [{ id: 'OLD', title: 'Pending manual edit' }] });
     const blocked = runCliFailure(['init'], repoDir);
@@ -309,7 +312,7 @@ test('init --force --manifest replaces a pending manifest and resets the workspa
     assert.match(invalid.stderr, /--manifest must point to a grow-loop JSON manifest/);
     assert.deepEqual(preserved.map((file) => fs.readFileSync(file, 'utf8')), before);
 
-    const replacement = { project: 'replacement', packs: [{ id: 'NEW' }] };
+    const replacement = { project: 'replacement', packs: [startablePack({ id: 'NEW' })] };
     writeJsonAtomic(sourcePath, replacement);
     const forced = runCli(['init', '--force', '--manifest', 'source.json', '--profile', 'live-smoke'], repoDir);
     assert.equal(forced.ok, true);
@@ -320,7 +323,9 @@ test('init --force --manifest replaces a pending manifest and resets the workspa
     assert.equal(state.profile, 'live-smoke');
     assert.deepEqual(Object.keys(state.packs), ['NEW']);
     assert.equal(runCli(['status'], repoDir).manifest_change_pending, undefined);
-    assert.equal(runCli(['next'], repoDir).pack_id, 'NEW');
+    const restarted = runCli(['next'], repoDir);
+    assert.equal(restarted.pack_id, 'NEW');
+    assert.equal(restarted.action, 'IMPLEMENT');
   } finally {
     fs.rmSync(repoDir, { recursive: true, force: true });
   }
@@ -618,7 +623,7 @@ test('the confirmed manifest replaces a removed active pack, preserves history, 
 
     manifest.packs = [
       { ...manifest.packs[1], title: 'Reworded title', risk: 'high' },
-      { id: 'NEXT', title: 'Enable the new checkout' },
+      startablePack({ id: 'NEXT', title: 'Enable the new checkout' }),
       manifest.packs[2]
     ];
     writeJsonAtomic(paths.manifestPath, manifest);
@@ -629,18 +634,22 @@ test('the confirmed manifest replaces a removed active pack, preserves history, 
     assert.deepEqual(after.pack_order, ['DONE', 'NEXT', 'KEEP']);
     assert.deepEqual(after.packs.REMOVED, before.packs.REMOVED);
     assert.deepEqual(after.packs.DONE, before.packs.DONE);
-    assert.equal(runCli(['next'], repoDir).pack_id, 'NEXT');
+    const enabled = runCli(['next'], repoDir);
+    assert.equal(enabled.pack_id, 'NEXT');
+    assert.equal(enabled.action, 'IMPLEMENT');
 
     runCli(['record', 'commit', '--sha', '234567891'], repoDir);
     assert.equal(runCli(['record', 'commit', '--sha', '345678912'], repoDir).loop_status, 'COMPLETED');
-    manifest.packs.push({ id: 'FOLLOWUP', title: 'Verify the rollout' });
+    manifest.packs.push(startablePack({ id: 'FOLLOWUP', title: 'Verify the rollout' }));
     writeJsonAtomic(paths.manifestPath, manifest);
     assert.equal(runCli(['status'], repoDir).loop_status, 'COMPLETED');
     runCli(['manifest-ack', '--reason', 'Add rollout verification'], repoDir);
     const reopened = readJsonSafe(paths.statePath);
     assert.equal(reopened.loop_status, 'RUNNING');
     assert.equal(reopened.active_pack_id, 'FOLLOWUP');
-    assert.equal(runCli(['next'], repoDir).pack_id, 'FOLLOWUP');
+    const followup = runCli(['next'], repoDir);
+    assert.equal(followup.pack_id, 'FOLLOWUP');
+    assert.equal(followup.action, 'IMPLEMENT');
   } finally {
     fs.rmSync(repoDir, { recursive: true, force: true });
   }
@@ -1141,9 +1150,11 @@ test('legacy workspaces seed a snapshot and internal manifest writes are audited
   try {
     const { paths } = ctx;
     fs.unlinkSync(paths.manifestSnapshotPath);
-    const legacyManifest = { ...ctx.manifest, packs: [{ id: 'B' }] };
+    const legacyManifest = { ...ctx.manifest, packs: [startablePack({ id: 'B' })] };
     writeJsonAtomic(paths.manifestPath, legacyManifest);
-    assert.equal(runCli(['next'], repoDir).pack_id, 'B');
+    const legacyNext = runCli(['next'], repoDir);
+    assert.equal(legacyNext.pack_id, 'B');
+    assert.equal(legacyNext.action, 'IMPLEMENT');
     assert.deepEqual(readJsonSafe(paths.manifestSnapshotPath), legacyManifest);
     assert.equal(readEvents(paths.eventsPath).some(({ type }) => type === 'manifest_changed'), false);
 
@@ -1486,8 +1497,22 @@ test('an unfinished report keeps where the executor is stuck and what a person h
     assert.equal(gate.stuck_at, '接口地址 [REDACTED:INTERNAL] 连不上');
     assert.equal(gate.human_action, '给一个能连的测试地址');
     const body = cli('status', '--format', 'shell').question.body;
-    assert.ok(body.includes('- 需要人做什么：给一个能连的测试地址'));
+    assert.ok(body.includes('卡在哪：接口地址 [REDACTED:INTERNAL] 连不上\n需要你做什么：给一个能连的测试地址'));
     assert.ok(!body.includes('执行者没写「需要人做什么」'));
+
+    // The second line stays visible when the first one fills the stored summary.
+    cli('resume', '--action', 'retry');
+    const long = `- 卡在哪：${'很长的说明'.repeat(200)}\n- 需要人做什么：确认用哪个账号`;
+    cli('record', 'implement', '--blocked', long);
+    assert.ok(cli('status', '--format', 'shell').question.body.includes('需要你做什么：确认用哪个账号'));
+
+    // A gate saved before the two fields existed is read from its summary.
+    const state = readJsonSafe(ctx.paths.statePath);
+    delete state.packs.A.gate.stuck_at;
+    delete state.packs.A.gate.human_action;
+    state.packs.A.gate.summary = '- 卡在哪：旧记录\n- 需要人做什么：看旧记录';
+    saveState(ctx.stateDir, state);
+    assert.ok(cli('status', '--format', 'shell').question.body.includes('卡在哪：旧记录\n需要你做什么：看旧记录'));
   } finally {
     fs.rmSync(repoDir, { recursive: true, force: true });
   }
@@ -1498,6 +1523,9 @@ test('completion notes reach the review brief and the evidence pack next to the 
     note: { reason: '旧版不查验收。', solution: '- 加了检查' }, missing: ['怎么验证的']
   });
   assert.deepEqual(parseCompletionNote(null), { note: {}, missing: ['原因', '怎么解决的', '怎么验证的'] });
+  assert.deepEqual(parseCompletionNote('### 原因：缺少空值检查\n## 怎么解决的\n- 无\n## 怎么验证的\n```sh\n## 不是标题\nnpm test\n```\n## 超范围没改\n- a：b'), {
+    note: { reason: '缺少空值检查', verification: '```sh\n## 不是标题\nnpm test\n```' }, missing: ['怎么解决的']
+  });
 
   const { repoDir, ctx } = setupCtx([{ id: 'A', title: '补检查', scope_files: ['src/a.mjs'] }], {
     redaction: { extra_patterns: ['fixture-private-marker'] }
@@ -1527,6 +1555,25 @@ test('completion notes reach the review brief and the evidence pack next to the 
 
     const evidence = fs.readFileSync(cli('evidence').path, 'utf8');
     assert.match(evidence, /### 7\. 每包完成说明\n\n#### A · 补检查\n\n- 原因：旧版不查 \[REDACTED:INTERNAL\] 的验收。\n- 怎么解决的：开工前加一道检查。\n- 怎么验证的：执行者没写\n- loop 验证：PASS · 自报 · `npm test`/);
+
+    // A verification from before the latest implementation does not vouch for it.
+    const ctx2 = setupCtx([{ id: 'B', title: '第二包', scope_files: ['src/b.mjs'] }]);
+    const cli2 = (...args) => runCli(args, ctx2.repoDir);
+    try {
+      cli2('next');
+      const quiet = cli2('record', 'implement', '--passed', '--summary', '第一次');
+      assert.deepEqual(quiet.warnings, ['没有登记完成说明：把原因、怎么解决的、怎么验证的写进文件，用 --note-file 传入。']);
+      cli2('record', 'verify', '--failed', '--summary', '断言没过');
+      const blockedNote = path.join(ctx2.repoDir, 'blocked.md');
+      fs.writeFileSync(blockedNote, '## 没做完\n- 卡在哪：缺数据\n- 需要人做什么：给数据\n', 'utf8');
+      assert.match(runCliFailure(['record', 'implement', '--passed', '--note-file', blockedNote], ctx2.repoDir).stderr, /--blocked/);
+      cli2('record', 'implement', '--passed', '--summary', '修好了', '--note-file', noteFile);
+      const second = fs.readFileSync(cli2('evidence').path, 'utf8');
+      assert.match(second, /#### B · 第二包\n\n- 原因：旧版不查 fixture-private-marker 的验收。/);
+      assert.match(second, /- loop 验证：这一轮还没验证/);
+    } finally {
+      fs.rmSync(ctx2.repoDir, { recursive: true, force: true });
+    }
   } finally {
     fs.rmSync(repoDir, { recursive: true, force: true });
   }
@@ -1536,8 +1583,8 @@ test('report counts packages, repairs, verifications and missing notes straight 
   const { repoDir, ctx } = setupCtx([
     { id: 'A', title: '补检查', scope_files: ['src/a.mjs'] },
     { id: 'B', title: '写文档 fixture-private-marker', depends_on: ['A'] },
-    { id: 'C', title: '收尾', depends_on: ['B'] }
-  ], { redaction: { extra_patterns: ['fixture-private-marker'] } });
+    { id: 'secret-pack', title: '收尾', depends_on: ['A', 'B'] }
+  ], { redaction: { extra_patterns: ['fixture-private-marker', '^secret-pack$'] } });
   const cli = (...args) => runCli(args, repoDir);
   const report = () => execFileSync(process.execPath, [CLI_PATH, 'report'], {
     cwd: repoDir, encoding: 'utf8', env: { ...process.env, GROW_LOOP_STATE_DIR: '' }
@@ -1557,25 +1604,65 @@ test('report counts packages, repairs, verifications and missing notes straight 
     cli('record', 'verify', '--passed', '--allow-self-report', '--command', 'npm test', '--summary', '全过');
 
     const text = report();
-    const state = readJsonSafe(ctx.paths.statePath);
     const events = readEvents(ctx.paths.eventsPath);
-    assert.equal(state.packs.A.tier1_repairs, 1);
+    assert.equal(events.filter(({ type, pack_id }) => type === 'implement_completed' && pack_id === 'A').length, 2);
+    assert.equal(events.filter(({ type }) => type === 'verify_recorded').length, 2);
     assert.match(text, /- 工作包 3 个：已提交 0，进行中 1，等人 0，没开始 2（其中 2 个在等前置包）/);
     assert.match(text, /- 当前：A「补检查」，审查中/);
-    assert.match(text, /- 返工：一档 1 次，二档 0 次；审查 0 轮/);
-    const selfReports = events.filter(({ type, source }) => type === 'verify_recorded' && source !== 'cli').length;
-    assert.equal(selfReports, 2);
-    assert.match(text, /- 机器验证：最近一次 A 通过（自报，`npm test`）；累计 loop 实跑 0 次、自报 2 次/);
+    assert.match(text, /- 返工：共 1 次（实现做完后又改的轮数）；审查共 0 轮/);
+    assert.match(text, /- 机器验证：最近一次 A 通过（自报，`npm test`）；累计登记 2 次：loop 实跑 0 次、自报 2 次（自动重跑不另算）/);
     assert.match(text, /- 完成说明缺段：A（缺：怎么验证的）/);
-    assert.match(text, /\| A \| 审查中 \| 1\/0 \| 0 \| — \|/);
-    assert.match(text, /\| B \| 没开始 \| 0\/0 \| 0 \| — \|/);
+    assert.match(text, /\| A \| 审查中 \| 1 \| 0 \| — \|/);
+    assert.match(text, /\| B \| 没开始 \| 0 \| 0 \| — \|/);
+    assert.match(text, /\| \[REDACTED:INTERNAL\] \| 没开始 \| 0 \| 0 \| — \|/);
     assert.ok(!text.includes('fixture-private-marker'));
-    assert.match(text, /以上数字由 `grow-loop report` 从 state\.json 和 events\.jsonl 算出。/);
+    assert.ok(!text.includes('secret-pack'));
+    assert.match(text, /以上数字由 `grow-loop report` 从 state\.json、events\.jsonl、manifest\.snapshot\.json、lessons\.json 和 tech-debt\.json 算出。/);
+
+    cli('record', 'external', '--pack', 'B', '--note', '文档另行写完');
+    const external = report();
+    assert.match(external, /- 工作包 3 个：已提交 1（其中 loop 外完成 1 个），进行中 1，等人 0，没开始 1（其中 1 个在等前置包）/);
+    assert.match(external, /\| B \| loop 外完成 \| 0 \| 0 \| — \|/);
+
+    // An unacknowledged manifest edit does not change the numbers.
+    const manifest = readJsonSafe(ctx.paths.manifestPath);
+    manifest.packs[2].depends_on = [];
+    writeJsonAtomic(ctx.paths.manifestPath, manifest);
+    assert.match(report(), /没开始 1（其中 1 个在等前置包）/);
+    writeJsonAtomic(ctx.paths.manifestPath, readJsonSafe(ctx.paths.manifestSnapshotPath));
+
+    const state = readJsonSafe(ctx.paths.statePath);
+    state.loop_status = 'ABORTED';
+    saveState(ctx.stateDir, state);
+    const stopped = report();
+    assert.match(stopped, /- 当前：已终止/);
+    assert.match(stopped, /- 现在等你：无/);
+    assert.match(stopped, /\| A \| 已终止 \|/);
   } finally {
     fs.rmSync(repoDir, { recursive: true, force: true });
   }
 });
 
+test('checks added in this version keep earlier runs working and reject scope outside the repository', () => {
+  const { repoDir, ctx } = setupCtx([{ id: 'A', scope_files: ['src/a.mjs'] }, { id: 'B', scope_files: ['src/b.mjs'] }]);
+  const cli = (...args) => runCli(args, repoDir);
+  try {
+    assert.deepEqual(packNeeds({ goal: 'g', scope_files: ['../outside.mjs'], acceptance_criteria: ['x'] }, repoDir), ['scope_files']);
+    assert.deepEqual(packNeeds({ goal: 'g', scope_files: ['../outside.mjs', 'src/new.mjs'], acceptance_criteria: ['x'] }, repoDir), []);
+    assert.deepEqual(packNeeds({ goal: 'g', scope_files: [path.join(repoDir, 'src', 'in.mjs')], acceptance_criteria: ['x'] }, repoDir), []);
+
+    // A package dispatched while pending, before its fields were required, can still record its result.
+    cli('dispatch', '--pack', 'B');
+    assert.equal(readJsonSafe(ctx.paths.statePath).packs.B.status, 'PENDING');
+    const manifest = readJsonSafe(ctx.paths.manifestPath);
+    manifest.packs[1].acceptance_criteria = [];
+    writeJsonAtomic(ctx.paths.manifestPath, manifest);
+    cli('manifest-ack', '--reason', 'Older manifest without criteria');
+    assert.equal(cli('record', 'implement', '--pack', 'B', '--passed', '--summary', 'done').outcome, 'ready_for_verify');
+  } finally {
+    fs.rmSync(repoDir, { recursive: true, force: true });
+  }
+});
 test('a Codex reply reporting unfinished implementation pauses with options and preserves scope todos', () => {
   const { repoDir, ctx } = setupCtx([{ id: 'A', scope_files: ['src/a.mjs'], co_change_files: ['src/companion.mjs'] }], {
     redaction: { extra_patterns: ['fixture-private-marker'] }

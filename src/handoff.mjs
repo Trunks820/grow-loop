@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { defaultRedactor } from './redact.mjs';
+import { repoRelativePath } from './scope-paths.mjs';
 import { validateDecisions, validateManifest } from './state.mjs';
 
 const REPORT_FIELDS = ['valid', 'errors', 'requirements', 'criteria', 'work_entries', 'revision', 'limits'];
@@ -73,11 +74,13 @@ function hasTextEntries(value) {
  * Fields a package must have before it starts: what it delivers, which files it may change and
  * how it is accepted. Imported packages also need a risk and tags.
  */
-export function packNeeds(pack) {
+export function packNeeds(pack, repoDir) {
   const needs = [];
   if (!pack) return needs;
   if (typeof pack.goal !== 'string' || !pack.goal.trim()) needs.push('goal');
-  if (!hasTextEntries(pack.scope_files)) needs.push('scope_files');
+  // Files that do not exist yet are fine; an entry that points outside the repository is not.
+  if (!hasTextEntries(pack.scope_files) ||
+      !pack.scope_files.some((file) => repoRelativePath(file.trim(), repoDir) !== null)) needs.push('scope_files');
   if (!hasTextEntries(pack.acceptance_criteria)) needs.push('acceptance_criteria');
   if (!pack.handoff) return needs;
   if (!['low', 'medium', 'high'].includes(pack.risk)) needs.push('risk');
@@ -87,7 +90,7 @@ export function packNeeds(pack) {
 
 const FILL_HINTS = {
   goal: 'goal is one sentence saying what the package delivers',
-  scope_files: 'scope_files lists the files the package may change',
+  scope_files: 'scope_files lists the repository files the package may change',
   acceptance_criteria: 'acceptance_criteria lists at least one check a person can observe',
   risk: 'risk is low, medium, or high',
   tags: 'tags lists at least one tag'

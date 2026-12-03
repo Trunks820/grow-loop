@@ -76,7 +76,7 @@ grow-loop todo dismiss --todo T003 --reason "已确认现有重试覆盖该场�
 - `pack tier` 为待开工包指定开工时采用的档位，拆包等门禁照常生效。已开工包的改档从下次派活起生效。更换执行实例时会清除旧会话，已用的修复次数照计。
 - `pack scope` 去重后扩充 `scope_files`，并把 `estimated_files` 至少提高到范围文件数。可以用逗号分隔文件，也可以重复传 `--add`。请列出具体文件，任一条目是目录时整次扩范围都会被拒绝。修改后的范围会出现在下次生成的实现任务书里。附带 `--todo` 会把该待办标为 `expanded`。
 - `forward` 接受一段文字或一条 open 待办。文字默认来自当前包，可用 `--from` 指定来源包。转待办时沿用它的来源并标为 `forwarded`。目标包的初次实现和修复任务书会列出转来的发现、来源与原因。
-- 执行者做完时，回复末尾固定写三节：「原因」「怎么解决的」「怎么验证的」。缺了只在派活结果里提醒，不拦。审查任务书和证据包会把这三节和 loop 自己跑的验证并排放。自己执行时把三节写进文件，用 `record implement --passed --note-file <文件>` 登记。
+- 执行者做完时，回复末尾固定写三节：「原因」「怎么解决的」「怎么验证的」。缺了只在派活结果里提醒，不拦。审查任务书和证据包会把这三节和 loop 自己跑的验证并排放。自己执行时把三节写进文件，用 `grow-loop record implement --passed --note-file <文件>` 登记。
 - Codex 实现派活结束后，标题含「超范围没改」的节中，具体列表项会转成 open 待办。有这一节却未解析出待办时，派活结果会提醒。自己执行时用 `todo add` 记录。`todo list` 显示全部待办，`status` 的 `open_todos` 显示待处理项。
 
 写入类命令都需要非空 `--reason`。改清单的命令更新快照，并在 `events.jsonl` 写入 `manifest_changed`，其 `source` 分别为 `pack_insert`、`pack_tier`、`pack_scope`、`forward`。自动及手动新增待办写入 `todo_added`，关闭写入 `todo_dismissed`。修改包目标或验收时，走[清单确认流程](docs/UPSTREAM-BRIDGE.md#fill-the-required-fields)。各命令可沿用工作区的 `--repo` 和 `--state-dir`。

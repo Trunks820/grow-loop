@@ -33,7 +33,7 @@
 
 清单待确认时优先显示 `MANIFEST_CHANGED`。状态读取展示当前已登记的停点。运行 `next` 会执行开工检查，提交阶段还会检查 Git，因此下一条命令可能发现新的门禁。
 
-`next_command` 沿用 `next` 的建议。实现阶段先建议 `grow-loop dispatch --dry-run`，已有预演后建议正式 `grow-loop dispatch`。等待 `self` 时，实施成功后可运行 `grow-loop record implement --passed`，自审完成后运行 `grow-loop record review --report <report.md>`。`grow-loop record commit --from-git` 在完成本地提交后登记。`NEEDS_FILL` 时先改清单，再运行建议的 `manifest-ack`。
+`next_command` 沿用 `next` 的建议。实现阶段先建议 `grow-loop dispatch --dry-run`，已有预演后建议正式 `grow-loop dispatch`。等待 `self` 时，实施成功后把完成说明写进文件，运行 `grow-loop record implement --passed --note-file <完成说明.md>`，自审完成后运行 `grow-loop record review --report <report.md>`。`grow-loop record commit --from-git` 在完成本地提交后登记。`NEEDS_FILL` 时先改清单，再运行建议的 `manifest-ack`。
 
 ### `packs[]`
 
@@ -45,7 +45,7 @@
 | `instance` | 字符串或 `null` | 当前实施执行实例。 |
 | `tier1_repairs`、`tier2_repairs` | 整数 | 两档分别已用了几次修复机会。 |
 | `review_rounds` | 整数 | 已登记的审查轮次。 |
-| `needs` | 字符串数组 | 当前 `manifest.json` 里尚未补齐的交接字段，可含 `scope_files`、`risk`、`tags`。齐全时为 `[]`。 |
+| `needs` | 字符串数组 | 还没开工的包在 `manifest.json` 里缺的字段，可含 `goal`、`scope_files`、`acceptance_criteria`，导入的包还可含 `risk`、`tags`。齐全或已经开工时为 `[]`。 |
 | `inflight_run` | 对象或 `null` | 已登记且尚未清掉的派发，`stage` 是 `implement` 或 `review`，`started_at` 是 ISO 8601 时间。旧记录缺少 `stage` 或 `started_at` 时，对应字段为 `null`。当前是否在等待外部执行器由 `now.waiting_for` 表示。 |
 | `commit` | 字符串或 `null` | 登记时保存的提交号，保留完整值。 |
 | `completed_externally` | 对象或 `null` | 在 loop 外完成的包包含 `note`（脱敏后的登记说明）和 `at`（ISO 8601 登记时间）。此类包的 `status` 为 `COMMITTED`，`commit` 为 `null`。 |

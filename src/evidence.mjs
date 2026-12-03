@@ -217,7 +217,6 @@ export function generateEvidencePack(ctx, outputPath) {
   // 7. Completion notes next to the loop's own verification
   lines.push('### 7. 每包完成说明');
   lines.push('');
-  const lastVerify = new Map(verifyEvents.map((event) => [event.pack_id, event]));
   const implemented = state.pack_order.filter((id) => finalImplementations.has(id));
   if (!implemented.length) lines.push('_无实现记录。_', '');
   for (const id of implemented) {
@@ -230,10 +229,13 @@ export function generateEvidencePack(ctx, outputPath) {
         lines.push(`- ${heading}：${note[key] ? esc(note[key]) : '执行者没写'}`);
       }
     }
-    const verify = lastVerify.get(id);
+    // Only a verification after the last implementation checks the work these notes describe.
+    const implementedAt = events.lastIndexOf(finalImplementations.get(id));
+    const verify = events.findLast((event, index) => index > implementedAt &&
+      event.type === 'verify_recorded' && event.pack_id === id);
     lines.push(`- loop 验证：${verify
       ? `${verify.passed ? 'PASS' : 'FAIL'} · ${verify.source === 'cli' ? 'CLI 实跑' : '自报'} · \`${esc(verify.command || '无记录')}\``
-      : '无记录'}`, '');
+      : '这一轮还没验证'}`, '');
   }
 
   const finalText = redactor.redactString(lines.join('\n'));

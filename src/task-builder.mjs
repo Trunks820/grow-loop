@@ -16,6 +16,8 @@ const briefFields = {
 
 const emptyReport = /^(?:无|没有|暂无)[。.!！]?$/;
 export const completionSections = { reason: '原因', solution: '怎么解决的', verification: '怎么验证的' };
+// Bump when the brief format changes, so a brief prepared by an older version is rebuilt.
+export const TASK_BRIEF_FORMAT = 2;
 
 function textItems(value) {
   return Array.isArray(value) ? value.filter((item) => typeof item === 'string' && item.trim()) : [];
@@ -142,13 +144,42 @@ export function parseImplementBlockedReason(markdown) {
  * and `missing` lists the headings that are absent, empty or written as 无.
  */
 export function parseCompletionNote(markdown) {
+  const headings = new Set(Object.values(completionSections));
+  const sections = new Map();
+  let current = null;
+  let fence = null;
+  const lines = typeof markdown === 'string' ? markdown.replace(/^\uFEFF/, '').split(/\r?\n/) : [];
+  for (const line of lines) {
+    const marker = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
+    // Fenced lines belong to the section, but a heading inside a fence does not start one.
+    if (fence) {
+      if (marker?.[1][0] === fence[0] && marker[1].length >= fence.length && !marker[2].trim()) fence = null;
+      current?.push(line);
+      continue;
+    }
+    if (marker) {
+      fence = marker[1];
+      current?.push(line);
+      continue;
+    }
+    const heading = line.match(/^ {0,3}#{1,6}[ \t]+(.*?)(?:[ \t]+#+)?[ \t]*$/);
+    if (heading) {
+      const [, title, inline] = heading[1].match(/^\*{0,2}([^*:：]+?)\*{0,2}\s*(?:[:：]\s*(.*))?$/) ?? [];
+      current = headings.has(title) ? (sections.get(title) ?? sections.set(title, []).get(title)) : null;
+      if (current && inline?.trim()) current.push(inline.trim());
+      continue;
+    }
+    current?.push(line);
+  }
   const note = {};
   const missing = [];
   for (const [key, heading] of Object.entries(completionSections)) {
-    const section = typeof markdown === 'string'
-      ? reportSection(markdown, (text) => text.replace(/\s*[:：]\s*$/, '') === heading) : null;
-    const text = (section?.entries ?? []).map(({ line }) => line.trim()).filter(Boolean).join('\n');
-    if (text && !emptyReport.test(reportItemText(text))) note[key] = text;
+    const body = (sections.get(heading) ?? []).join('\n').trim();
+    const filled = body.split('\n').some((line) => {
+      const text = reportItemText(line.trim().replace(/^(?:[-+*]|\d{1,9}[.)])(?:[ \t]+|$)/, ''));
+      return text && !emptyReport.test(text);
+    });
+    if (filled) note[key] = body;
     else missing.push(heading);
   }
   return { note, missing };
