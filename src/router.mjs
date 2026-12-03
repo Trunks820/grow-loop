@@ -2,7 +2,7 @@ import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { appendEvent, expandPackScope, invalidateSession, readJsonSafe, readVerificationBaseline, rememberSession, saveState, writeJsonAtomic, writeManifestWithReason } from './state.mjs';
 import { buildRedactor } from './redact.mjs';
-import { packFillSteps, packNeeds } from './handoff.mjs';
+import { packFillSteps, startNeeds } from './handoff.mjs';
 import { parseBlockedParts, taskBriefWarnings } from './task-builder.mjs';
 import { getVerificationCommands } from './verify.mjs';
 import { ALLOWED_GATE_REASONS, createGate, PREFLIGHT_GATE_REASONS } from './gate.mjs';
@@ -54,7 +54,7 @@ export function requireHandoffPreflight(pack, packDef, ctx) {
 
 // Starting work on a package that `next` has not started must not skip its required fields.
 export function requirePackFields(pack, packDef, ctx) {
-  if (pack.status !== 'PENDING' || !packNeeds(packDef, ctx?.state?.repo_dir).length) return;
+  if (pack.status !== 'PENDING' || !startNeeds(pack, packDef, ctx?.state?.repo_dir).length) return;
   const error = new Error('Run "grow-loop next" and fill the package fields it lists before starting this package.');
   if (ctx) error.question = buildQuestion(ctx, pack);
   throw error;
@@ -153,7 +153,7 @@ export function startOrAdvanceActivePack(ctx, packId = null) {
       };
     }
 
-    const needs = packNeeds(packDef, state.repo_dir);
+    const needs = startNeeds(pack, packDef, state.repo_dir);
     if (needs.length) {
       return {
         action: 'NEEDS_FILL',
@@ -638,8 +638,7 @@ export function recordInfraFailure(ctx, pack, { instance, infraError, summary, c
 export function recordImplementOutcome(ctx, payload) {
   const { stateDir, config, state } = ctx;
   const pack = getWritablePack(ctx, payload.packId);
-  // A run dispatched before this check existed may still finish on a pending package.
-  if (!pack.inflight_run) requirePackFields(pack, getPackDef(ctx.manifest, pack.id), ctx);
+  requirePackFields(pack, getPackDef(ctx.manifest, pack.id), ctx);
   if (pack.gate?.reason === ALLOWED_GATE_REASONS.EXTERNAL_COMMIT) {
     return buildNextDirective(ctx, pack, getPackDef(ctx.manifest, pack.id));
   }

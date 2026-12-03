@@ -6,7 +6,9 @@ import { buildRedactor } from './redact.mjs';
 import { getBudgets, getRepairRounds } from './router.mjs';
 import { getVerificationPlan } from './verify.mjs';
 import { namesCode, scanReferences } from './ref-scan.mjs';
-import { hasGlob, repoRelativePath, scopeMatcher } from './scope-paths.mjs';
+import { hasGlob, isScopeDirectory, repoRelativePath, scopeMatcher } from './scope-paths.mjs';
+
+export { isScopeDirectory };
 
 const briefFields = {
   pitfalls: '避坑提示',
@@ -23,17 +25,6 @@ function textItems(value) {
   return Array.isArray(value) ? value.filter((item) => typeof item === 'string' && item.trim()) : [];
 }
 
-export function isScopeDirectory(file, repoDir) {
-  if (/[\\/]$/.test(file)) return true;
-  if (!repoDir) return false;
-  const relative = repoRelativePath(file, repoDir);
-  if (!relative) return false;
-  try {
-    return fs.statSync(path.join(repoDir, relative), { throwIfNoEntry: false })?.isDirectory() ?? false;
-  } catch {
-    return false;
-  }
-}
 
 function verificationTestFiles(packDef, repoDir) {
   const files = new Set();
@@ -149,7 +140,13 @@ export function parseCompletionNote(markdown) {
   let current = null;
   let fence = null;
   const lines = typeof markdown === 'string' ? markdown.replace(/^\uFEFF/, '').split(/\r?\n/) : [];
-  for (const line of lines) {
+  const start = (text) => {
+    const [, title, inline] = text.match(/^\*{0,2}([^*:：]+?)\*{0,2}\s*(?:[:：]\s*(.*))?$/) ?? [];
+    current = headings.has(title) ? (sections.get(title) ?? sections.set(title, []).get(title)) : null;
+    if (current && inline?.trim()) current.push(inline.trim());
+  };
+  for (let index = 0; index < lines.length; index++) {
+    const line = lines[index];
     const marker = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
     // Fenced lines belong to the section, but a heading inside a fence does not start one.
     if (fence) {
@@ -164,9 +161,13 @@ export function parseCompletionNote(markdown) {
     }
     const heading = line.match(/^ {0,3}#{1,6}[ \t]+(.*?)(?:[ \t]+#+)?[ \t]*$/);
     if (heading) {
-      const [, title, inline] = heading[1].match(/^\*{0,2}([^*:：]+?)\*{0,2}\s*(?:[:：]\s*(.*))?$/) ?? [];
-      current = headings.has(title) ? (sections.get(title) ?? sections.set(title, []).get(title)) : null;
-      if (current && inline?.trim()) current.push(inline.trim());
+      start(heading[1]);
+      continue;
+    }
+    if (/^ {0,3}\S/.test(line) && !/^ {0,3}(?:[-+*]|\d{1,9}[.)])[ \t]/.test(line) &&
+        /^ {0,3}(?:=+|-+)[ \t]*$/.test(lines[index + 1] ?? '')) {
+      start(line.trim());
+      index++;
       continue;
     }
     current?.push(line);
@@ -176,6 +177,7 @@ export function parseCompletionNote(markdown) {
   for (const [key, heading] of Object.entries(completionSections)) {
     const body = (sections.get(heading) ?? []).join('\n').trim();
     const filled = body.split('\n').some((line) => {
+      if (/^ {0,3}(?:`{3,}|~{3,})/.test(line)) return false;
       const text = reportItemText(line.trim().replace(/^(?:[-+*]|\d{1,9}[.)])(?:[ \t]+|$)/, ''));
       return text && !emptyReport.test(text);
     });

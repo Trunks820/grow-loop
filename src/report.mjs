@@ -2,7 +2,7 @@ import { getStatePaths, readEvents, readJsonSafe, readManifest } from './state.m
 import { buildRedactor } from './redact.mjs';
 import { checkDependencies, selectActivePack } from './schedule.mjs';
 import { buildShellStatus } from './shell-api.mjs';
-import { getPackDef } from './router.mjs';
+import { getPackDef, getRepairRounds } from './router.mjs';
 
 const PHASE_LABELS = {
   PENDING: '没开始',
@@ -24,17 +24,13 @@ const PHASE_LABELS = {
 
 const label = (status) => PHASE_LABELS[status] ?? status;
 
-function countByPack(events, type) {
-  const counts = new Map();
-  for (const event of events) {
-    if (event.type === type) counts.set(event.pack_id, (counts.get(event.pack_id) ?? 0) + 1);
-  }
-  return counts;
-}
+// A package has been implemented once its work moved past implementation.
+const IMPLEMENTED = new Set(['VERIFY', 'REVIEW', 'READY_TO_COMMIT']);
 
 /**
  * Build the progress report a coordinator pastes to the human. Every number comes from the
  * ledger: state.json, events.jsonl, the acknowledged manifest snapshot, lessons and tech debt.
+ * Per-package counts use the cumulative counters in state.json, so they never go backwards.
  */
 export function buildProgressReport(ctx) {
   const { state, stateDir, config } = ctx;
@@ -51,7 +47,8 @@ export function buildProgressReport(ctx) {
 
   const kind = (pack) => {
     if (pack.status === 'COMMITTED') return pack.completed_externally && !pack.commit ? 'external' : 'committed';
-    if (pack.status === 'PAUSED_FOR_HUMAN' && pack.gate && !aborted) return 'waiting';
+    if (aborted) return 'stopped';
+    if (pack.status === 'PAUSED_FOR_HUMAN' && pack.gate) return 'waiting';
     if (pack.status === 'PENDING' && !pack.inflight_run && !pack.last_run_id) return 'pending';
     return 'active';
   };
@@ -63,57 +60,55 @@ export function buildProgressReport(ctx) {
     return packDef && !checkDependencies(state, packDef).satisfied;
   }).length;
 
-  // Event records hold redacted pack IDs, so look them up with the redacted ID.
-  const implementations = countByPack(events, 'implement_completed');
-  const reviews = countByPack(events, 'review_recorded');
-  const reworks = (pack) => Math.max((implementations.get(show(pack.id)) ?? 0) - 1, 0);
-  const reviewRounds = (pack) => reviews.get(show(pack.id)) ?? 0;
-  const totalReworks = packs.reduce((total, pack) => total + reworks(pack), 0);
-  const totalReviews = packs.reduce((total, pack) => total + reviewRounds(pack), 0);
+  const totalReworks = packs.reduce((total, pack) => total + getRepairRounds(pack), 0);
+  const totalReviews = packs.reduce((total, pack) => total + (pack.review_rounds ?? 0), 0);
 
+  // Event fields were redacted with the rules of their day; apply today's rules as well.
   const verifies = events.filter(({ type }) => type === 'verify_recorded');
-  const cliRuns = verifies.filter(({ source }) => source === 'cli').length;
+  const cliVerifies = verifies.filter(({ source }) => source === 'cli');
+  const cliRuns = cliVerifies.reduce((total, event) => total + Math.max(event.run_dirs?.length ?? 1, 1), 0);
   const lastVerify = verifies.at(-1);
   const verifyLine = lastVerify
-    ? `最近一次 ${lastVerify.pack_id} ${lastVerify.passed ? '通过' : '没通过'}（${lastVerify.source === 'cli' ? 'loop 实跑' : '自报'}${lastVerify.command ? `，\`${lastVerify.command}\`` : ''}）；累计登记 ${verifies.length} 次：loop 实跑 ${cliRuns} 次、自报 ${verifies.length - cliRuns} 次（自动重跑不另算）`
+    ? `最近一次 ${show(lastVerify.pack_id)} ${lastVerify.passed ? '通过' : '没通过'}（${lastVerify.source === 'cli' ? 'loop 实跑' : '自报'}${lastVerify.command ? `，\`${show(lastVerify.command)}\`` : ''}）；累计登记 ${verifies.length} 次：loop 实跑 ${cliVerifies.length} 次（含自动重跑共跑 ${cliRuns} 遍）、自报 ${verifies.length - cliVerifies.length} 次`
     : '还没有验证记录';
 
-  const lastImplementation = new Map(events.filter(({ type }) => type === 'implement_completed')
-    .map((event) => [event.pack_id, event]));
-  const notes = packs.map((pack) => show(pack.id)).filter((id) => lastImplementation.has(id)).flatMap((id) => {
-    const note = lastImplementation.get(id).completion_note;
-    if (!note) return [`${id}（没有完成说明）`];
-    return note.missing?.length ? [`${id}（缺：${note.missing.join('、')}）`] : [];
+  const notes = packs.flatMap((pack) => {
+    const note = pack.completion_note;
+    if (note) return note.missing?.length ? [`${show(pack.id)}（缺：${note.missing.join('、')}）`] : [];
+    const implemented = IMPLEMENTED.has(pack.status) || (pack.status === 'COMMITTED' && pack.commit);
+    return implemented ? [`${show(pack.id)}（没有完成说明）`] : [];
   });
 
   const techDebt = readJsonSafe(paths.techDebtJsonPath, { items: [] }).items
     .filter(({ status }) => status !== 'FIXED').length;
   const activeId = state.active_pack_id ?? selectActivePack(state, manifest);
   const current = aborted ? null : state.packs[activeId];
-  const currentLine = aborted ? label('ABORTED')
-    : current ? `${show(current.id)}「${show(current.title ?? current.id)}」，${label(shell.now.phase)}` : label(shell.now.phase);
-  const external = count('external');
-  const statusLabel = (pack, index) => {
-    if (kinds[index] === 'external') return 'loop 外完成';
-    if (aborted && pack.status !== 'COMMITTED') return label('ABORTED');
-    if (kinds[index] === 'active' && pack.status === 'PENDING') return '已派活';
+  const statusLabel = (pack, packKind = kind(pack)) => {
+    if (packKind === 'external') return 'loop 外完成';
+    if (packKind === 'stopped') return label('ABORTED');
+    if (packKind === 'active' && pack.status === 'PENDING') return '已派活';
     return label(pack.status);
   };
+  const phase = shell.question ? label(shell.now.phase) : current ? statusLabel(current) : label(shell.now.phase);
+  const currentLine = aborted ? label('ABORTED')
+    : current ? `${show(current.id)}「${show(current.title ?? current.id)}」，${phase}` : phase;
 
   const lines = [
     `## 进度（grow-loop report · ${label(state.loop_status)} · ${new Date().toISOString()}）`,
     '',
-    `- 工作包 ${packs.length} 个：已提交 ${count('committed') + external}${external ? `（其中 loop 外完成 ${external} 个）` : ''}，进行中 ${count('active')}，等人 ${count('waiting')}，没开始 ${pending.length}${blocked ? `（其中 ${blocked} 个在等前置包）` : ''}`,
+    aborted
+      ? `- 工作包 ${packs.length} 个：已提交 ${count('committed')}，loop 外完成 ${count('external')}，已终止 ${count('stopped')}`
+      : `- 工作包 ${packs.length} 个：已提交 ${count('committed')}，loop 外完成 ${count('external')}，进行中 ${count('active')}，等人 ${count('waiting')}，没开始 ${pending.length}${blocked ? `（其中 ${blocked} 个在等前置包）` : ''}`,
     `- 当前：${currentLine}`,
     `- 现在等你：${shell.question && !aborted ? show(shell.question.title) : '无'}`,
-    `- 返工：共 ${totalReworks} 次（实现做完后又改的轮数）；审查共 ${totalReviews} 轮`,
+    `- 返工：共 ${totalReworks} 次（loop 让执行者回头修的轮数）；审查共 ${totalReviews} 轮`,
     `- 机器验证：${verifyLine}`,
     `- 完成说明缺段：${notes.length ? notes.join('、') : '无'}`,
     `- 待办 ${shell.pending.open_todos} 条，没修的技术债 ${techDebt} 条（本轮一起修 ${shell.pending.in_round_tech_debt} 条），教训草稿 ${shell.pending.lesson_drafts} 条`,
     '',
     '| 包 | 状态 | 返工 | 审查轮次 | 提交 |',
     '|---|---|---|---|---|',
-    ...packs.map((pack, index) => `| ${show(pack.id)} | ${statusLabel(pack, index)} | ${reworks(pack)} | ${reviewRounds(pack)} | ${pack.commit?.sha?.slice(0, 7) ?? '—'} |`),
+    ...packs.map((pack) => `| ${show(pack.id)} | ${statusLabel(pack)} | ${getRepairRounds(pack)} | ${pack.review_rounds ?? 0} | ${pack.commit?.sha?.slice(0, 7) ?? '—'} |`),
     '',
     '以上数字由 `grow-loop report` 从 state.json、events.jsonl、manifest.snapshot.json、lessons.json 和 tech-debt.json 算出。'
   ];

@@ -154,6 +154,12 @@ function fixtureCommit(repoDir, message, ...files) {
 
 // A package needs a goal, scope and acceptance criteria before it starts. Fixtures for other rules
 // get placeholders. The placeholder scope file is never created, so real changes stay out of scope.
+function writeFixturePack(dir, pack) {
+  const file = path.join(dir, `pack-${pack.id}.json`);
+  writeJsonAtomic(file, pack);
+  return file;
+}
+
 function startablePack(pack) {
   return {
     goal: pack.title ?? pack.id,
@@ -1526,6 +1532,9 @@ test('completion notes reach the review brief and the evidence pack next to the 
   assert.deepEqual(parseCompletionNote('### 原因：缺少空值检查\n## 怎么解决的\n- 无\n## 怎么验证的\n```sh\n## 不是标题\nnpm test\n```\n## 超范围没改\n- a：b'), {
     note: { reason: '缺少空值检查', verification: '```sh\n## 不是标题\nnpm test\n```' }, missing: ['怎么解决的']
   });
+  assert.deepEqual(parseCompletionNote('原因\n----\n旧版漏了\n\n怎么解决的\n=====\n加检查\n## 怎么验证的\n```\n```'), {
+    note: { reason: '旧版漏了', solution: '加检查' }, missing: ['怎么验证的']
+  });
 
   const { repoDir, ctx } = setupCtx([{ id: 'A', title: '补检查', scope_files: ['src/a.mjs'] }], {
     redaction: { extra_patterns: ['fixture-private-marker'] }
@@ -1591,7 +1600,7 @@ test('report counts packages, repairs, verifications and missing notes straight 
   });
   try {
     const empty = report();
-    assert.match(empty, /- 工作包 3 个：已提交 0，进行中 0，等人 0，没开始 3（其中 2 个在等前置包）/);
+    assert.match(empty, /- 工作包 3 个：已提交 0，loop 外完成 0，进行中 0，等人 0，没开始 3（其中 2 个在等前置包）/);
     assert.match(empty, /- 机器验证：还没有验证记录/);
     assert.match(empty, /- 完成说明缺段：无/);
 
@@ -1607,10 +1616,11 @@ test('report counts packages, repairs, verifications and missing notes straight 
     const events = readEvents(ctx.paths.eventsPath);
     assert.equal(events.filter(({ type, pack_id }) => type === 'implement_completed' && pack_id === 'A').length, 2);
     assert.equal(events.filter(({ type }) => type === 'verify_recorded').length, 2);
-    assert.match(text, /- 工作包 3 个：已提交 0，进行中 1，等人 0，没开始 2（其中 2 个在等前置包）/);
+    assert.match(text, /- 工作包 3 个：已提交 0，loop 外完成 0，进行中 1，等人 0，没开始 2（其中 2 个在等前置包）/);
     assert.match(text, /- 当前：A「补检查」，审查中/);
-    assert.match(text, /- 返工：共 1 次（实现做完后又改的轮数）；审查共 0 轮/);
-    assert.match(text, /- 机器验证：最近一次 A 通过（自报，`npm test`）；累计登记 2 次：loop 实跑 0 次、自报 2 次（自动重跑不另算）/);
+    assert.equal(readJsonSafe(ctx.paths.statePath).packs.A.repair_rounds, 1);
+    assert.match(text, /- 返工：共 1 次（loop 让执行者回头修的轮数）；审查共 0 轮/);
+    assert.match(text, /- 机器验证：最近一次 A 通过（自报，`npm test`）；累计登记 2 次：loop 实跑 0 次（含自动重跑共跑 0 遍）、自报 2 次/);
     assert.match(text, /- 完成说明缺段：A（缺：怎么验证的）/);
     assert.match(text, /\| A \| 审查中 \| 1 \| 0 \| — \|/);
     assert.match(text, /\| B \| 没开始 \| 0 \| 0 \| — \|/);
@@ -1621,7 +1631,7 @@ test('report counts packages, repairs, verifications and missing notes straight 
 
     cli('record', 'external', '--pack', 'B', '--note', '文档另行写完');
     const external = report();
-    assert.match(external, /- 工作包 3 个：已提交 1（其中 loop 外完成 1 个），进行中 1，等人 0，没开始 1（其中 1 个在等前置包）/);
+    assert.match(external, /- 工作包 3 个：已提交 0，loop 外完成 1，进行中 1，等人 0，没开始 1（其中 1 个在等前置包）/);
     assert.match(external, /\| B \| loop 外完成 \| 0 \| 0 \| — \|/);
 
     // An unacknowledged manifest edit does not change the numbers.
@@ -1631,10 +1641,17 @@ test('report counts packages, repairs, verifications and missing notes straight 
     assert.match(report(), /没开始 1（其中 1 个在等前置包）/);
     writeJsonAtomic(ctx.paths.manifestPath, readJsonSafe(ctx.paths.manifestSnapshotPath));
 
+    // Values already in the ledger follow redaction rules added later.
+    const config = readJsonSafe(ctx.paths.configPath);
+    config.redaction.extra_patterns.push('npm test');
+    writeJsonAtomic(ctx.paths.configPath, config);
+    assert.match(report(), /（自报，`\[REDACTED:INTERNAL\]`）/);
+
     const state = readJsonSafe(ctx.paths.statePath);
     state.loop_status = 'ABORTED';
     saveState(ctx.stateDir, state);
     const stopped = report();
+    assert.match(stopped, /- 工作包 3 个：已提交 0，loop 外完成 1，已终止 2/);
     assert.match(stopped, /- 当前：已终止/);
     assert.match(stopped, /- 现在等你：无/);
     assert.match(stopped, /\| A \| 已终止 \|/);
@@ -1658,7 +1675,24 @@ test('checks added in this version keep earlier runs working and reject scope ou
     manifest.packs[1].acceptance_criteria = [];
     writeJsonAtomic(ctx.paths.manifestPath, manifest);
     cli('manifest-ack', '--reason', 'Older manifest without criteria');
+    assert.equal(cli('status').packs[1].needs, undefined);
+    assert.deepEqual(cli('status', '--format', 'shell').packs[1].needs, []);
     assert.equal(cli('record', 'implement', '--pack', 'B', '--passed', '--summary', 'done').outcome, 'ready_for_verify');
+
+    // A review run on a pending package does not stand in for the implementation.
+    cli('pack', 'insert', '--file', writeFixturePack(repoDir, startablePack({ id: 'C', scope_files: ['src/c.mjs'] })),
+      '--after', 'B', '--reason', 'Add C');
+    cli('dispatch', '--pack', 'C', '--stage', 'review');
+    const withC = readJsonSafe(ctx.paths.manifestPath);
+    withC.packs.find(({ id }) => id === 'C').acceptance_criteria = [];
+    writeJsonAtomic(ctx.paths.manifestPath, withC);
+    cli('manifest-ack', '--reason', 'Drop C criteria');
+    assert.match(runCliFailure(['record', 'implement', '--pack', 'C', '--passed'], repoDir).stderr, /fill the package fields/);
+
+    fs.mkdirSync(path.join(repoDir, 'src'), { recursive: true });
+    assert.deepEqual(packNeeds({ goal: 'g', scope_files: ['src/'], acceptance_criteria: ['x'] }, repoDir), ['scope_files']);
+    assert.deepEqual(packNeeds({ goal: 'g', scope_files: ['src'], acceptance_criteria: ['x'] }, repoDir), ['scope_files']);
+    assert.deepEqual(packNeeds({ goal: 'g', scope_files: ['src', 'src/*.mjs'], acceptance_criteria: ['x'] }, repoDir), []);
   } finally {
     fs.rmSync(repoDir, { recursive: true, force: true });
   }

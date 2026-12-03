@@ -1,4 +1,17 @@
+import fs from 'node:fs';
 import path from 'node:path';
+
+export function isScopeDirectory(file, repoDir) {
+  if (/[\\/]$/.test(file)) return true;
+  if (!repoDir) return false;
+  const relative = repoRelativePath(file, repoDir);
+  if (!relative) return false;
+  try {
+    return fs.statSync(path.join(repoDir, relative), { throwIfNoEntry: false })?.isDirectory() ?? false;
+  } catch {
+    return false;
+  }
+}
 
 export function repoRelativePath(file, repoDir) {
   const slashes = file.replaceAll('\\', '/');

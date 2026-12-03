@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { defaultRedactor } from './redact.mjs';
-import { repoRelativePath } from './scope-paths.mjs';
+import { isScopeDirectory, repoRelativePath } from './scope-paths.mjs';
 import { validateDecisions, validateManifest } from './state.mjs';
 
 const REPORT_FIELDS = ['valid', 'errors', 'requirements', 'criteria', 'work_entries', 'revision', 'limits'];
@@ -78,9 +78,9 @@ export function packNeeds(pack, repoDir) {
   const needs = [];
   if (!pack) return needs;
   if (typeof pack.goal !== 'string' || !pack.goal.trim()) needs.push('goal');
-  // Files that do not exist yet are fine; an entry that points outside the repository is not.
-  if (!hasTextEntries(pack.scope_files) ||
-      !pack.scope_files.some((file) => repoRelativePath(file.trim(), repoDir) !== null)) needs.push('scope_files');
+  // A file that does not exist yet is fine. A directory or a path outside the repository matches no file.
+  const usable = (file) => repoRelativePath(file.trim(), repoDir) !== null && !isScopeDirectory(file.trim(), repoDir);
+  if (!hasTextEntries(pack.scope_files) || !pack.scope_files.some(usable)) needs.push('scope_files');
   if (!hasTextEntries(pack.acceptance_criteria)) needs.push('acceptance_criteria');
   if (!pack.handoff) return needs;
   if (!['low', 'medium', 'high'].includes(pack.risk)) needs.push('risk');
@@ -90,11 +90,16 @@ export function packNeeds(pack, repoDir) {
 
 const FILL_HINTS = {
   goal: 'goal is one sentence saying what the package delivers',
-  scope_files: 'scope_files lists the repository files the package may change',
+  scope_files: 'scope_files lists the repository files or globs the package may change, not directories',
   acceptance_criteria: 'acceptance_criteria lists at least one check a person can observe',
   risk: 'risk is low, medium, or high',
   tags: 'tags lists at least one tag'
 };
+
+// An implementation dispatched while pending, before these fields were required, keeps its run.
+export function startNeeds(pack, packDef, repoDir) {
+  return pack?.inflight_run?.stage === 'implement' ? [] : packNeeds(packDef, repoDir);
+}
 
 export function packFillSteps(needs) {
   return [
