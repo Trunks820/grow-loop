@@ -129,10 +129,25 @@ export function readManifest(filePath) {
   return manifest;
 }
 
+const eventsCache = new Map();
+
 export function readEvents(eventsPath) {
-  if (!fs.existsSync(eventsPath)) return [];
+  let stat;
+  try {
+    stat = fs.statSync(eventsPath);
+  } catch {
+    eventsCache.delete(eventsPath);
+    return [];
+  }
+  const cached = eventsCache.get(eventsPath);
+  if (cached && cached.size === stat.size && cached.mtimeMs === stat.mtimeMs) {
+    return cached.events.slice();
+  }
   const raw = fs.readFileSync(eventsPath, 'utf8').split(/\r?\n/).filter(Boolean);
-  return raw.map((line) => JSON.parse(line));
+  const events = raw.map((line) => JSON.parse(line));
+  if (eventsCache.size >= 16) eventsCache.delete(eventsCache.keys().next().value);
+  eventsCache.set(eventsPath, { size: stat.size, mtimeMs: stat.mtimeMs, events });
+  return events.slice();
 }
 
 export function appendEvent(stateDir, config, event) {

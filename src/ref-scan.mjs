@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
 import path from 'node:path';
 import { hasGlob, repoRelativePath } from './scope-paths.mjs';
 
@@ -92,34 +93,65 @@ export function scanReferences(repoDir, stateDir, { scope_files = [], co_change_
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe'],
     maxBuffer: 8 * 1024 * 1024,
-    timeout: 5000
+    timeout: 5000,
+    windowsHide: true
   };
   const matches = new Map();
   try {
-    const insideWorkTree = execFileSync('git', ['rev-parse', '--is-inside-work-tree'], options).trim();
-    if (insideWorkTree !== 'true') return { skipped: '当前目录不是 Git 工作树' };
-    for (const [term, wholeWord] of terms) {
-      const args = ['grep', '--untracked', '--exclude-standard', '-l', '-z', '-F', '-I'];
-      if (wholeWord) args.push('-w');
-      let output;
+    if (!terms.size) {
+      const insideWorkTree = execFileSync('git', ['rev-parse', '--is-inside-work-tree'], options).trim();
+      if (insideWorkTree !== 'true') return { skipped: '当前目录不是 Git 工作树' };
+      return { matches };
+    }
+    // Batch all fixed-string terms into a SINGLE git-grep spawn (every -w match is a subset of -F),
+    // then assign matches in Node in exact term priority order and exact -w word-boundary semantics.
+    const args = ['grep', '--untracked', '--exclude-standard', '-l', '-z', '-F', '-I'];
+    for (const term of terms.keys()) args.push('-e', term);
+    args.push('--', '.', ...exclusions);
+    let candidateFiles = [];
+    try {
+      const output = execFileSync('git', args, options);
+      candidateFiles = output.split('\0').filter(Boolean).map((file) => file.replace(/\\/g, '/'));
+    } catch (error) {
+      if (error.status !== 1) throw error;
+    }
+    if (!candidateFiles.length) return { matches };
+
+    const contentCache = new Map();
+    const readText = (file) => {
+      if (contentCache.has(file)) return contentCache.get(file);
+      let text = '';
       try {
-        output = execFileSync('git', [...args, '-e', term, '--', '.', ...exclusions], options);
-      } catch (error) {
-        if (error.status === 1) continue;
-        throw error;
+        text = fs.readFileSync(path.join(repoDir, file), 'utf8');
+      } catch {
+        text = '';
       }
-      for (const file of output.split('\0')) {
-        if (!file) continue;
-        const normalized = file.replace(/\\/g, '/');
-        if (!matches.has(normalized)) matches.set(normalized, term);
-        if (matches.size === 30) return { matches };
+      contentCache.set(file, text);
+      return text;
+    };
+    const wordRegex = (term) => {
+      const escaped = term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      return new RegExp(`(?<![A-Za-z0-9_])${escaped}(?![A-Za-z0-9_])`);
+    };
+
+    const singlePlain = terms.size === 1 && ![...terms.values()][0];
+    for (const [term, wholeWord] of terms) {
+      const re = wholeWord ? wordRegex(term) : null;
+      for (const file of candidateFiles) {
+        if (matches.has(file)) continue;
+        if (singlePlain || (wholeWord ? re.test(readText(file)) : readText(file).includes(term))) {
+          matches.set(file, term);
+          if (matches.size === 30) return { matches };
+        }
       }
     }
   } catch (error) {
     if (error.code === 'ENOENT') return { skipped: 'Git 不可用' };
     if (error.code === 'ETIMEDOUT') return { skipped: 'Git 扫描超时' };
     if (error.code === 'ENOBUFS') return { skipped: 'Git 扫描输出超出缓冲区' };
-    if (String(error.stderr).includes('not a git repository')) return { skipped: '当前目录不是 Git 仓库' };
+    const stderr = String(error.stderr);
+    if (stderr.includes('not a git repository')) return { skipped: '当前目录不是 Git 仓库' };
+    if (stderr.includes('must be run in a work tree')) return { skipped: '当前目录不是 Git 工作树' };
     return { skipped: 'Git 无法读取仓库或完成引用扫描' };
   }
   return { matches };

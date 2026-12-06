@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { lstatSync, readlinkSync } from 'node:fs';
+import { closeSync, lstatSync, openSync, readFileSync, readSync, readlinkSync } from 'node:fs';
 import path from 'node:path';
 import { ALLOWED_GATE_REASONS, createGate } from './gate.mjs';
 import { buildRedactor } from './redact.mjs';
@@ -29,9 +29,47 @@ function readWorktreeChanges(repoDir) {
   return [...entries].map(([file, status]) => ({ path: file, status }));
 }
 
+function isSha256Repo(repoDir) {
+  try {
+    let gitDir = path.join(repoDir, '.git');
+    const stat = lstatSync(gitDir, { throwIfNoEntry: false });
+    if (!stat) return false;
+    if (stat.isFile()) {
+      const pointer = readFileSync(gitDir, 'utf8').match(/^gitdir:\s*(.+)$/m)?.[1]?.trim();
+      if (!pointer) return false;
+      gitDir = path.resolve(repoDir, pointer);
+    }
+    const cfg = readFileSync(path.join(gitDir, 'config'), 'utf8');
+    return /^\s*objectformat\s*=\s*sha256\b/im.test(cfg);
+  } catch {
+    return false;
+  }
+}
+
+function hashGitBlobSha1(fullPath, size) {
+  const hash = createHash('sha1');
+  hash.update(`blob ${size}\0`);
+  if (size <= 4 * 1024 * 1024) {
+    hash.update(readFileSync(fullPath));
+  } else {
+    const fd = openSync(fullPath, 'r');
+    try {
+      const chunk = Buffer.allocUnsafe(256 * 1024);
+      let read;
+      while ((read = readSync(fd, chunk, 0, chunk.length, null)) > 0) {
+        hash.update(read === chunk.length ? chunk : chunk.subarray(0, read));
+      }
+    } finally {
+      closeSync(fd);
+    }
+  }
+  return hash.digest('hex');
+}
+
 function hashWorktreeChanges(repoDir, changes) {
   const snapshot = Object.fromEntries(changes.map(({ path: file }) => [file, null]));
   const files = [];
+  const useNodeSha1 = !isSha256Repo(repoDir);
   try {
     for (const { path: file, status } of changes) {
       if (status.includes('D') && !status.includes('U')) continue;
@@ -39,7 +77,11 @@ function hashWorktreeChanges(repoDir, changes) {
       const stat = lstatSync(fullPath, { throwIfNoEntry: false });
       if (!stat) continue;
       if (stat.isFile()) {
-        files.push(file);
+        if (useNodeSha1) {
+          snapshot[file] = hashGitBlobSha1(fullPath, stat.size);
+        } else {
+          files.push(file);
+        }
       } else if (stat.isSymbolicLink()) {
         // A Git symlink stores the link target's name. Leave the referenced file unread.
         snapshot[file] = createHash('sha256').update(readlinkSync(fullPath, { encoding: 'buffer' })).digest('hex');
@@ -57,7 +99,7 @@ function hashWorktreeChanges(repoDir, changes) {
   }
   if (!files.length) return snapshot;
 
-  // --stdin-paths accepts C-quoted names, including paths with embedded newlines.
+  // Fallback for SHA-256 Git repositories: --stdin-paths accepts C-quoted names.
   const input = files.map((file) => '"' + file.replace(/["\\\x00-\x1f]/g,
     (char) => '\\' + char.charCodeAt(0).toString(8).padStart(3, '0')) + '"').join('\n') + '\n';
   const hashes = git(repoDir, ['hash-object', '--no-filters', '--stdin-paths'], input)?.trim().split(/\r?\n/);
@@ -75,10 +117,73 @@ export function readWorktreeSnapshot(repoDir, files) {
   return hashWorktreeChanges(repoDir, files.map((file) => byPath.get(file) ?? { path: file, status: '' }));
 }
 
+function resolveGitDirs(repoDir) {
+  let gitDir = path.join(repoDir, '.git');
+  const stat = lstatSync(gitDir, { throwIfNoEntry: false });
+  if (!stat) return null;
+  if (stat.isFile()) {
+    const pointer = readFileSync(gitDir, 'utf8').match(/^gitdir:\s*(.+)$/m)?.[1]?.trim();
+    if (!pointer) return null;
+    gitDir = path.resolve(repoDir, pointer);
+  } else if (!stat.isDirectory()) {
+    return null;
+  }
+  let commonDir = gitDir;
+  const commonFile = path.join(gitDir, 'commondir');
+  if (lstatSync(commonFile, { throwIfNoEntry: false })?.isFile()) {
+    const rel = readFileSync(commonFile, 'utf8').trim();
+    if (rel) commonDir = path.resolve(gitDir, rel);
+  }
+  return { gitDir, commonDir };
+}
+
+function readGitPositionFast(repoDir) {
+  if (process.env.GIT_DIR || process.env.GIT_WORK_TREE) return undefined;
+  try {
+    const dirs = resolveGitDirs(repoDir);
+    if (!dirs) return undefined;
+    const headRaw = readFileSync(path.join(dirs.gitDir, 'HEAD'), 'utf8').trim();
+    if (/^[a-f0-9]{40,64}$/i.test(headRaw)) {
+      return { head: headRaw.toLowerCase(), branch: null };
+    }
+    if (!headRaw.startsWith('ref:')) return undefined;
+    const refName = headRaw.slice(4).trim();
+    if (!refName.startsWith('refs/') || refName.includes('..')) return undefined;
+    const branch = refName.startsWith('refs/heads/') ? refName.slice('refs/heads/'.length) : null;
+    for (const base of dirs.commonDir === dirs.gitDir ? [dirs.gitDir] : [dirs.gitDir, dirs.commonDir]) {
+      const refPath = path.join(base, ...refName.split('/'));
+      if (lstatSync(refPath, { throwIfNoEntry: false })?.isFile()) {
+        const sha = readFileSync(refPath, 'utf8').trim();
+        if (/^[a-f0-9]{40,64}$/i.test(sha)) return { head: sha.toLowerCase(), branch };
+      }
+    }
+    const packedPath = path.join(dirs.commonDir, 'packed-refs');
+    if (lstatSync(packedPath, { throwIfNoEntry: false })?.isFile()) {
+      const suffix = ' ' + refName;
+      for (const line of readFileSync(packedPath, 'utf8').split(/\r?\n/)) {
+        if (!line || line[0] === '#' || line[0] === '^') continue;
+        if (line.endsWith(suffix)) {
+          const sha = line.slice(0, line.length - suffix.length).trim();
+          if (/^[a-f0-9]{40,64}$/i.test(sha)) return { head: sha.toLowerCase(), branch };
+        }
+      }
+    }
+  } catch {
+    // Fall back to git rev-parse on any unusual repository layout.
+  }
+  return undefined;
+}
+
 export function readGitPosition(repoDir) {
-  const head = git(repoDir, ['rev-parse', '--verify', 'HEAD'])?.trim();
-  if (!head) return null;
-  const branch = git(repoDir, ['symbolic-ref', '--quiet', '--short', 'HEAD'])?.trim() || null;
+  const fast = readGitPositionFast(repoDir);
+  if (fast !== undefined) return fast;
+  const output = git(repoDir, ['rev-parse', 'HEAD', '--symbolic-full-name', 'HEAD']);
+  if (!output) return null;
+  const lines = output.trim().split(/\r?\n/);
+  const head = lines[0]?.trim();
+  if (!head || !/^[a-f0-9]{40,64}$/i.test(head)) return null;
+  const sym = lines[1]?.trim() || '';
+  const branch = sym.startsWith('refs/heads/') ? sym.slice('refs/heads/'.length) : null;
   return { head, branch };
 }
 
@@ -86,6 +191,39 @@ function commitFiles(repoDir, sha) {
   const output = git(repoDir, ['diff-tree', '--root', '--first-parent', '-m', '-r', '--no-renames', '--name-only',
     '--no-commit-id', '-z', sha, '--']);
   return output === null ? null : gitPaths(output);
+}
+
+function commitFilesBatch(repoDir, shas) {
+  if (!shas.length) return new Map();
+  if (shas.length === 1) {
+    const files = commitFiles(repoDir, shas[0]);
+    return files === null ? null : new Map([[shas[0], files]]);
+  }
+  const output = git(
+    repoDir,
+    ['diff-tree', '--stdin', '--root', '--first-parent', '-m', '-r', '--no-renames', '--name-only', '-z', '--format=%x1e%H'],
+    shas.join('\n') + '\n'
+  );
+  if (output === null) return null;
+  const bySha = new Map(shas.map((sha) => [sha, []]));
+  for (const chunk of output.split('\x1e')) {
+    if (!chunk) continue;
+    const nul = chunk.indexOf('\0');
+    if (nul === -1) continue;
+    const sha = chunk.slice(0, nul);
+    let rest = chunk.slice(nul + 1);
+    if (rest.startsWith('\n')) rest = rest.slice(1);
+    const list = bySha.get(sha);
+    if (!list) continue;
+    const seen = new Set(list);
+    for (const file of rest.split('\0')) {
+      if (file && !seen.has(file)) {
+        seen.add(file);
+        list.push(file);
+      }
+    }
+  }
+  return bySha;
 }
 
 function resolveCommit(repoDir, sha) {
@@ -158,12 +296,16 @@ export function scanCommitScope(ctx, pack, packDef, changedFiles) {
 }
 
 export function readGitHeadCommit(repoDir) {
-  const position = readGitPosition(repoDir);
-  if (!position) return null;
-  const { head: sha } = position;
-  const message = git(repoDir, ['show', '-s', '--format=%s', sha])?.trim();
-  const stat = git(repoDir, ['show', '--shortstat', '--format=', sha]);
-  if (message === undefined || stat === null) return null;
+  const output = git(repoDir, ['show', '--shortstat', '--format=%H%x00%s', 'HEAD']);
+  if (!output) return null;
+  const nl = output.indexOf('\n');
+  const header = nl === -1 ? output : output.slice(0, nl);
+  const nul = header.indexOf('\0');
+  if (nul === -1) return null;
+  const sha = header.slice(0, nul).trim();
+  const message = header.slice(nul + 1).trim();
+  if (!/^[a-f0-9]{40,64}$/i.test(sha)) return null;
+  const stat = nl === -1 ? '' : output.slice(nl + 1);
   return {
     sha, message,
     files: Number(stat.match(/(\d+)\s+files?\s+changed/)?.[1] || 0),
@@ -198,29 +340,38 @@ export function checkExternalCommits(ctx, pack, packDef, recordingSha) {
     return skipped('包开工时没有可用的 Git 基线。后续检查从当前 HEAD 起算。');
   }
 
-  const range = git(repoDir, ['rev-list', '--reverse', pack.base_commit + '..' + head, '--']);
-  if (range === null) return skipped('Git 无法读取包的基线到 HEAD 之间的提交。已跳过本次检查。');
-  const completedCommits = Object.values(state.packs)
-    .filter((item) => item.status === 'COMMITTED' && item.commit?.sha)
-    .map(({ commit }) => commit);
-  const known = new Set([...completedCommits.map(({ sha }) => sha), recordingSha].filter(Boolean)
-    .map((sha) => /^[a-f0-9]{40,64}$/i.test(sha) ? sha.toLowerCase() : resolveCommit(repoDir, sha)));
-  const external = range.trim().split(/\s+/).filter((sha) => sha && !known.has(sha));
   const branchChanged = pack.base_branch !== undefined && pack.base_branch !== branch;
+  let external = [];
+  let completedCommits = null;
+  if (pack.base_commit !== head) {
+    const range = git(repoDir, ['rev-list', '--reverse', pack.base_commit + '..' + head, '--']);
+    if (range === null) return skipped('Git 无法读取包的基线到 HEAD 之间的提交。已跳过本次检查。');
+    completedCommits = Object.values(state.packs)
+      .filter((item) => item.status === 'COMMITTED' && item.commit?.sha)
+      .map(({ commit }) => commit);
+    const known = new Set([...completedCommits.map(({ sha }) => sha), recordingSha].filter(Boolean)
+      .map((sha) => /^[a-f0-9]{40,64}$/i.test(sha) ? sha.toLowerCase() : resolveCommit(repoDir, sha)));
+    external = range.trim().split(/\s+/).filter((sha) => sha && !known.has(sha));
+  }
   if (!external.length && !branchChanged) return null;
   const redactor = buildRedactor(config?.redaction?.extra_patterns || []);
   const details = redactor.redactValue({ base_commit: pack.base_commit, head, base_branch: pack.base_branch, branch });
   if (!external.length) return { status: 'notice', message: '当前分支与开工分支不同。', ...details };
 
-  const commits = external.map((sha) => ({ sha, files: commitFiles(repoDir, sha) }));
-  if (commits.some(({ files }) => files === null)) {
+  const missingCompleted = completedCommits.filter((commit) => !commit.changed_files);
+  const resolvedMissing = missingCompleted.map((commit) =>
+    /^[a-f0-9]{40,64}$/i.test(commit.sha) ? commit.sha : resolveCommit(repoDir, commit.sha)
+  ).filter(Boolean);
+  const batched = commitFilesBatch(repoDir, [...new Set([...external, ...resolvedMissing])]);
+  if (!batched) {
     return skipped('Git 无法列出外部提交改动的文件。已跳过本次检查。');
   }
+  const commits = external.map((sha) => ({ sha, files: batched.get(sha) ?? [] }));
 
   const protectedFiles = scopeFiles(repoDir, packDef, pack);
   const completedFiles = new Set();
   for (const commit of completedCommits) {
-    const files = commit.changed_files ?? readCommitFiles(repoDir, commit.sha);
+    const files = commit.changed_files ?? batched.get(commit.sha) ?? readCommitFiles(repoDir, commit.sha);
     for (const file of files ?? []) completedFiles.add(file);
   }
   const conflictingFiles = [...new Set(commits.flatMap(({ files }) =>

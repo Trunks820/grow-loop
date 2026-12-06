@@ -31,11 +31,9 @@ const BUILTIN_PATTERNS = [
   }
 ];
 
-/**
- * Compile optional user-provided extra redaction regex patterns from config.
- * @param {string[]} extraPatterns
- */
-export function buildRedactor(extraPatterns = []) {
+const redactorCache = new Map();
+
+function createRedactor(extraPatterns = []) {
   const compiled = [...BUILTIN_PATTERNS];
   for (const raw of extraPatterns || []) {
     if (typeof raw !== 'string' || !raw.trim()) continue;
@@ -53,7 +51,8 @@ export function buildRedactor(extraPatterns = []) {
   function redactString(input) {
     if (typeof input !== 'string' || !input) return input;
     let out = input;
-    for (const rule of compiled) {
+    for (let i = 0; i < compiled.length; i++) {
+      const rule = compiled[i];
       out = out.replace(rule.regex, rule.replace);
     }
     return out;
@@ -79,9 +78,10 @@ export function buildRedactor(extraPatterns = []) {
   function scanString(input) {
     if (typeof input !== 'string' || !input) return [];
     const hits = [];
-    for (const rule of compiled) {
-      const re = new RegExp(rule.regex.source, rule.regex.flags);
-      const matches = input.match(re);
+    for (let i = 0; i < compiled.length; i++) {
+      const rule = compiled[i];
+      rule.regex.lastIndex = 0;
+      const matches = input.match(rule.regex);
       if (matches && matches.length > 0) {
         hits.push({ rule: rule.name, count: matches.length });
       }
@@ -92,4 +92,20 @@ export function buildRedactor(extraPatterns = []) {
   return { redactString, redactValue, scanString };
 }
 
-export const defaultRedactor = buildRedactor();
+export const defaultRedactor = createRedactor();
+
+/**
+ * Compile optional user-provided extra redaction regex patterns from config.
+ * Cached by pattern list to avoid recompiling identical regex sets across events.
+ * @param {string[]} extraPatterns
+ */
+export function buildRedactor(extraPatterns = []) {
+  if (!extraPatterns || !extraPatterns.length) return defaultRedactor;
+  const key = JSON.stringify(extraPatterns);
+  let cached = redactorCache.get(key);
+  if (cached) return cached;
+  cached = createRedactor(extraPatterns);
+  if (redactorCache.size >= 64) redactorCache.delete(redactorCache.keys().next().value);
+  redactorCache.set(key, cached);
+  return cached;
+}

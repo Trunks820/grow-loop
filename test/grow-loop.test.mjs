@@ -43,6 +43,8 @@ import { getAdapter } from '../src/adapters/index.mjs';
 import { getVerificationCommands } from '../src/verify.mjs';
 import { parseReviewReport } from '../src/review-report.mjs';
 import { scanReferences } from '../src/ref-scan.mjs';
+import { readGitHeadCommit, readGitPosition } from '../src/git-watch.mjs';
+import { probeAllInstances } from '../src/probe.mjs';
 import { hasGlob, repoRelativePath, scopeMatcher } from '../src/scope-paths.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -4862,4 +4864,70 @@ test('codex resume keeps --cd/--sandbox before the resume subcommand', () => {
   const fresh = codexAdapter.buildArgs(cfg, { repoDir: '/repo', runDir: '/run', readOnly: true }).args;
   assert.equal(fresh.includes('resume'), false);
   assert.equal(fresh[fresh.indexOf('--sandbox') + 1], 'read-only');
+});
+
+test('readGitPosition and readGitHeadCommit match branch, detached HEAD, and unborn repo', () => {
+  const repoDir = makeTempDir('grow-loop-git-fast-');
+  try {
+    fixtureGit(repoDir, 'init');
+    assert.equal(readGitPosition(repoDir), null);
+    assert.equal(readGitHeadCommit(repoDir), null);
+
+    fs.writeFileSync(path.join(repoDir, 'a.txt'), 'hello\nworld\n', 'utf8');
+    const sha = fixtureCommit(repoDir, 'initial commit', 'a.txt');
+    const pos = readGitPosition(repoDir);
+    assert.equal(pos?.head, sha);
+    assert.ok(typeof pos?.branch === 'string' && pos.branch.length > 0);
+
+    const headCommit = readGitHeadCommit(repoDir);
+    assert.deepEqual(headCommit, { sha, message: 'initial commit', files: 1, insertions: 2, deletions: 0 });
+
+    fixtureGit(repoDir, 'checkout', '--detach', sha);
+    assert.deepEqual(readGitPosition(repoDir), { head: sha, branch: null });
+  } finally {
+    fs.rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
+test('probeAllInstances probes executors concurrently while preserving configured order', async () => {
+  const repoDir = makeTempDir('grow-loop-probe-par-');
+  const stateDir = path.join(repoDir, '.loop');
+  fs.mkdirSync(stateDir, { recursive: true });
+  try {
+    const sleeper = path.join(repoDir, 'slow-probe.mjs');
+    fs.writeFileSync(sleeper, 'setTimeout(() => console.log("v" + process.argv[2]), 180);\n', 'utf8');
+    const started = Date.now();
+    const report = await probeAllInstances({
+      stateDir,
+      state: { repo_dir: repoDir },
+      config: {
+        probe: { timeout_ms: 5000 },
+        executors: {
+          first: { kind: 'custom-cmd', executable: process.execPath, probe_args: [sleeper, '1'] },
+          second: { kind: 'custom-cmd', executable: process.execPath, probe_args: [sleeper, '2'] },
+          third: { kind: 'custom-cmd', executable: process.execPath, probe_args: [sleeper, '3'] },
+          fourth: { kind: 'custom-cmd', executable: process.execPath, probe_args: [sleeper, '4'] }
+        },
+        code_intel: { tool: 'mock', executable: process.execPath, probe_args: [sleeper, '5'] }
+      }
+    });
+    const elapsed = Date.now() - started;
+    assert.deepEqual(report.instances.map((i) => i.instance_id), ['first', 'second', 'third', 'fourth']);
+    assert.deepEqual(report.instances.map((i) => i.cli_version), ['v1', 'v2', 'v3', 'v4']);
+    assert.equal(report.code_intel.available, true);
+    assert.equal(report.code_intel.version, 'v5');
+    // 5 serial 180ms probes would exceed 900ms; concurrent execution finishes well below that.
+    assert.ok(elapsed < 750, `expected concurrent probes < 750ms, got ${elapsed}ms`);
+  } finally {
+    fs.rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
+test('buildRedactor caches compiled regex sets and reuses defaultRedactor when empty', () => {
+  assert.equal(buildRedactor(), buildRedactor([]));
+  const a = buildRedactor(['corp-\\d+']);
+  const b = buildRedactor(['corp-\\d+']);
+  assert.equal(a, b);
+  assert.equal(a.redactString('hit corp-42 now'), 'hit [REDACTED:INTERNAL] now');
+  assert.deepEqual(a.scanString('hit corp-42 and corp-99'), [{ rule: 'custom', count: 2 }]);
 });
