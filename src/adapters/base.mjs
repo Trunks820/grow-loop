@@ -16,22 +16,53 @@ import { buildRedactor } from '../redact.mjs';
  *    are normalized so they NEVER consume code repair budgets.
  */
 
+const QUOTA_ERROR_RE = /\b429\b|rate[_ -]?limit|quota[_ -]?exhausted|free-usage-exhausted|insufficient_quota|too many requests|usage[_ -]?limit|hit\s+(?:your|the)\s+(?:usage\s+)?limit|out\s+of\s+(?:extra\s+)?usage|credit\s+balance\s+is\s+too\s+low|billing\s+limit/i;
+const AUTH_ERROR_RE = /\b401\b|\b403\b|unauthenticated|not logged in|auth(?:entication)? (?:failed|required|expired)|missing[_ -]?credential|invalid api key/i;
+const CLI_CRASH_RE = /ENOENT|not recognized as an internal or external command|不是内部或外部命令|command not found|0xC0000142/i;
+
 export function classifyInfraError(exitCode, stdoutText, stderrText, timedOut) {
   if (timedOut) return 'INFRA_TIMEOUT';
-  // A clean exit means the CLI finished its turn. Its stdout then carries model and tool
-  // text (source code, test output, docs) that may legitimately mention 429/401/rate limits.
-  if (exitCode === 0) return null;
+  // On exit 0, inspect ONLY structured CLI error events (e.g. Claude is_error / Codex turn.failed)
+  // so model or tool text mentioning 429/401/403 never masquerades as an infra failure.
+  if (exitCode === 0) {
+    const jsonErrors = extractJsonCliErrorEvents(stdoutText);
+    if (!jsonErrors) return null;
+    if (QUOTA_ERROR_RE.test(jsonErrors)) return 'INFRA_QUOTA';
+    if (AUTH_ERROR_RE.test(jsonErrors)) return 'INFRA_AUTH';
+    return null;
+  }
   const combined = `${extractCliErrorText(stdoutText)}\n${stderrText || ''}`;
-  if (/\b429\b|rate[_ -]?limit|quota[_ -]?exhausted|free-usage-exhausted|insufficient_quota|too many requests/i.test(combined)) {
+  if (QUOTA_ERROR_RE.test(combined)) {
     return 'INFRA_QUOTA';
   }
-  if (/\b401\b|\b403\b|unauthenticated|not logged in|auth(?:entication)? (?:failed|required|expired)|missing[_ -]?credential|invalid api key/i.test(combined)) {
+  if (AUTH_ERROR_RE.test(combined)) {
     return 'INFRA_AUTH';
   }
-  if (exitCode !== 0 && /ENOENT|not recognized as an internal or external command|command not found|0xC0000142/i.test(combined)) {
+  if (exitCode !== 0 && CLI_CRASH_RE.test(combined)) {
     return 'INFRA_CLI_CRASH';
   }
   return null;
+}
+
+/**
+ * Extract only structured JSON error events emitted by a CLI itself.
+ */
+export function extractJsonCliErrorEvents(stdoutText) {
+  const kept = [];
+  const lines = String(stdoutText || '').split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    const trimmed = lines[i].trim();
+    if (!trimmed || !trimmed.startsWith('{')) continue;
+    try {
+      const obj = JSON.parse(trimmed);
+      if (/error|fail/i.test(`${obj.type || ''} ${obj.subtype || ''}`) || obj.error || obj.is_error === true) {
+        kept.push(trimmed);
+      }
+    } catch {
+      // ignore partial JSON lines
+    }
+  }
+  return kept.join('\n');
 }
 
 /**
@@ -61,6 +92,156 @@ export function extractCliErrorText(stdoutText) {
     }
   }
   return kept.join('\n');
+}
+
+function createLineDecoder(outputEncoding = 'utf-8') {
+  const normalized = String(outputEncoding || 'utf-8').toLowerCase();
+  const adaptiveGbk = process.platform === 'win32' && (normalized === 'utf-8' || normalized === 'utf8');
+  const primary = new TextDecoder(outputEncoding, { ignoreBOM: true });
+
+  if (!adaptiveGbk) {
+    let partial = '';
+    const MAX_LINE_CHARS = 512 * 1024;
+    const splitLines = (text) => {
+      if (!text) return [];
+      partial += text;
+      const lines = [];
+      let offset = 0;
+      while (offset < partial.length) {
+        const nl = partial.indexOf('\n', offset);
+        if (nl === -1) break;
+        lines.push(partial.slice(offset, nl + 1));
+        offset = nl + 1;
+      }
+      partial = offset > 0 ? partial.slice(offset) : partial;
+      if (partial.length > MAX_LINE_CHARS) {
+        lines.push(partial);
+        partial = '';
+      }
+      return lines;
+    };
+    return {
+      push(chunk) {
+        return splitLines(primary.decode(chunk, { stream: true }));
+      },
+      flush() {
+        const lines = splitLines(primary.decode());
+        if (partial) {
+          lines.push(partial);
+          partial = '';
+        }
+        return lines;
+      }
+    };
+  }
+
+  const utf8Fatal = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+  let gbkFallback = null;
+  try {
+    gbkFallback = new TextDecoder('gbk', { ignoreBOM: true });
+  } catch {
+    gbkFallback = null;
+  }
+  let pending = Buffer.alloc(0);
+  const MAX_LINE_BYTES = 1024 * 1024;
+
+  const decodeBuf = (buf) => {
+    if (!buf.length) return '';
+    if (gbkFallback) {
+      try {
+        return utf8Fatal.decode(buf);
+      } catch {
+        return gbkFallback.decode(buf);
+      }
+    }
+    return primary.decode(buf);
+  };
+
+  return {
+    push(chunk) {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      if (!buf.length) return [];
+      pending = pending.length ? Buffer.concat([pending, buf]) : buf;
+      const lines = [];
+      let offset = 0;
+      while (offset < pending.length) {
+        const nl = pending.indexOf(0x0a, offset);
+        if (nl === -1) break;
+        lines.push(decodeBuf(pending.subarray(offset, nl + 1)));
+        offset = nl + 1;
+      }
+      pending = offset > 0 ? pending.subarray(offset) : pending;
+      if (pending.length > MAX_LINE_BYTES) {
+        lines.push(decodeBuf(pending));
+        pending = Buffer.alloc(0);
+      }
+      return lines;
+    },
+    flush() {
+      if (!pending.length) return [];
+      const text = decodeBuf(pending);
+      pending = Buffer.alloc(0);
+      return text ? [text] : [];
+    }
+  };
+}
+
+/**
+ * Terminate a spawned process and all of its descendants (critical on Windows where
+ * .cmd shims run under cmd.exe and child.kill only kills cmd.exe).
+ */
+export function killProcessTree(child) {
+  const pid = child?.pid;
+  if (!pid) return;
+  if (process.platform === 'win32') {
+    const fallbackKill = () => {
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        // ignore
+      }
+    };
+    try {
+      const taskkill = process.env.SystemRoot
+        ? path.join(process.env.SystemRoot, 'System32', 'taskkill.exe')
+        : 'taskkill.exe';
+      // Run taskkill BEFORE touching the parent PID so cmd.exe stays alive while
+      // taskkill walks and terminates every descendant process.
+      const killer = spawn(taskkill, ['/PID', String(pid), '/T', '/F'], {
+        windowsHide: true,
+        stdio: 'ignore'
+      });
+      killer.on('error', fallbackKill);
+      killer.on('close', (code) => {
+        if (code !== 0) fallbackKill();
+      });
+      killer.unref();
+    } catch {
+      fallbackKill();
+    }
+    return;
+  }
+  try {
+    process.kill(-pid, 'SIGTERM');
+  } catch {
+    try {
+      child.kill('SIGTERM');
+    } catch {
+      // ignore
+    }
+  }
+  const forceTimer = setTimeout(() => {
+    try {
+      process.kill(-pid, 'SIGKILL');
+    } catch {
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        // ignore
+      }
+    }
+  }, 1500);
+  forceTimer.unref();
 }
 
 export const EXECUTABLE_NOT_FOUND = 'INFRA_EXECUTABLE_NOT_FOUND';
@@ -256,10 +437,18 @@ export function runBoundedCommand(command, args, options = {}) {
     let stderr = '';
     let settled = false;
     let timer;
+    const outDecoder = createLineDecoder('utf-8');
+    const errDecoder = createLineDecoder('utf-8');
     const finish = (code, error, timedOut = false) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      for (const line of outDecoder.flush()) {
+        if (stdout.length < 256 * 1024) stdout += line;
+      }
+      for (const line of errDecoder.flush()) {
+        if (stderr.length < 256 * 1024) stderr += line;
+      }
       resolve({
         ok: !timedOut && code === 0,
         exitCode: code ?? -1,
@@ -274,6 +463,7 @@ export function runBoundedCommand(command, args, options = {}) {
     try {
       child = spawn(spawnCommand, spawnArgs, {
         cwd,
+        detached: process.platform !== 'win32',
         windowsHide: true,
         windowsVerbatimArguments,
         shell,
@@ -286,11 +476,7 @@ export function runBoundedCommand(command, args, options = {}) {
 
     timer = setTimeout(() => {
       finish(-1, null, true);
-      try {
-        child.kill('SIGKILL');
-      } catch {
-        // ignore kill error
-      }
+      killProcessTree(child);
       // A descendant can keep inherited pipes open after the probe process exits.
       child.stdin.destroy();
       child.stdout.destroy();
@@ -298,11 +484,15 @@ export function runBoundedCommand(command, args, options = {}) {
       child.unref();
     }, timeoutMs);
 
-    child.stdout.setEncoding('utf8').on('data', (chunk) => {
-      if (stdout.length < 256 * 1024) stdout += chunk;
+    child.stdout.on('data', (chunk) => {
+      for (const line of outDecoder.push(chunk)) {
+        if (stdout.length < 256 * 1024) stdout += line;
+      }
     });
-    child.stderr.setEncoding('utf8').on('data', (chunk) => {
-      if (stderr.length < 256 * 1024) stderr += chunk;
+    child.stderr.on('data', (chunk) => {
+      for (const line of errDecoder.push(chunk)) {
+        if (stderr.length < 256 * 1024) stderr += line;
+      }
     });
 
     child.on('error', (err) => finish(-1, String(err.message || err)));
@@ -316,14 +506,15 @@ export function runBoundedCommand(command, args, options = {}) {
 }
 
 /**
- * Execute a CLI adapter process, streaming output directly to runDir logs.
+ * Execute a CLI adapter process, streaming redacted output directly to runDir logs.
  */
 export async function runAdapterProcess({
   command, args, cwd, stdinText, runDir, timeoutSec = 3600, shell = false, redactor, env, outputEncoding = 'utf-8',
-  onStdoutLine, exactExecutable = false
+  onStdoutLine, onPid, signal: abortSignal, exactExecutable = false
 }) {
-  const stdoutDecoder = new TextDecoder(outputEncoding, { ignoreBOM: true });
-  const stderrDecoder = new TextDecoder(outputEncoding, { ignoreBOM: true });
+  const safeRedactor = redactor || buildRedactor();
+  const stdoutDecoder = createLineDecoder(outputEncoding);
+  const stderrDecoder = createLineDecoder(outputEncoding);
   ensureDir(runDir);
   const stdoutPath = path.join(runDir, 'stdout.log');
   const stderrPath = path.join(runDir, 'stderr.log');
@@ -339,55 +530,102 @@ export async function runAdapterProcess({
     let stdoutTail = '';
     let stderrTail = '';
     let timedOut = false;
+    let aborted = false;
     let settled = false;
     let timer;
+    let killGuardTimer;
     let child;
-    let partialLine = '';
     let callbackError;
 
-    const emitLines = (text, end = false) => {
+    const emitLine = (safeLine) => {
       if (!onStdoutLine || callbackError) return;
-      const lines = (partialLine + text).split('\n');
-      partialLine = lines.pop();
-      if (end && partialLine) lines.push(partialLine);
       try {
-        for (const line of lines) onStdoutLine(line.replace(/\r$/, ''));
+        onStdoutLine(safeLine.replace(/\r?\n$/, ''));
       } catch (error) {
         callbackError = error;
-        child?.kill();
+        killProcessTree(child);
       }
+    };
+
+    const writeOutLine = (rawLine) => {
+      const safeLine = safeRedactor.redactString(rawLine);
+      outStream.write(safeLine);
+      stdoutTail = (stdoutTail + safeLine).slice(-16384);
+      emitLine(safeLine);
+    };
+
+    const writeErrLine = (rawLine) => {
+      const safeLine = safeRedactor.redactString(rawLine);
+      errStream.write(safeLine);
+      stderrTail = (stderrTail + safeLine).slice(-16384);
+    };
+
+    const cleanupListeners = () => {
+      clearTimeout(timer);
+      clearTimeout(killGuardTimer);
+      if (abortSignal) abortSignal.removeEventListener('abort', onAbort);
     };
 
     const finish = (code, signal, error = '') => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
-      const stdoutEnd = stdoutDecoder.decode();
-      const stderrEnd = stderrDecoder.decode() + error;
-      outStream.end(stdoutEnd);
-      errStream.end(stderrEnd);
-      emitLines(stdoutEnd, true);
+      cleanupListeners();
+      for (const line of stdoutDecoder.flush()) writeOutLine(line);
+      for (const line of stderrDecoder.flush()) writeErrLine(line);
+      if (error) writeErrLine(error);
+      outStream.end();
+      errStream.end();
       if (callbackError) {
         reject(callbackError);
         return;
       }
-      const safeRedactor = redactor || buildRedactor();
       resolve({
         exitCode: code ?? -1,
         signal,
         timedOut,
+        aborted,
         elapsedSeconds: Number(((Date.now() - startedAt) / 1000).toFixed(2)),
         stdoutPath,
         stderrPath,
-        stdoutTail: safeRedactor.redactString((stdoutTail + stdoutEnd).slice(-16384)),
-        stderrTail: safeRedactor.redactString((stderrTail + stderrEnd).slice(-16384))
+        stdoutTail: safeRedactor.redactString(stdoutTail.slice(-16384)),
+        stderrTail: safeRedactor.redactString(stderrTail.slice(-16384))
       });
     };
+
+    const terminate = (reason) => {
+      if (settled) return;
+      if (reason === 'timeout') timedOut = true;
+      if (reason === 'abort') aborted = true;
+      killProcessTree(child);
+      clearTimeout(killGuardTimer);
+      killGuardTimer = setTimeout(() => {
+        if (settled) return;
+        try {
+          child?.stdin?.destroy();
+          child?.stdout?.destroy();
+          child?.stderr?.destroy();
+          child?.unref?.();
+        } catch {
+          // ignore
+        }
+        finish(-1, 'SIGKILL');
+      }, 2000);
+      killGuardTimer.unref();
+    };
+
+    const onAbort = () => terminate('abort');
+
+    if (abortSignal?.aborted) {
+      aborted = true;
+      finish(-1, 'SIGKILL');
+      return;
+    }
 
     try {
       child = spawn(spawnCommand, spawnArgs, {
         cwd,
         env,
+        detached: process.platform !== 'win32',
         shell: resolvedShell,
         windowsHide: true,
         windowsVerbatimArguments,
@@ -398,32 +636,25 @@ export async function runAdapterProcess({
       return;
     }
 
-    timer = setTimeout(() => {
-      timedOut = true;
+    if (onPid && child.pid) {
       try {
-        child.kill('SIGTERM');
+        onPid(child.pid);
       } catch {
-        // ignore
+        // ignore observer failure
       }
-      setTimeout(() => {
-        try {
-          child.kill('SIGKILL');
-        } catch {
-          // ignore
-        }
-      }, 3000);
-    }, timeoutSec * 1000);
+    }
+
+    if (abortSignal) {
+      abortSignal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    timer = setTimeout(() => terminate('timeout'), timeoutSec * 1000);
 
     child.stdout.on('data', (chunk) => {
-      const text = stdoutDecoder.decode(chunk, { stream: true });
-      outStream.write(text);
-      stdoutTail = (stdoutTail + text).slice(-16384);
-      emitLines(text);
+      for (const line of stdoutDecoder.push(chunk)) writeOutLine(line);
     });
     child.stderr.on('data', (chunk) => {
-      const text = stderrDecoder.decode(chunk, { stream: true });
-      errStream.write(text);
-      stderrTail = (stderrTail + text).slice(-16384);
+      for (const line of stderrDecoder.push(chunk)) writeErrLine(line);
     });
 
     child.on('error', (err) => finish(-1, null, '\n' + (err.message || err)));

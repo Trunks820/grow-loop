@@ -123,7 +123,7 @@ export const customCmdAdapter = {
   },
 
   async run({ instanceId, cfg, repoDir, runDir, taskFilePath, stage, readOnly, resumeSessionId, timeoutSec, redactor,
-    resolvedCommand, executorVersion = null }) {
+    signal, resolvedCommand, executorVersion = null }) {
     const command = resolvedCommand ?? resolveCustomCommand(cfg || {}, repoDir);
     const details = { instance_id: instanceId, kind: 'custom-cmd', stage, read_only: Boolean(readOnly) };
     if (command.error) return writeMissingExecutableResult(runDir, details, command.error, redactor);
@@ -139,7 +139,8 @@ export const customCmdAdapter = {
       runDir,
       timeoutSec: timeoutSec || cfg?.timeout_sec || 3600,
       shell: command.shell,
-      redactor
+      redactor,
+      signal
     });
 
     const infraError = classifyInfraError(proc.exitCode, proc.stdoutTail, proc.stderrTail, proc.timedOut);
@@ -148,6 +149,7 @@ export const customCmdAdapter = {
       sessionPattern.exec(fs.readFileSync(proc.stderrPath, 'utf8'))?.[1] || null);
     const finalText = readFinalFile(cfg.final_file, repoDir, runDir) ?? stdout;
     const finalMd = writeFinalMarkdown(runDir, finalText, redactor);
+    const interrupted = proc.aborted || Boolean(proc.signal);
 
     return writeRunResult(
       runDir,
@@ -155,8 +157,9 @@ export const customCmdAdapter = {
         ...details,
         executable_path: command.cmd,
         executor_version: executorVersion,
-        status: infraError ? 'infra_error' : (proc.exitCode === 0 ? 'completed' : 'failed'),
+        status: infraError ? 'infra_error' : interrupted ? 'interrupted' : (proc.exitCode === 0 ? 'completed' : 'failed'),
         exit_code: proc.exitCode,
+        ...(proc.signal && { exit_signal: proc.signal }),
         elapsed_seconds: proc.elapsedSeconds,
         session_id: sessionId,
         usage: null,

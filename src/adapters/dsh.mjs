@@ -150,12 +150,13 @@ export const dshAdapter = {
   },
 
   async run({ instanceId, cfg, repoDir, runDir, taskFilePath, stage, readOnly, resumeSessionId, timeoutSec, redactor,
-    resolvedCommand, executorVersion = null }) {
+    onSessionStarted, signal, resolvedCommand, executorVersion = null }) {
     const command = resolvedCommand ?? resolveDshCommand(cfg || {}, repoDir);
     const details = { instance_id: instanceId, kind: 'dsh', stage, read_only: Boolean(readOnly) };
     if (command.error) return writeMissingExecutableResult(runDir, details, command.error, redactor);
     const { cmd, args, passStdin } = this.buildArgs(cfg || {}, { repoDir, runDir, taskFilePath, resumeSessionId }, command);
     const stdinText = passStdin ? fs.readFileSync(taskFilePath, 'utf8') : undefined;
+    let startedSessionId = null;
     const proc = await runAdapterProcess({
       command: cmd,
       exactExecutable: true,
@@ -164,11 +165,27 @@ export const dshAdapter = {
       stdinText,
       runDir,
       timeoutSec: timeoutSec || cfg?.timeout_sec || 3600,
-      redactor
+      redactor,
+      signal,
+      onStdoutLine: onSessionStarted && ((line) => {
+        if (startedSessionId) return;
+        let event;
+        try {
+          event = JSON.parse(line);
+        } catch {
+          return;
+        }
+        const sid = event?.sessionID || event?.session_id;
+        if (typeof sid === 'string' && sid) {
+          startedSessionId = sid;
+          onSessionStarted(startedSessionId);
+        }
+      })
     });
 
     const parsed = parseDshJsonl(proc.stdoutPath);
     const infraError = classifyInfraError(proc.exitCode, proc.stdoutTail, proc.stderrTail, proc.timedOut);
+    const interrupted = proc.aborted || Boolean(proc.signal);
 
     return writeRunResult(
       runDir,
@@ -176,10 +193,11 @@ export const dshAdapter = {
         ...details,
         executable_path: cmd,
         executor_version: executorVersion,
-        status: infraError ? 'infra_error' : (proc.exitCode === 0 ? 'completed' : 'failed'),
+        status: infraError ? 'infra_error' : interrupted ? 'interrupted' : (proc.exitCode === 0 ? 'completed' : 'failed'),
         exit_code: proc.exitCode,
+        ...(proc.signal && { exit_signal: proc.signal }),
         elapsed_seconds: proc.elapsedSeconds,
-        session_id: parsed.sessionId,
+        session_id: startedSessionId || parsed.sessionId,
         usage: parsed.usage,
         infra_error: infraError
       },

@@ -37,7 +37,7 @@ import { addLesson } from '../src/lessons.mjs';
 import { buildTaskPrompt, parseBlockedParts, parseCompletionNote, parseImplementBlockedReason, taskBriefWarnings } from '../src/task-builder.mjs';
 import { buildRedactor } from '../src/redact.mjs';
 import { generateEvidencePack } from '../src/evidence.mjs';
-import { classifyInfraError, resolveExecutable } from '../src/adapters/base.mjs';
+import { classifyInfraError, resolveExecutable, runAdapterProcess } from '../src/adapters/base.mjs';
 import { codexAdapter } from '../src/adapters/codex.mjs';
 import { getAdapter } from '../src/adapters/index.mjs';
 import { getVerificationCommands } from '../src/verify.mjs';
@@ -4930,4 +4930,242 @@ test('buildRedactor caches compiled regex sets and reuses defaultRedactor when e
   assert.equal(a, b);
   assert.equal(a.redactString('hit corp-42 now'), 'hit [REDACTED:INTERNAL] now');
   assert.deepEqual(a.scanString('hit corp-42 and corp-99'), [{ rule: 'custom', count: 2 }]);
+});
+
+test('claude adapter passes --verbose with stream-json, checks auth status JSON, captures early session_id, and handles exit=0 error events', async () => {
+  const dir = makeTempDir('grow-loop-claude-fixes-');
+  try {
+    const mock = path.join(dir, 'claude-mock.cjs');
+    const task = path.join(dir, 'task.md');
+    fs.writeFileSync(task, 'hello claude', 'utf8');
+    fs.writeFileSync(mock, `
+      const args = process.argv.slice(2);
+      if (args.includes('--version')) { console.log('2.1.308 (Claude Code)'); process.exit(0); }
+      if (args[0] === 'auth' && args[1] === 'status') {
+        const loggedIn = !args.includes('--logged-out');
+        console.log(JSON.stringify({ loggedIn, email: 'secret@example.com' }));
+        process.exit(0);
+      }
+      if (args.includes('--output-format') && args.includes('stream-json') && !args.includes('--verbose')) {
+        console.error('Error: When using --print, --output-format=stream-json requires --verbose');
+        process.exit(1);
+      }
+      require('node:fs').readFileSync(0, 'utf8');
+      console.log(JSON.stringify({ type: 'system', session_id: 'early-sid-1' }));
+      if (args.includes('--quota-zero-exit')) {
+        console.log(JSON.stringify({ type: 'result', subtype: 'error_during_execution', is_error: true, result: "You've hit your limit" }));
+        process.exit(0);
+      }
+      if (args.includes('--generic-zero-error')) {
+        console.log(JSON.stringify({ type: 'result', subtype: 'error_during_execution', is_error: true, result: 'permission denied for Bash' }));
+        process.exit(0);
+      }
+      console.log(JSON.stringify({ type: 'result', result: 'ok with sk-1234567890abcdef123456' }));
+    `, 'utf8');
+
+    const adapter = getAdapter('claude');
+    const built = adapter.buildArgs({ executable: process.execPath, prefix_args: [mock] }, { readOnly: true });
+    assert.ok(built.args.includes('--verbose'), `expected --verbose in ${built.args.join(' ')}`);
+    assert.ok(built.args.includes('stream-json'));
+
+    const loggedInProbe = await adapter.probe('c1', { executable: process.execPath, prefix_args: [mock] }, { cwd: dir });
+    assert.equal(loggedInProbe.available, true);
+    assert.equal(loggedInProbe.auth_status, 'verified_by_cli');
+    assert.equal(loggedInProbe.account_hint, 'claude-cli');
+
+    const loggedOutProbe = await adapter.probe('c2', { executable: process.execPath, prefix_args: [mock, '--logged-out'] }, { cwd: dir });
+    // Note: prefix_args puts --logged-out before auth status; test real loggedOut branch via wrapper
+    const loggedOutMock = path.join(dir, 'claude-loggedout.cjs');
+    fs.writeFileSync(loggedOutMock, `
+      const args = process.argv.slice(2);
+      if (args.includes('--version')) { console.log('2.1.308'); process.exit(0); }
+      if (args[0] === 'auth' && args[1] === 'status') { console.log(JSON.stringify({ loggedIn: false })); process.exit(0); }
+    `, 'utf8');
+    const outProbe = await adapter.probe('c2', { executable: process.execPath, prefix_args: [loggedOutMock] }, { cwd: dir });
+    assert.equal(outProbe.available, false);
+    assert.equal(outProbe.auth_status, 'missing');
+    assert.equal(outProbe.error, 'claude_not_logged_in');
+    assert.ok(loggedOutProbe);
+
+    let earlySid = null;
+    const okRunDir = path.join(dir, 'run-ok');
+    const okRes = await adapter.run({
+      instanceId: 'c1',
+      cfg: { executable: process.execPath, prefix_args: [mock] },
+      repoDir: dir,
+      runDir: okRunDir,
+      taskFilePath: task,
+      stage: 'implement',
+      onSessionStarted(sid) { earlySid = sid; }
+    });
+    assert.equal(okRes.status, 'completed');
+    assert.equal(earlySid, 'early-sid-1');
+    // Log on disk must already be redacted before write
+    const diskLog = fs.readFileSync(path.join(okRunDir, 'stdout.log'), 'utf8');
+    assert.ok(!diskLog.includes('sk-1234567890abcdef123456'), 'secret must be redacted in stdout.log');
+    assert.ok(diskLog.includes('[REDACTED:API_KEY]'));
+
+    const quotaRes = await adapter.run({
+      instanceId: 'c1',
+      cfg: { executable: process.execPath, prefix_args: [mock], extra_args: ['--quota-zero-exit'] },
+      repoDir: dir,
+      runDir: path.join(dir, 'run-quota'),
+      taskFilePath: task,
+      stage: 'implement'
+    });
+    assert.equal(quotaRes.status, 'infra_error');
+    assert.equal(quotaRes.infra_error, 'INFRA_QUOTA');
+
+    const failRes = await adapter.run({
+      instanceId: 'c1',
+      cfg: { executable: process.execPath, prefix_args: [mock], extra_args: ['--generic-zero-error'] },
+      repoDir: dir,
+      runDir: path.join(dir, 'run-err'),
+      taskFilePath: task,
+      stage: 'implement'
+    });
+    assert.equal(failRes.status, 'failed');
+    assert.equal(failRes.infra_error, null);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('infra classifier recognizes real Claude/Codex quota limits, exit=0 CLI error events, and Chinese cmd errors', () => {
+  assert.equal(classifyInfraError(1, '', "You've hit your limit · resets 3pm", false), 'INFRA_QUOTA');
+  assert.equal(classifyInfraError(1, '', 'Error: usage limit reached', false), 'INFRA_QUOTA');
+  assert.equal(classifyInfraError(1, '', 'You\u2019ve hit your usage limit. Try again later.', false), 'INFRA_QUOTA');
+  assert.equal(
+    classifyInfraError(0, JSON.stringify({ type: 'turn.failed', error: { message: 'You\u2019ve hit your usage limit' } }), '', false),
+    'INFRA_QUOTA'
+  );
+  assert.equal(
+    classifyInfraError(0, JSON.stringify({ type: 'result', is_error: true, result: "You've hit your limit" }), '', false),
+    'INFRA_QUOTA'
+  );
+  assert.equal(classifyInfraError(1, '', "'claude' 不是内部或外部命令，也不是可运行的程序", false), 'INFRA_CLI_CRASH');
+});
+
+test('codex adapter treats exit=0 turn.failed as failure or infra_error instead of completed', async () => {
+  const dir = makeTempDir('grow-loop-codex-turnfail-');
+  try {
+    const mock = path.join(dir, 'codex-mock.cjs');
+    const task = path.join(dir, 'task.md');
+    fs.writeFileSync(task, 'hello codex', 'utf8');
+    fs.writeFileSync(mock, `
+      require('node:fs').readFileSync(0, 'utf8');
+      console.log(JSON.stringify({ type: 'thread.started', thread_id: 'th-1' }));
+      console.log(JSON.stringify({ type: 'turn.failed', error: { message: 'You\\u2019ve hit your usage limit' } }));
+      process.exit(0);
+    `, 'utf8');
+    const res = await codexAdapter.run({
+      instanceId: 'codex-1',
+      cfg: { executable: process.execPath, prefix_args: [mock] },
+      repoDir: dir,
+      runDir: path.join(dir, 'run-1'),
+      taskFilePath: task,
+      stage: 'implement'
+    });
+    assert.equal(res.status, 'infra_error');
+    assert.equal(res.infra_error, 'INFRA_QUOTA');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('runAdapterProcess kills entire process tree on timeout and AbortSignal and decodes Windows GBK stderr', async () => {
+  const dir = makeTempDir('grow-loop-proctree-');
+  try {
+    const sleeper = path.join(dir, 'sleeper.cjs');
+    fs.writeFileSync(sleeper, 'setTimeout(() => console.log("late"), 15000);\n', 'utf8');
+    let cmdPath = process.execPath;
+    let cmdArgs = [sleeper];
+    if (process.platform === 'win32') {
+      const shim = path.join(dir, 'shim.cmd');
+      fs.writeFileSync(shim, `@echo off\r\n"${process.execPath}" "${sleeper}"\r\n`, 'utf8');
+      cmdPath = shim;
+      cmdArgs = [];
+    }
+
+    // Timeout must kill grandchild promptly instead of waiting 15s
+    const t0 = Date.now();
+    const timedOut = await runAdapterProcess({
+      command: cmdPath,
+      args: cmdArgs,
+      cwd: dir,
+      runDir: path.join(dir, 'run-timeout'),
+      timeoutSec: 1
+    });
+    const timeoutElapsed = Date.now() - t0;
+    assert.equal(timedOut.timedOut, true);
+    assert.ok(timeoutElapsed < 6000, `expected process-tree timeout < 6s, got ${timeoutElapsed}ms`);
+
+    // AbortSignal must cancel grandchild promptly
+    const ac = new AbortController();
+    setTimeout(() => ac.abort(), 300);
+    const t1 = Date.now();
+    const aborted = await runAdapterProcess({
+      command: cmdPath,
+      args: cmdArgs,
+      cwd: dir,
+      runDir: path.join(dir, 'run-abort'),
+      timeoutSec: 30,
+      signal: ac.signal
+    });
+    const abortElapsed = Date.now() - t1;
+    assert.equal(aborted.aborted, true);
+    assert.ok(abortElapsed < 5000, `expected AbortSignal cancel < 5s, got ${abortElapsed}ms`);
+
+    // Windows GBK error bytes on stderr with default utf-8 encoding must decode cleanly
+    if (process.platform === 'win32') {
+      const gbkEmitter = path.join(dir, 'gbk-err.cjs');
+      // GBK bytes for "'foo' 不是内部或外部命令"
+      fs.writeFileSync(gbkEmitter, `
+        process.stderr.write(Buffer.from('27666f6f2720b2bbcac7c4dab2bfbbf2cde2b2bfc3fcc1ee0a', 'hex'));
+        process.exit(1);
+      `, 'utf8');
+      const gbkRes = await runAdapterProcess({
+        command: process.execPath,
+        args: [gbkEmitter],
+        cwd: dir,
+        runDir: path.join(dir, 'run-gbk'),
+        timeoutSec: 10
+      });
+      assert.ok(gbkRes.stderrTail.includes('不是内部或外部命令'), `expected decoded Chinese error, got: ${gbkRes.stderrTail}`);
+      assert.equal(classifyInfraError(gbkRes.exitCode, gbkRes.stdoutTail, gbkRes.stderrTail, false), 'INFRA_CLI_CRASH');
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('out-of-scope check pauses instead of silently allowing COMMIT when Git fails inside a Git repo', () => {
+  const { repoDir, ctx } = setupCtx([{ id: 'A', scope_files: ['app.mjs'] }]);
+  try {
+    const cli = (...args) => runCli(args, repoDir);
+    fixtureGit(repoDir, 'init');
+    fs.writeFileSync(path.join(repoDir, 'app.mjs'), 'v1\n', 'utf8');
+    fixtureCommit(repoDir, 'init', 'app.mjs');
+    cli('next');
+    cli('record', 'implement', '--passed');
+    cli('record', 'verify', '--passed', '--allow-self-report');
+    cli('record', 'review', '--verdict', 'pass');
+
+    // Break .git/HEAD to make `git status` fail while inside an initialized Git repo
+    const headPath = path.join(repoDir, '.git', 'HEAD');
+    const origHead = fs.readFileSync(headPath, 'utf8');
+    fs.writeFileSync(headPath, 'corrupted-not-a-ref\n', 'utf8');
+    const paused = cli('next');
+    assert.equal(paused.action, 'PAUSE_FOR_HUMAN');
+    assert.equal(paused.gate.reason, 'OUT_OF_SCOPE_CHANGE');
+    assert.equal(paused.gate.git_unavailable, true);
+
+    // Restore HEAD and verify revert action rechecks and allows COMMIT
+    fs.writeFileSync(headPath, origHead, 'utf8');
+    const resumed = cli('resume', '--action', 'revert', '--decision', 'Git 状态已恢复正常。');
+    assert.equal(resumed.status, 'READY_TO_COMMIT');
+    assert.equal(cli('next').action, 'COMMIT');
+  } finally {
+    fs.rmSync(repoDir, { recursive: true, force: true });
+  }
 });

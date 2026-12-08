@@ -258,13 +258,30 @@ function isStatePath(ctx, file) {
   return !path.isAbsolute(relative) && relative !== '..' && !relative.startsWith('..' + path.sep);
 }
 
+function hasGitMarker(repoDir) {
+  try {
+    return Boolean(lstatSync(path.join(repoDir, '.git'), { throwIfNoEntry: false }));
+  } catch {
+    return false;
+  }
+}
+
 export function scanOutOfScopeChanges(ctx, pack, packDef) {
   const repoDir = ctx.state.repo_dir;
   const changes = readWorktreeChanges(repoDir);
   const start = pack.start_worktree;
   let notice = start == null ? '开工时没记到工作区快照。' : '';
   if (changes === null) {
-    return { files: null, notices: { worktree_notice: notice + '当前无法读取 Git 工作区，已跳过越界检查。' } };
+    const gitExpected = Boolean(pack.base_commit || start != null || hasGitMarker(repoDir));
+    return {
+      files: null,
+      git_expected: gitExpected,
+      notices: {
+        worktree_notice: notice + (gitExpected
+          ? '当前无法读取 Git 工作区状态，无法确认是否存在越界改动。'
+          : '当前无法读取 Git 工作区，已跳过越界检查。')
+      }
+    };
   }
 
   const scope = scopeFiles(repoDir, packDef, pack);

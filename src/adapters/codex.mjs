@@ -18,17 +18,25 @@ function resolveCodexCommand(cfg, cwd) {
 }
 
 function parseCodexJsonl(stdoutPath) {
-  const result = { threadId: null, usage: null, threadStarted: false, turnEnded: false };
+  const result = { threadId: null, usage: null, threadStarted: false, turnEnded: false, turnFailed: false, errorEvents: [] };
   if (!fs.existsSync(stdoutPath)) return result;
   const lines = fs.readFileSync(stdoutPath, 'utf8').split(/\r?\n/);
   for (const line of lines) {
-    if (!line.trim().startsWith('{')) continue;
+    const trimmed = line.trim();
+    if (!trimmed.startsWith('{')) continue;
     try {
-      const obj = JSON.parse(line);
+      const obj = JSON.parse(trimmed);
       if (obj.thread_id && !result.threadId) result.threadId = obj.thread_id;
       if (obj.usage && typeof obj.usage === 'object') result.usage = obj.usage;
       if (obj.type === 'thread.started' && obj.thread_id) result.threadStarted = true;
-      if (['turn.completed', 'turn.failed', 'error'].includes(obj.type)) result.turnEnded = true;
+      if (obj.type === 'turn.completed') {
+        result.turnEnded = true;
+        result.turnFailed = false;
+      } else if (obj.type === 'turn.failed' || obj.type === 'error') {
+        result.turnEnded = true;
+        result.turnFailed = true;
+        result.errorEvents.push(trimmed);
+      }
     } catch {
       // ignore non-JSON lines
     }
@@ -134,7 +142,7 @@ export const codexAdapter = {
   },
 
   async run({ instanceId, cfg, repoDir, runDir, taskFilePath, stage, readOnly, resumeSessionId, timeoutSec, redactor, onSessionStarted,
-    resolvedCommand, executorVersion = null }) {
+    signal, resolvedCommand, executorVersion = null }) {
     const command = resolvedCommand ?? resolveCodexCommand(cfg || {}, repoDir);
     const details = { instance_id: instanceId, kind: 'codex', stage, read_only: Boolean(readOnly) };
     if (command.error) return writeMissingExecutableResult(runDir, details, command.error, redactor);
@@ -150,6 +158,7 @@ export const codexAdapter = {
       runDir,
       timeoutSec: timeoutSec || cfg?.timeout_sec || 3600,
       redactor,
+      signal,
       onStdoutLine: onSessionStarted && ((line) => {
         if (startedThreadId) return;
         let event;
@@ -166,11 +175,12 @@ export const codexAdapter = {
     });
 
     const parsed = parseCodexJsonl(proc.stdoutPath);
-    const infraError = classifyInfraError(proc.exitCode, proc.stdoutTail, proc.stderrTail, proc.timedOut);
+    const errorContext = parsed.errorEvents.length ? `${proc.stdoutTail}\n${parsed.errorEvents.join('\n')}` : proc.stdoutTail;
+    const infraError = classifyInfraError(proc.exitCode, errorContext, proc.stderrTail, proc.timedOut);
     const finalMd = fs.existsSync(finalMdPath) ? finalMdPath : null;
     // A Codex process terminated on Windows may return an exit code without a signal.
-    const interrupted = proc.signal || (proc.exitCode !== 0 && parsed.threadStarted && !parsed.turnEnded && !finalMd);
-    const status = infraError ? 'infra_error' : interrupted ? 'interrupted' : proc.exitCode === 0 ? 'completed' : 'failed';
+    const interrupted = proc.aborted || proc.signal || (proc.exitCode !== 0 && parsed.threadStarted && !parsed.turnEnded && !finalMd);
+    const status = infraError ? 'infra_error' : interrupted ? 'interrupted' : (proc.exitCode === 0 && !parsed.turnFailed) ? 'completed' : 'failed';
 
     return writeRunResult(
       runDir,

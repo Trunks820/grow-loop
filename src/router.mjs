@@ -355,7 +355,7 @@ export function buildNextDirective(ctx, pack, packDef) {
     const gitWatch = checkExternalCommits(ctx, pack, packDef);
     if (gitWatch?.status === 'blocked') return buildNextDirective(ctx, pack, packDef);
     const scan = scanOutOfScopeChanges(ctx, pack, packDef);
-    if (scan.files?.length) {
+    if (scan.files?.length || (scan.files === null && scan.git_expected)) {
       pauseForOutOfScopeChange(ctx, pack, 'READY_TO_COMMIT', scan);
       return { ...buildNextDirective(ctx, pack, packDef), ...scan.notices, ...(gitWatch && { git_watch: gitWatch }) };
     }
@@ -379,17 +379,22 @@ export function buildNextDirective(ctx, pack, packDef) {
 function pauseForOutOfScopeChange(ctx, pack, resumeStatus, scan, previousGate) {
   const { stateDir, config, state } = ctx;
   const reason = ALLOWED_GATE_REASONS.OUT_OF_SCOPE_CHANGE;
-  const summary = previousGate?.summary ?? '发现本包范围外的改动。请决定扩大范围、确认已撤掉改动、放行非本包改动或终止流程。';
-  const actions = previousGate?.allowed_resume_actions ?? ['expand', 'revert', 'ignore', 'abort'];
+  const gitUnavailable = scan.files === null && Boolean(scan.git_expected);
+  const files = scan.files ?? [];
+  const summary = previousGate?.summary ?? (gitUnavailable
+    ? '当前无法读取 Git 工作区状态，无法确认是否存在越界改动。请先恢复 Git 仓库状态后再复查继续，或终止流程。'
+    : '发现本包范围外的改动。请决定扩大范围、确认已撤掉改动、放行非本包改动或终止流程。');
+  const actions = previousGate?.allowed_resume_actions ?? (gitUnavailable ? ['revert', 'abort'] : ['expand', 'revert', 'ignore', 'abort']);
   pack.gate = {
     ...createGate(reason, summary, { allowed_resume_actions: actions }),
-    out_of_scope_files: scan.files,
+    out_of_scope_files: files,
     resume_status: resumeStatus,
+    ...(gitUnavailable && { git_unavailable: true }),
     ...(scan.notices.worktree_notice && { worktree_notice: scan.notices.worktree_notice })
   };
   pack.status = 'PAUSED_FOR_HUMAN';
   saveState(stateDir, state);
-  const details = { pack_id: pack.id, gate_reason: reason, summary, resume_status: resumeStatus, files: scan.files };
+  const details = { pack_id: pack.id, gate_reason: reason, summary, resume_status: resumeStatus, files, ...(gitUnavailable && { git_unavailable: true }) };
   appendEvent(stateDir, config, { type: 'out_of_scope_detected', ...details });
   appendEvent(stateDir, config, { type: 'gate_paused', pack_id: pack.id, gate_reason: reason, summary });
 }
@@ -709,7 +714,7 @@ export function recordImplementOutcome(ctx, payload) {
       summary: payload.summary || 'Implementation completed',
       ...(completion && { completion_note: completion })
     });
-    if (scan.files?.length) return outOfScopeOutcome(ctx, pack, 'VERIFY', scan);
+    if (scan.files?.length || (scan.files === null && scan.git_expected)) return outOfScopeOutcome(ctx, pack, 'VERIFY', scan);
     pack.status = 'VERIFY';
     saveState(stateDir, state);
     return { outcome: 'ready_for_verify', status: pack.status, ...scan.notices };
@@ -1202,6 +1207,9 @@ function resumeOutOfScopeChange(ctx, pack, packDef, action, decision) {
     }
 
     recordGateResume(ctx, pack, action, decision);
+    if (scan.files === null && scan.git_expected) {
+      throw outOfScopeGateError(ctx, pack, 'Git 仍无法读取当前工作区，无法确认是否存在越界改动。');
+    }
     if (scan.files?.length) return outOfScopeOutcome(ctx, pack, gate.resume_status, scan);
     pack.gate = null;
     pack.status = gate.resume_status;
@@ -1370,7 +1378,7 @@ export function resumeFromGate(ctx, { packId, action, decision, instance }) {
 
   if (gateReason === ALLOWED_GATE_REASONS.EXECUTOR_BLOCKED) {
     const scan = scanOutOfScopeChanges(ctx, pack, packDef);
-    if (scan.files?.length) return outOfScopeOutcome(ctx, pack, 'VERIFY', scan);
+    if (scan.files?.length || (scan.files === null && scan.git_expected)) return outOfScopeOutcome(ctx, pack, 'VERIFY', scan);
     pack.status = 'VERIFY';
     saveState(stateDir, state);
     return { outcome: 'approved', pack_id: pack.id, status: pack.status, ...scan.notices };
