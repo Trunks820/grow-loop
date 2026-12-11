@@ -1,6 +1,6 @@
 {
   "name": "grow-loop",
-  "version": "0.2.6",
+  "version": "0.2.7",
   "description": "Harness-agnostic multi-package delivery loop with tiered routing, per-tier repair and review budgets, zero-custody CLI adapters, lessons injection, and redacted evidence packs.",
   "type": "module",
   "author": "Trunks820",
