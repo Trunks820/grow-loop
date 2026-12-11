@@ -858,8 +858,8 @@ async function cmdDispatch(flags) {
           transition = recordImplementOutcome(ctx, {
             packId, passed: passed && !blockedReason, blockedReason, completionNote, infraError,
             sessionId: startedSessionId || result.session_id || resumeSessionId, runId, dispatch, executor,
-            summary: result.summary ?? redactor.redactString(infraError
-              ? toolFailureSummary(runDir, result, infraError) : failedRunSummary(runDir, result, instanceId, markdown))
+            summary: result.summary ?? (infraError
+              ? toolFailureSummary(runDir, result, infraError, redactor) : failedRunSummary(runDir, result, instanceId, markdown, redactor))
           });
           recordOutOfScopeReport(ctx, packId, runId, markdown, warnings);
         } else if (readOnly && result.infra_error === EXECUTABLE_NOT_FOUND) {
@@ -915,9 +915,10 @@ function lastLines(text, count = 3) {
 }
 
 // A code failure keeps the last lines the tool printed, so the repair brief and the human see the error.
-function failedRunSummary(runDir, result, instanceId, markdown) {
+// The quoted part is redacted on its own, so patterns anchored to a whole value still match.
+function failedRunSummary(runDir, result, instanceId, markdown, redactor) {
   const tail = lastLines(readLogTail(path.join(runDir, 'stderr.log'))) || lastLines(markdown);
-  return `执行工具「${instanceId}」退出码 ${result.exit_code}${tail ? `：${tail}` : ''}`;
+  return `执行工具「${redactor.redactString(instanceId)}」退出码 ${result.exit_code}${tail ? `：${redactor.redactString(tail)}` : ''}`;
 }
 
 function readLogTail(file) {
@@ -928,10 +929,10 @@ function readLogTail(file) {
   }
 }
 
-function toolFailureSummary(runDir, result, infraError) {
+function toolFailureSummary(runDir, result, infraError, redactor) {
   const stdout = readLogTail(path.join(runDir, 'stdout.log'));
   const stderr = readLogTail(path.join(runDir, 'stderr.log'));
-  if (infraError !== TOOL_SILENT_EXIT) return describeToolFailure(stdout, stderr, result.exit_code);
+  if (infraError !== TOOL_SILENT_EXIT) return redactor.redactString(describeToolFailure(stdout, stderr, result.exit_code));
   return `工具没交回任何说明，退出码 ${result.exit_code ?? '无'}`;
 }
 

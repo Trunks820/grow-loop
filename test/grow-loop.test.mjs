@@ -38,7 +38,7 @@ import { addLesson } from '../src/lessons.mjs';
 import { buildTaskPrompt, parseBlockedParts, parseCompletionNote, parseImplementBlockedReason, taskBriefWarnings } from '../src/task-builder.mjs';
 import { buildRedactor } from '../src/redact.mjs';
 import { generateEvidencePack } from '../src/evidence.mjs';
-import { classifyInfraError, describeToolFailure, resolveExecutable, runAdapterProcess } from '../src/adapters/base.mjs';
+import { classifyInfraError, describeToolFailure, reportsToolProblem, resolveExecutable, runAdapterProcess } from '../src/adapters/base.mjs';
 import { codexAdapter } from '../src/adapters/codex.mjs';
 import { getAdapter } from '../src/adapters/index.mjs';
 import { getVerificationCommands } from '../src/verify.mjs';
@@ -5871,5 +5871,60 @@ test('practice scenarios for batch 2 stop where VERIFY.md says', () => {
       /这个文件存在，不能用这个理由撤：src\/app\.txt/);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('tool reports are told from test output, and the quote keeps the detailed line', () => {
+  assert.equal(reportsToolProblem(JSON.stringify({ type: 'test:fail', data: { name: 'adds' } }), ''), false);
+  assert.equal(reportsToolProblem(JSON.stringify({ type: 'turn.failed', error: { message: 'stream disconnected' } }), ''), true);
+  assert.equal(reportsToolProblem('', JSON.stringify({ status: 'process_error' })), true);
+  assert.equal(classifyInfraError(3, JSON.stringify({ type: 'thread.started', thread_id: 't' }), JSON.stringify({ status: 'process_error' }), false), 'INFRA_TOOL_REPORTED');
+  assert.equal(describeToolFailure(JSON.stringify({ status: 'process_error' }), 'Error: EACCES: permission denied, open app.txt\n    at x (y.js:1)', 1),
+    'status: process_error；Error: EACCES: permission denied, open app.txt');
+  assert.equal(describeToolFailure(JSON.stringify({ status: 'process_error', message: '磁盘已满' }), JSON.stringify({ status: 'process_error' }), 3),
+    'status: process_error；message: 磁盘已满');
+});
+
+test('the reviewed content is compared in a new repository and keeps files staged past .gitignore', () => {
+  const { repoDir, ctx } = setupCtx([{ id: 'W', scope_files: ['app.txt', '.env.example', '.gitignore'] }]);
+  const cli = (...args) => runCli(args, repoDir);
+  try {
+    fixtureGit(repoDir, 'init');
+    fs.writeFileSync(path.join(repoDir, '.gitignore'), '.loop/\n.env.*\n');
+    cli('next');
+    fs.writeFileSync(path.join(repoDir, 'app.txt'), 'reviewed\n');
+    fs.writeFileSync(path.join(repoDir, '.env.example'), 'KEY=\n');
+    fixtureGit(repoDir, 'add', '-f', '.env.example');
+    cli('record', 'implement', '--passed');
+    cli('record', 'verify', '--passed', '--allow-self-report');
+    cli('record', 'review', '--verdict', 'pass');
+    fs.writeFileSync(path.join(repoDir, 'app.txt'), 'changed after the review\n');
+    fixtureCommit(repoDir, 'first commit', '.gitignore', 'app.txt', '.env.example');
+    cli('record', 'commit', '--from-git');
+    assert.deepEqual(readJsonSafe(ctx.paths.statePath).packs.W.passed_by.changed_after_review, ['app.txt']);
+  } finally {
+    fs.rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
+test('a failure summary redacts the quoted part on its own', () => {
+  const { repoDir, ctx } = setupCtx([{ id: 'W', scope_files: ['app.txt'] }], {
+    verification: { commands: [] }, redaction: { extra_patterns: ['^fixture-private-id-42$'] }
+  });
+  const mock = path.join(repoDir, 'mock-agent.cjs');
+  try {
+    fs.writeFileSync(mock, [
+      "if (process.argv.includes('--version')) { console.log('mock 1.0'); process.exit(0); }",
+      "console.log('fixture-private-id-42'); process.exit(1);"
+    ].join('\n'));
+    ctx.config.executors['tier1-cli'] = { kind: 'custom-cmd', executable: process.execPath, args: [mock], model: 'mock-model', pass_stdin: false };
+    writeJsonAtomic(ctx.paths.configPath, ctx.config);
+    runCli(['next'], repoDir);
+    const run = runCli(['dispatch'], repoDir);
+    assert.equal(run.transition.outcome, 'repair_tier1');
+    assert.ok(!fs.readFileSync(ctx.paths.statePath, 'utf8').includes('fixture-private-id-42'));
+    assert.match(readEvents(ctx.paths.eventsPath).findLast(({ type }) => type === 'repair_scheduled').summary, /退出码 1：\[REDACTED/);
+  } finally {
+    fs.rmSync(repoDir, { recursive: true, force: true });
   }
 });
