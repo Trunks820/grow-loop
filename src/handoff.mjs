@@ -54,8 +54,19 @@ export function readHandoff(filePath, existingIds = [], redactor = defaultRedact
     }
     // Confirmed plan answers keep their exact wording for the task brief.
     const decisions = (entry.decisions ?? []).map(({ question, decision, at = null }) => ({ question, decision, at }));
+    // grow-me 0.3.2 says what proves each criterion and who checks it.
+    if (entry.acceptance_details != null && !Array.isArray(entry.acceptance_details)) {
+      throw new Error(`${label} must have an array for acceptance_details.`);
+    }
+    const acceptanceDetails = (entry.acceptance_details ?? []).filter((detail) => typeof detail?.id === 'string')
+      .map(({ id: criterion, evidence, checker }) => ({
+        id: criterion,
+        evidence: Array.isArray(evidence) ? evidence.filter((type) => typeof type === 'string') : [],
+        checker: checker === 'human' ? 'human' : 'ai'
+      }));
     const pack = {
-      id, title, goal, ...fields, ...(decisions.length && { decisions }),
+      id, title, goal, ...fields, ...(acceptanceDetails.length && { acceptance_details: acceptanceDetails }),
+      ...(decisions.length && { decisions }),
       upstream_ref: `${sourceRef}#${id}`, handoff: { source }
     };
     pack.handoff.needs = packNeeds(pack);

@@ -3170,15 +3170,17 @@ process.exitCode = 5;
   }
 });
 
-function reviewMarkdown(verdict, findings) {
-  return `VERDICT: ${verdict.toUpperCase()}\n\n\`\`\`json\n${JSON.stringify({ verdict, summary: 'Review complete', findings }, null, 2)}\n\`\`\`\n`;
+// Fixture packages have one criterion, AC1, which the reviewer passes unless a test says otherwise.
+function reviewMarkdown(verdict, findings, acceptance = [{ id: 'AC1', result: 'pass', evidence: 'fixture' }]) {
+  return `VERDICT: ${verdict.toUpperCase()}\n\n\`\`\`json\n${JSON.stringify({ verdict, summary: 'Review complete', findings, acceptance }, null, 2)}\n\`\`\`\n`;
 }
 
 test('review reports validate the conclusion, JSON fence and findings with locations', () => {
   const pass = reviewMarkdown('pass', [{ severity: 'lOw', title: 'Clarify retry log', locator: 'src/retry.mjs' }]);
   const bold = pass.replace('VERDICT: PASS', '  **VERDICT: PASS**  ').replaceAll('\n', '\r\n');
   assert.deepEqual(parseReviewReport(bold), {
-    verdict: 'PASS', summary: 'Review complete', findings: [{ severity: 'LOW', title: 'Clarify retry log', locator: 'src/retry.mjs' }]
+    verdict: 'PASS', summary: 'Review complete', findings: [{ severity: 'LOW', title: 'Clarify retry log', locator: 'src/retry.mjs' }],
+    acceptance: [{ id: 'AC1', result: 'pass', evidence: 'fixture' }]
   });
 
   const cases = [
@@ -3281,7 +3283,7 @@ test('dispatch records valid reviews, rejects invalid reports, and settles in-ro
     assert.deepEqual(cli('status', '--format', 'shell').pending, { manifest_change: null, lesson_drafts: 1, open_todos: 0, in_round_tech_debt: 2 });
     const repair = cli('dispatch', '--dry-run');
     const repairTask = fs.readFileSync(path.join(repair.run_dir, 'task.md'), 'utf8');
-    assert.match(repairTask, /## Blocking Findings to Fix\r?\n- .*Retry skips verification/);
+    assert.match(repairTask, /## 要修的问题\r?\n- .*Retry skips verification/);
     assert.match(repairTask, /## 顺手一起修（不阻断）\r?\n- .*Clarify retry log/);
     const [draft] = readJsonSafe(ctx.paths.lessonsJsonPath).items;
     assert.equal(draft.status, 'draft');
@@ -5628,6 +5630,115 @@ test('a tool that reports its problem on stderr or as a failed event charges no 
     const saved = fs.readFileSync(ctx.paths.statePath, 'utf8');
     assert.ok(!saved.includes('secret-marker-42'));
     assert.ok(!JSON.stringify(code).includes('secret-marker-42'));
+  } finally {
+    fs.rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
+const ACCEPTANCE_PACK = {
+  id: 'W',
+  acceptance_criteria: ['AC1 · 运行 npm test，最后一行是 ok', 'AC2 · 报名页显示「报名成功」', 'AC3 · 回执读起来像人写的'],
+  acceptance_details: [
+    { id: 'AC1', evidence: ['output'], checker: 'ai' },
+    { id: 'AC2', evidence: ['screenshot'], checker: 'ai' },
+    { id: 'AC3', evidence: ['file'], checker: 'human' }
+  ]
+};
+const acceptanceResults = (results) => ['AC1', 'AC2'].map((id, index) => ({ id, result: results[index] ?? 'pass', evidence: `${id} 的证据` }));
+
+test('a grow-me handoff keeps each criterion\'s evidence and checker', () => {
+  const repoDir = makeTempDir('grow-loop-ac-handoff-');
+  try {
+    const handoff = path.join(repoDir, 'task.manifest.json');
+    writeJsonAtomic(handoff, {
+      project: 'p', upstream_source: 'grow-me session s / revision 1',
+      packs: [{ id: 'W', title: 'W', goal: 'g', depends_on: [], acceptance_criteria: ACCEPTANCE_PACK.acceptance_criteria,
+        acceptance_details: [...ACCEPTANCE_PACK.acceptance_details, { id: 'AC4', evidence: 'not-a-list', checker: 'robot' }],
+        open_questions: [], external_effects: [], scope_files: [], tags: [] }]
+    });
+    runCli(['init', '--handoff', handoff], repoDir);
+    const [pack] = readJsonSafe(path.join(repoDir, '.loop', 'manifest.json')).packs;
+    assert.deepEqual(pack.acceptance_details, [...ACCEPTANCE_PACK.acceptance_details, { id: 'AC4', evidence: [], checker: 'ai' }]);
+  } finally {
+    fs.rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
+test('implementation and review briefs carry the acceptance table and the project instructions', () => {
+  const { repoDir, ctx } = setupCtx([ACCEPTANCE_PACK]);
+  const cli = (...args) => runCli(args, repoDir);
+  const brief = (result) => fs.readFileSync(path.join(result.run_dir, 'task.md'), 'utf8');
+  try {
+    fs.writeFileSync(path.join(repoDir, 'VERIFY.md'), '# 怎么验证\n');
+    cli('next');
+    const implement = brief(cli('dispatch', '--dry-run'));
+    assert.match(implement, /- AC1 · 运行 npm test，最后一行是 ok（要交的证据：命令输出）/);
+    assert.match(implement, /- AC3 · 回执读起来像人写的（人验，你不用交证据）/);
+    assert.match(implement, /\*\*项目说明书\*\*：仓库根目录的 `VERIFY\.md`/);
+    assert.match(implement, /`## 怎么验证的` 按验收逐条写，每条一行，格式为 `- AC1：做了什么，看到什么，证据在哪`/);
+    cli('record', 'implement', '--passed');
+    cli('record', 'verify', '--passed', '--allow-self-report');
+    const review = brief(cli('dispatch', '--stage', 'review', '--dry-run'));
+    assert.match(review, /## 验收标准（逐条给结论）\n\n- 项目说明书：仓库根目录的 `VERIFY\.md`/);
+    assert.match(review, /- AC2 · 报名页显示「报名成功」\n {2}- 要的证据：截图/);
+    assert.match(review, /- AC3 · 回执读起来像人写的\n {2}- 人验，不用给结论。/);
+    assert.match(review, /"acceptance": \[\{"id":"AC1","result":"pass"/);
+    assert.doesNotMatch(review, /"id":"AC3"/);
+  } finally {
+    fs.rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
+test('a review report must give a result for each criterion the reviewer checks', () => {
+  const ids = ['AC1', 'AC2', 'AC3'];
+  const report = (acceptance) => parseReviewReport(reviewMarkdown('pass', [], acceptance), undefined, { acceptanceIds: ids });
+  const all = ids.map((id) => ({ id, result: 'pass' }));
+  assert.deepEqual(report(all).acceptance, all);
+  assert.deepEqual(report(all.slice(0, 2)).errors, ['acceptance: 漏了 AC3 的结论（每条不是人验的验收都要给 pass、fail 或 no_evidence）。']);
+  assert.match(report([...all, { id: 'AC1', result: 'fail' }]).errors.join('\n'), /AC1 给了不止一次结论/);
+  assert.match(report([...all, { id: 'AC9', result: 'pass' }]).errors.join('\n'), /AC9 不是这个包要审查员核对的验收/);
+  assert.match(report([{ id: 'AC1', result: 'ok' }, ...all.slice(1)]).errors.join('\n'), /acceptance 1, result: expected pass, fail, or no_evidence/);
+  assert.match(parseReviewReport(reviewMarkdown('pass', [], []), undefined, { acceptanceIds: ids }).errors.join('\n'), /漏了 AC1 的结论/);
+});
+
+test('a criterion that failed or has no evidence blocks the package and comes first in the repair brief', () => {
+  const { repoDir, ctx } = setupCtx([ACCEPTANCE_PACK]);
+  const cli = (...args) => runCli(args, repoDir);
+  const report = path.join(repoDir, 'review.md');
+  try {
+    cli('next');
+    cli('record', 'implement', '--passed');
+    cli('record', 'verify', '--passed', '--allow-self-report');
+    fs.writeFileSync(report, reviewMarkdown('pass', [], acceptanceResults(['pass', 'no_evidence'])));
+    assert.equal(cli('record', 'review', '--report', report, '--reviewer', 'reviewer-cli').outcome, 'repair_tier1');
+    const pack = readJsonSafe(ctx.paths.statePath).packs.W;
+    assert.deepEqual(pack.pending_blocking_findings.map(({ title, locator }) => [title, locator]), [['AC2 没交证据', 'acceptance:AC2']]);
+    assert.deepEqual(pack.last_review.acceptance, acceptanceResults(['pass', 'no_evidence']));
+    const repair = fs.readFileSync(path.join(cli('dispatch', '--dry-run').run_dir, 'task.md'), 'utf8');
+    assert.match(repair, /## 要修的问题\n- \*\*\[HIGH\]\*\* AC2 没交证据/);
+  } finally {
+    fs.rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
+test('the evidence pack has an acceptance table with the executor evidence, the review result and an empty confirm column', () => {
+  const { repoDir, ctx } = setupCtx([ACCEPTANCE_PACK]);
+  const cli = (...args) => runCli(args, repoDir);
+  const report = path.join(repoDir, 'review.md');
+  const note = path.join(repoDir, 'note.md');
+  try {
+    cli('next');
+    fs.writeFileSync(note, '## 原因\n加回执\n## 怎么解决的\n改了报名页\n## 怎么验证的\n- AC1：跑了 npm test，最后一行 ok 12\n- AC2：截图在 shots/ok.png\n');
+    cli('record', 'implement', '--passed', '--note-file', note);
+    cli('record', 'verify', '--passed', '--allow-self-report');
+    fs.writeFileSync(report, reviewMarkdown('pass', [], acceptanceResults([])));
+    cli('record', 'review', '--report', report, '--reviewer', 'reviewer-cli');
+    cli('evidence');
+    const evidence = fs.readFileSync(ctx.paths.evidenceMdPath, 'utf8');
+    const section = evidence.slice(evidence.indexOf('### 8. 验收对照表'));
+    assert.match(section, /\| AC1 · 运行 npm test，最后一行是 ok \| 执行者交、审查员核对 \| 跑了 npm test，最后一行 ok 12 \| 通过：AC1 的证据 \| {2}\|/);
+    assert.match(section, /\| AC2 · 报名页显示「报名成功」 \| 执行者交、审查员核对 \| 截图在 shots\/ok\.png \| 通过：AC2 的证据 \| {2}\|/);
+    assert.match(section, /\| AC3 · 回执读起来像人写的 \| 你 \| 人验 \| 人验 \| {2}\|/);
   } finally {
     fs.rmSync(repoDir, { recursive: true, force: true });
   }

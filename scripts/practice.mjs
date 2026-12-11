@@ -21,10 +21,12 @@ const ACCEPTANCE = [
 ];
 const fail = (...findings) => ({ verdict: 'fail', findings });
 const pass = (extra = {}) => ({ verdict: 'pass', findings: [], ...extra });
+const EVIDENCE = [['output'], ['file'], ['output']];
 const acceptance = (results) => ACCEPTANCE.map((criterion, index) => ({
   id: criterion.split(' · ')[0], result: results[index] ?? 'pass', evidence: `执行者完成说明里 ${criterion.split(' · ')[0]} 那一行`
 })).filter(({ result }) => result !== 'omit');
 
+// Every scenario uses the same three criteria, so its reviews and evidence pack have them too.
 const SCENARIOS = {
   'tier1-review-cap': {
     summary: '一档两次都审不过，升到二档后审过并提交',
@@ -57,20 +59,16 @@ const SCENARIOS = {
   },
   'acceptance-in-review': {
     summary: '包里有 3 条验收；停在派审查之前，方便看审查任务书',
-    acceptance: ACCEPTANCE,
-    review: [pass({ acceptance: acceptance([]) })],
     stop: 'review'
   },
   'review-missing-ac': {
     summary: '审查员只给了 3 条验收里 2 条的结论',
-    acceptance: ACCEPTANCE,
     review: [pass({ acceptance: acceptance(['pass', 'pass', 'omit']) })]
   },
   'missing-evidence': {
     summary: '执行者漏交 AC2 的证据，审查员把 AC2 标成"没证据"；停在派修复之前',
-    acceptance: ACCEPTANCE,
     implement: ['write-missing-evidence', 'write'],
-    review: [pass({ acceptance: acceptance(['pass', 'no_evidence', 'pass']) }), pass({ acceptance: acceptance([]) })],
+    review: [pass({ acceptance: acceptance(['pass', 'no_evidence', 'pass']) }), pass()],
     stop: 'repair'
   }
 };
@@ -141,13 +139,14 @@ function setup(name, out) {
     name,
     implement: scenario.implement ?? ['write'],
     review: scenario.review ?? [pass()],
-    acceptance: scenario.acceptance ?? null,
+    acceptance: ACCEPTANCE,
     stop: scenario.stop ?? null
   };
   fs.writeFileSync(path.join(practiceDir(out), 'scenario.json'), JSON.stringify(script, null, 2));
   fs.writeFileSync(path.join(out, '.gitignore'), '.loop/\n.practice/\n');
   fs.writeFileSync(path.join(out, 'src', 'app.txt'), '');
   fs.writeFileSync(path.join(out, 'check.mjs'), "import fs from 'node:fs';\nfs.accessSync('src/app.txt');\n");
+  fs.writeFileSync(path.join(out, 'VERIFY.md'), '# 怎么验证练习仓库\n\n- 测试：`node check.mjs`，退出码 0 算过。\n');
   git(out, 'init', '-q');
   git(out, 'config', 'user.name', 'grow-loop-practice');
   git(out, 'config', 'user.email', 'practice@example.invalid');
@@ -159,7 +158,8 @@ function setup(name, out) {
     project: `practice-${name}`,
     packs: [{
       id: 'P1', title: scenario.summary, goal: '在 src/app.txt 加一行', scope_files: ['src/app.txt'],
-      acceptance_criteria: script.acceptance ?? ['运行 node check.mjs，退出码 0'],
+      acceptance_criteria: ACCEPTANCE,
+      acceptance_details: ACCEPTANCE.map((criterion, index) => ({ id: criterion.split(' · ')[0], evidence: EVIDENCE[index], checker: 'ai' })),
       risk: 'low', estimated_files: 1, tags: ['practice']
     }]
   };

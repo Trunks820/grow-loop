@@ -54,6 +54,7 @@ import { buildProgressReport } from '../src/report.mjs';
 import { buildRedactor } from '../src/redact.mjs';
 import { getVerificationCommands, recordVerificationBaseline, runVerification } from '../src/verify.mjs';
 import { parseReviewReport } from '../src/review-report.mjs';
+import { reviewedAcceptance } from '../src/acceptance.mjs';
 import { ALLOWED_GATE_REASONS } from '../src/gate.mjs';
 import { checkExternalCommits, readGitHeadCommit } from '../src/git-watch.mjs';
 import { packFillSteps, packNeeds, readHandoff } from '../src/handoff.mjs';
@@ -579,7 +580,8 @@ function recordReviewReport(ctx, { packId, reportPath, reviewer, reviewerModel, 
   } catch (error) {
     report = { errors: [`Report file: cannot read Markdown${error.code ? ` (${error.code})` : ''}.`] };
   }
-  report ??= parseReviewReport(markdown, getBudgets(ctx.config).blockingSeverities);
+  const acceptanceIds = reviewedAcceptance(getPackDef(ctx.manifest, packId || ctx.state.active_pack_id)).map(({ id }) => id);
+  report ??= parseReviewReport(markdown, getBudgets(ctx.config).blockingSeverities, { acceptanceIds });
   if (report.errors) {
     const redactor = buildRedactor(ctx.config?.redaction?.extra_patterns || []);
     const invalid = {

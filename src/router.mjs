@@ -954,7 +954,16 @@ export function recordReviewOutcome(ctx, payload) {
   const tierRound = getTierReviews(pack, tier) + 1;
   pack[`${tier}_reviews`] = tierRound;
   pack.review_rounds += 1;
-  const findings = Array.isArray(payload.findings) ? payload.findings : [];
+  const acceptance = Array.isArray(payload.acceptance) ? redactor.redactValue(payload.acceptance) : null;
+  // A criterion that failed or lacks evidence blocks the package, listed before the reviewer's own findings.
+  const acceptanceSeverity = blockingSeverities.has('HIGH') ? 'HIGH' : blockingSeverities.values().next().value ?? 'HIGH';
+  const acceptanceFindings = (acceptance ?? []).filter(({ result }) => result !== 'pass').map(({ id, result, note, evidence }) => ({
+    severity: acceptanceSeverity,
+    title: result === 'no_evidence' ? `${id} 没交证据` : `${id} 没过`,
+    locator: `acceptance:${id}`,
+    ...((note || evidence) && { detail: note || evidence })
+  }));
+  const findings = [...acceptanceFindings, ...(Array.isArray(payload.findings) ? payload.findings : [])];
   const blocking = [];
   const nonBlocking = [];
 
@@ -994,6 +1003,7 @@ export function recordReviewOutcome(ctx, payload) {
     blocking_count: blocking.length,
     non_blocking_count: nonBlocking.length,
     summary,
+    ...(acceptance && { acceptance }),
     at: new Date().toISOString()
   };
 
@@ -1013,7 +1023,8 @@ export function recordReviewOutcome(ctx, payload) {
     blocking_count: blocking.length,
     non_blocking_count: nonBlocking.length,
     tech_debt_recorded: debtCount,
-    summary
+    summary,
+    ...(acceptance && { acceptance })
   });
 
   if (effectivePass) {

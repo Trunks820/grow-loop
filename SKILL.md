@@ -64,7 +64,7 @@ Read the code the package touches and fill these fields so the executor can act 
 | 要一起改的文件 | `co_change_files` | Files that need to change together. Keep the authorized paths in `scope_files`. |
 | 要保住的旧行为 | `preserve_behaviors` | Existing behavior the implementer and both review rounds must check. |
 
-Copy approved decisions verbatim into `decisions` (grow-me handoffs carry them). `NEEDS_FILL` blocks a package that lacks a `goal`, `scope_files` or `acceptance_criteria`, and an imported package that also lacks `risk` or `tags`. Acknowledge your own edits with `grow-loop manifest-ack --reason "<what you filled>"`. A change to a package's goal, scope, or acceptance needs the human's approval first. Record their words as the reason. [Manifest fields](docs/UPSTREAM-BRIDGE.md#fill-the-required-fields)
+If an acceptance criterion has no steps, no visible result or no evidence (see grow-me's writer guide), rewrite it before dispatch, show the human, and record the change with `grow-loop manifest-ack --reason "<the human's words>"`. Copy approved decisions verbatim into `decisions` (grow-me handoffs carry them). `NEEDS_FILL` blocks a package that lacks a `goal`, `scope_files` or `acceptance_criteria`, and an imported package that also lacks `risk` or `tags`. Acknowledge your own edits with `grow-loop manifest-ack --reason "<what you filled>"`. A change to a package's goal, scope, or acceptance needs the human's approval first. Record their words as the reason. [Manifest fields](docs/UPSTREAM-BRIDGE.md#fill-the-required-fields)
 
 ### Step 2 — Read the next action and dispatch implementation
 
@@ -91,7 +91,7 @@ Run `grow-loop verify` and read the logs before any repair. For an environment f
 
 ### Step 4 — Close the package with read-only review
 
-Run `grow-loop dispatch --stage review`. With `self`, write the report to the path in the task and run `grow-loop record review --report <report.md>`. Fix a rejected report and resubmit. On a pass, re-report unresolved in-round items under their original titles. [Report format](docs/ADAPTER-SPEC.md#closing-review-reports)
+Run `grow-loop dispatch --stage review`. The report gives a result for each acceptance criterion; a report missing one is sent back. With `self`, write the report to the path in the task and run `grow-loop record review --report <report.md>`. Fix a rejected report and resubmit. On a pass, re-report unresolved in-round items under their original titles. [Report format](docs/ADAPTER-SPEC.md#closing-review-reports)
 
 ### Step 5 — Confirm and scope lesson drafts
 

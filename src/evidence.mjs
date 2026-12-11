@@ -4,7 +4,8 @@ import { getStatePaths, readEvents, readJsonSafe } from './state.mjs';
 import { loadLessons } from './lessons.mjs';
 import { buildRedactor } from './redact.mjs';
 import { completionSections } from './task-builder.mjs';
-import { getTierReviews, passedByLabel, TIER_LABELS, tierKey } from './router.mjs';
+import { getPackDef, getTierReviews, passedByLabel, TIER_LABELS, tierKey } from './router.mjs';
+import { acceptanceEvidenceFromNote, packAcceptance } from './acceptance.mjs';
 
 function esc(val) {
   return String(val ?? '无记录').replace(/\|/g, '\\|').replace(/\r?\n/g, ' ');
@@ -242,6 +243,35 @@ export function generateEvidencePack(ctx, outputPath) {
       ? `${verify.passed ? 'PASS' : 'FAIL'} · ${verify.source === 'cli' ? 'CLI 实跑' : '自报'} · \`${esc(verify.command || '无记录')}\``
       : '这一轮还没验证'}`, '');
   }
+
+  // 8. Each criterion with the executor's evidence, the reviewer's result, and a column for the human.
+  lines.push('### 8. 验收对照表');
+  lines.push('');
+  lines.push('每条验收：执行者在「怎么验证的」里给的证据、最后一次审查员给的结论。「你确认」一栏留给你填。');
+  lines.push('');
+  const resultLabels = { pass: '通过', fail: '没过', no_evidence: '没证据' };
+  let acceptancePacks = 0;
+  for (const id of state.pack_order) {
+    const acceptance = packAcceptance(getPackDef(manifest, id));
+    if (!acceptance.length) continue;
+    acceptancePacks += 1;
+    const note = finalImplementations.get(id)?.completion_note;
+    const executorEvidence = acceptanceEvidenceFromNote(note?.verification, acceptance.map(({ id: criterion }) => criterion));
+    const review = events.findLast((event) => event.type === 'review_recorded' && event.pack_id === id && Array.isArray(event.acceptance));
+    const results = new Map((review?.acceptance ?? []).map((item) => [item.id, item]));
+    lines.push(`#### ${esc(id)} · ${esc(state.packs[id].title)}`, '');
+    lines.push('| 验收 | 谁来验 | 执行者给的证据 | 审查员结论 | 你确认 |');
+    lines.push('|---|---|---|---|---|');
+    for (const { id: criterion, text, checker } of acceptance) {
+      const result = results.get(criterion);
+      const reviewer = checker === 'human' ? '人验'
+        : result ? `${resultLabels[result.result] ?? result.result}${result.evidence || result.note ? `：${result.evidence || result.note}` : ''}` : '还没审';
+      const given = executorEvidence.get(criterion) ?? (checker === 'human' ? '人验' : '没写');
+      lines.push(`| ${esc(`${criterion} · ${text}`)} | ${checker === 'human' ? '你' : '执行者交、审查员核对'} | ${esc(given)} | ${esc(reviewer)} |  |`);
+    }
+    lines.push('');
+  }
+  if (!acceptancePacks) lines.push('_清单里没有验收标准。_', '');
 
   const finalText = redactor.redactString(lines.join('\n'));
   const target = outputPath || paths.evidenceMdPath;

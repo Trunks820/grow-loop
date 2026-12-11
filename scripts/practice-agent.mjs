@@ -22,8 +22,11 @@ const step = steps[Math.min(index, steps.length - 1)];
 fs.appendFileSync(path.join(stateDir, 'tasks.log'), `${role} ${index + 1} ${value('--task')}\n`);
 
 if (role === 'review') {
-  const report = { verdict: step.verdict, summary: step.summary ?? `剧本第 ${index + 1} 次审查`, findings: step.findings ?? [] };
-  if (step.acceptance) report.acceptance = step.acceptance;
+  // Without a scripted result for each criterion, the reviewer passes every one.
+  const acceptance = step.acceptance ?? (scenario.acceptance ?? []).map((criterion) => ({
+    id: criterion.split(' · ')[0], result: 'pass', evidence: '执行者完成说明里那一行，和 src/app.txt 对得上'
+  }));
+  const report = { verdict: step.verdict, summary: step.summary ?? `剧本第 ${index + 1} 次审查`, findings: step.findings ?? [], acceptance };
   console.log(`VERDICT: ${step.verdict.toUpperCase()}\n\n\`\`\`json\n${JSON.stringify(report, null, 2)}\n\`\`\``);
   process.exit(0);
 }

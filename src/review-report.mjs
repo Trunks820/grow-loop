@@ -1,3 +1,5 @@
+import { ACCEPTANCE_RESULTS } from './acceptance.mjs';
+
 export const BLOCKING_REVIEW_SEVERITIES = ['BLOCKER', 'HIGH'];
 const REVIEW_SEVERITIES = ['BLOCKER', 'HIGH', 'MEDIUM', 'LOW'];
 
@@ -54,8 +56,11 @@ function locateInvalidJson(json) {
   return offset;
 }
 
-/** Parse the Markdown format emitted by the closing review task. */
-export function parseReviewReport(markdown, blockingSeverities = getBlockingReviewSeverities()) {
+/**
+ * Parse the Markdown format emitted by the closing review task. With `acceptanceIds`, the report must
+ * give a result for each of those criteria.
+ */
+export function parseReviewReport(markdown, blockingSeverities = getBlockingReviewSeverities(), { acceptanceIds = null } = {}) {
   const lines = markdown.split(/\r\n|\n|\r/);
   const verdictLines = [];
   const jsonBlocks = [];
@@ -133,6 +138,36 @@ export function parseReviewReport(markdown, blockingSeverities = getBlockingRevi
     return normalized;
   });
 
+  let acceptance = null;
+  if (data.acceptance !== undefined) {
+    if (!Array.isArray(data.acceptance)) errors.push(`${location}, acceptance: expected an array.`);
+    else {
+      acceptance = data.acceptance.map((item, index) => {
+        const fieldLocation = `${location}, acceptance ${index + 1}`;
+        const id = typeof item?.id === 'string' ? item.id.trim() : '';
+        const result = typeof item?.result === 'string' ? item.result.toLowerCase() : null;
+        if (!id) errors.push(`${fieldLocation}, id: expected a criterion ID such as AC1.`);
+        if (!ACCEPTANCE_RESULTS.includes(result)) errors.push(`${fieldLocation}, result: expected pass, fail, or no_evidence.`);
+        const normalized = { id, result };
+        for (const field of ['evidence', 'note']) {
+          if (item?.[field] === undefined) continue;
+          if (typeof item[field] === 'string') normalized[field] = item[field];
+          else errors.push(`${fieldLocation}, ${field}: expected a string.`);
+        }
+        return normalized;
+      });
+    }
+  }
+  if (acceptanceIds?.length) {
+    const given = (acceptance ?? []).map(({ id }) => id);
+    for (const id of acceptanceIds.filter((criterion) => !given.includes(criterion))) {
+      errors.push(`acceptance: 漏了 ${id} 的结论（每条不是人验的验收都要给 pass、fail 或 no_evidence）。`);
+    }
+    for (const id of new Set(given.filter((criterion, index) => criterion && (given.indexOf(criterion) !== index || !acceptanceIds.includes(criterion))))) {
+      errors.push(`acceptance: ${id} ${acceptanceIds.includes(id) ? '给了不止一次结论' : '不是这个包要审查员核对的验收'}。`);
+    }
+  }
+
   const blocking = new Set(blockingSeverities);
   const blockingIndex = findings.findIndex(({ severity }) => blocking.has(severity));
   if (verdict === 'FAIL' && blockingIndex === -1) {
@@ -142,5 +177,5 @@ export function parseReviewReport(markdown, blockingSeverities = getBlockingRevi
   if (verdict === 'PASS' && blockingIndex !== -1) {
     errors.push(`${location}, finding ${blockingIndex + 1}, severity: PASS cannot include ${findings[blockingIndex].severity} when it is configured to block.`);
   }
-  return errors.length ? { errors } : { verdict, summary: data.summary ?? '', findings };
+  return errors.length ? { errors } : { verdict, summary: data.summary ?? '', findings, ...(acceptance && { acceptance }) };
 }

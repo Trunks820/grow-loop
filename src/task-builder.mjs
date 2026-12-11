@@ -5,6 +5,7 @@ import { formatLessonScope, inRoundTechDebt, selectLessonsForPack } from './less
 import { buildRedactor } from './redact.mjs';
 import { getBudgets, getRepairRounds, getTierReviews, isClosureReview, tierKey, tierReviewLimit } from './router.mjs';
 import { getVerificationPlan } from './verify.mjs';
+import { evidenceLabel, findVerifyGuide, packAcceptance } from './acceptance.mjs';
 import { namesCode, scanReferences } from './ref-scan.mjs';
 import { hasGlob, isScopeDirectory, repoRelativePath, scopeMatcher } from './scope-paths.mjs';
 
@@ -19,7 +20,7 @@ const briefFields = {
 const emptyReport = /^(?:无|没有|暂无)[。.!！]?$/;
 export const completionSections = { reason: '原因', solution: '怎么解决的', verification: '怎么验证的' };
 // Bump when the brief format changes, so a brief prepared by an older version is rebuilt.
-export const TASK_BRIEF_FORMAT = 3;
+export const TASK_BRIEF_FORMAT = 4;
 
 function textItems(value) {
   return Array.isArray(value) ? value.filter((item) => typeof item === 'string' && item.trim()) : [];
@@ -267,6 +268,22 @@ function addCompletionCheck(lines, pack) {
   lines.push('', '核对执行者写的「怎么验证的」和 loop 实跑的结果是否对得上。说跑过、但 loop 没跑或结果不同的，按严重程度报告。', '');
 }
 
+function verifyGuideLine(repoDir) {
+  const guide = findVerifyGuide(repoDir);
+  return guide ? `仓库根目录的 \`${guide}\`，怎么启动、怎么跑测试照这里做。` : '仓库里没有 VERIFY.md、AGENTS.md 或 README.md，启动和测试照本任务书里的命令做。';
+}
+
+function addReviewAcceptance(lines, packDef, repoDir) {
+  const acceptance = packAcceptance(packDef);
+  if (!acceptance.length) return;
+  lines.push('## 验收标准（逐条给结论）', '', `- 项目说明书：${verifyGuideLine(repoDir)}`, '');
+  for (const { id, text, evidence, checker } of acceptance) {
+    lines.push(`- ${id} · ${text}`);
+    lines.push(checker === 'human' ? '  - 人验，不用给结论。' : `  - 要的证据：${evidenceLabel(evidence)}`);
+  }
+  lines.push('', '对照执行者「怎么验证的」里每条验收的证据，必要时照说明书自己跑一遍。每条不是人验的验收给一个结论：`pass`（证据和「应该看到」对得上）、`fail`（照着做，结果不对）或 `no_evidence`（执行者没交这条的证据，或证据看不出结果）。', '');
+}
+
 function addArtifactDirectory(lines, stateDir, packId) {
   const artifactsDir = path.join(getStatePaths(stateDir).artifactsDir, packId);
   lines.push('## 产物放哪');
@@ -322,6 +339,7 @@ export function buildTaskPrompt(ctx, { pack, packDef, stage, runDir }) {
       lines.push(`- Authorized scope: ${packDef.scope_files.map((f) => `\`${f}\``).join(', ')}`);
     }
     lines.push('');
+    addReviewAcceptance(lines, packDef, state?.repo_dir);
 
     addBriefField(lines, packDef, 'preserve_behaviors', isRound2Closure
       ? '在本轮收尾范围内逐条核对下列旧行为，报告修复新引入且达到本包阻断级别的回归。'
@@ -346,8 +364,13 @@ export function buildTaskPrompt(ctx, { pack, packDef, stage, runDir }) {
     const exampleFindings = exampleSeverity
       ? [{ severity: exampleSeverity, title: '...', locator: 'File.ext#Class.method', detail: '...', rule: '...' }]
       : [];
-    lines.push(`{ "verdict": "pass", "summary": "...", "findings": ${JSON.stringify(exampleFindings)} }`);
+    const acceptance = packAcceptance(packDef).filter(({ checker }) => checker !== 'human')
+      .map(({ id }) => ({ id, result: 'pass', evidence: '在哪核对到的', note: '' }));
+    lines.push(`{ "verdict": "pass", "summary": "...", "findings": ${JSON.stringify(exampleFindings)}${acceptance.length ? `, "acceptance": ${JSON.stringify(acceptance)}` : ''} }`);
     lines.push('```');
+    if (acceptance.length) {
+      lines.push('', '`acceptance` 要包含「验收标准」里每一条不是人验的验收，漏一条报告会被退回。`fail` 和 `no_evidence` 会自动算成挡住的问题，不用再写进 `findings`。');
+    }
   } else {
     const continuation = pack.continue_pending;
     const isRepair = getRepairRounds(pack) > 0;
@@ -388,12 +411,14 @@ export function buildTaskPrompt(ctx, { pack, packDef, stage, runDir }) {
     if (Array.isArray(packDef.scope_files) && packDef.scope_files.length) {
       lines.push(`- **Allowed Scope**: ${packDef.scope_files.map((f) => `\`${f}\``).join(', ')}`);
     }
-    if (Array.isArray(packDef.acceptance_criteria) && packDef.acceptance_criteria.length) {
-      lines.push('- **Acceptance Criteria**:');
-      for (const ac of packDef.acceptance_criteria) {
-        lines.push(`  - ${ac}`);
+    const acceptance = packAcceptance(packDef);
+    if (acceptance.length) {
+      lines.push('- **Acceptance Criteria**（每条都要交证据，人验的除外）:');
+      for (const { id, text, evidence, checker } of acceptance) {
+        lines.push(`  - ${id} · ${text}（${checker === 'human' ? '人验，你不用交证据' : `要交的证据：${evidenceLabel(evidence)}`}）`);
       }
     }
+    lines.push(`- **项目说明书**：${verifyGuideLine(state?.repo_dir)}`);
     lines.push('');
 
     for (const field of Object.keys(briefFields)) addBriefField(lines, packDef, field);
@@ -423,7 +448,7 @@ export function buildTaskPrompt(ctx, { pack, packDef, stage, runDir }) {
     addArtifactDirectory(lines, stateDir, pack.id);
 
     if (isRepair) {
-      addReviewFindings(lines, 'Blocking Findings to Fix', pack.pending_blocking_findings);
+      addReviewFindings(lines, '要修的问题', pack.pending_blocking_findings);
       addReviewFindings(lines, '顺手一起修（不阻断）', inRoundTechDebt(stateDir, pack.id));
     }
 
@@ -477,7 +502,8 @@ export function buildTaskPrompt(ctx, { pack, packDef, stage, runDir }) {
       '- 卡在哪：具体到文件、命令或缺的信息',
       '- 需要人做什么：写成人能直接照做的动作，比如把某个文件加进范围、提供某项配置、在两个做法里选一个',
       '完成目标时省略该节。');
-    lines.push('', '完成目标时，在最终回复末尾固定写三节：`## 原因`（为什么要改，修问题就写根因）、`## 怎么解决的`（改了哪些地方、为什么这么改）、`## 怎么验证的`（跑了哪些命令、看到什么结果，没跑的写没跑）。写了「没做完」时省略这三节。');
+    lines.push('', '完成目标时，在最终回复末尾固定写三节：`## 原因`（为什么要改，修问题就写根因）、`## 怎么解决的`（改了哪些地方、为什么这么改）、`## 怎么验证的`。写了「没做完」时省略这三节。');
+    lines.push('', '`## 怎么验证的` 按验收逐条写，每条一行，格式为 `- AC1：做了什么，看到什么，证据在哪`：命令输出贴最后几行，截图和文件写路径。没做的那条写「没做」和原因；人验的不用写。');
   }
 
   const lessons = selectLessonsForPack(stateDir, packDef);
