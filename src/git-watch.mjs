@@ -42,6 +42,9 @@ export function snapshotReviewedTree(repoDir, scratchDir) {
   try {
     // Starting from the real index keeps files staged on purpose, even ignored ones; a new repository has none.
     if (existsSync(realIndex)) copyFileSync(realIndex, indexFile);
+    // The copied index keeps the real one's file times, which can match a same-size edit made in the
+    // same second; rehashing every tracked file keeps such an edit from looking unchanged.
+    if (gitWithIndex(repoDir, ['add', '--renormalize', '--', '.'], indexFile) === null) return null;
     if (gitWithIndex(repoDir, ['add', '-A', '--', '.'], indexFile) === null) return null;
     return gitWithIndex(repoDir, ['write-tree'], indexFile)?.trim() || null;
   } finally {

@@ -5687,3 +5687,27 @@ test('a failure summary redacts the quoted part on its own', () => {
     fs.rmSync(repoDir, { recursive: true, force: true });
   }
 });
+
+test('a same-size edit that keeps the old file time is still what the reviewer saw', () => {
+  const { repoDir, ctx } = setupCtx([{ id: 'W', scope_files: ['app.txt'] }]);
+  const cli = (...args) => runCli(args, repoDir);
+  try {
+    fixtureGit(repoDir, 'init');
+    const file = path.join(repoDir, 'app.txt');
+    fs.writeFileSync(file, 'v1\n');
+    fixtureCommit(repoDir, 'init', 'app.txt');
+    const { atime, mtime } = fs.statSync(file);
+    cli('next');
+    // Same length and the same file time: Git's stat check alone would call it unchanged.
+    fs.writeFileSync(file, 'v2\n');
+    fs.utimesSync(file, atime, mtime);
+    cli('record', 'implement', '--passed');
+    cli('record', 'verify', '--passed', '--allow-self-report');
+    cli('record', 'review', '--verdict', 'pass');
+    fixtureCommit(repoDir, 'W', 'app.txt');
+    cli('record', 'commit', '--from-git');
+    assert.equal(readJsonSafe(ctx.paths.statePath).packs.W.passed_by.changed_after_review, undefined);
+  } finally {
+    fs.rmSync(repoDir, { recursive: true, force: true });
+  }
+});
