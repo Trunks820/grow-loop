@@ -4,11 +4,11 @@
 [![Node.js >= 18](https://img.shields.io/badge/node-%3E%3D18-brightgreen.svg)](https://nodejs.org/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-`grow-loop` 帮助 Codex、Claude Code、DeepSeek Harness 等宿主按工作包完成代码交付。总控按 CLI 返回的动作派活，由 CLI 运行本机验证，再由审查者关包，总控登记本地提交。CLI 管理修复预算、人工门禁、教训和证据，其他宿主可以接着同一状态目录继续执行。[0.2.5 变更记录](CHANGELOG.md)
+`grow-loop` 帮助 Codex、Claude Code、DeepSeek Harness 等宿主按工作包完成代码交付。总控按 CLI 返回的动作派活，由 CLI 运行本机验证，再由审查者关包，总控登记本地提交。CLI 管理修复预算、人工门禁、教训和证据，其他宿主可以接着同一状态目录继续执行。[0.2.6 变更记录](CHANGELOG.md)
 
 ## 快速开始
 
-需要 Node.js 18 或以上版本和 Git，无需安装第三方依赖。克隆项目后可在仓库里运行 `npm test`。Node.js 18.0.0 可用 `node test/grow-loop.test.mjs` 直接运行测试文件。
+需要 Node.js 18 或以上版本和 Git，无需安装第三方依赖。克隆项目后可在仓库里运行 `npm test`，怎么验证改动见 [VERIFY.md](VERIFY.md)。Node.js 18.0.0 可用 `node test/grow-loop.test.mjs` 直接运行测试文件。
 
 把本项目目录链接到宿主的 Skill 目录即可让宿主读取 `SKILL.md`。直接运行下面的 Node 命令，或者在已经链接 CLI 的环境中用 `grow-loop` 代替 `node /path/to/grow-loop/bin/grow-loop.mjs`。
 
@@ -87,6 +87,7 @@ grow-loop todo dismiss --todo T003 --reason "已确认现有重试覆盖该场�
 grow-loop/
 ├── SKILL.md                  # 总控执行协议和授权红线
 ├── CHANGELOG.md              # 版本变更记录
+├── VERIFY.md                 # 怎么跑测试、怎么用练习场、每关应该看到什么
 ├── package.json              # 零依赖 ESM 包定义
 ├── bin/grow-loop.mjs         # CLI 入口
 ├── profiles/                 # standard-test 与 live-smoke
@@ -113,6 +114,7 @@ grow-loop/
 │   ├── UPSTREAM-BRIDGE.md    # 清单、上游转换与验证配置
 │   ├── ADAPTER-SPEC.md       # 执行器、派发记录与审查格式
 │   └── SHELL-API.md          # 壳状态与回填契约
+├── scripts/practice.mjs      # 练习场：用假执行者按剧本演出各种情况
 └── test/grow-loop.test.mjs   # Node 原生单元与端到端测试
 ```
 

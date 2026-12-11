@@ -33,11 +33,12 @@ import {
   startOrAdvanceActivePack
 } from '../src/router.mjs';
 import { ALLOWED_GATE_REASONS, checkApprovalEnvelope } from '../src/gate.mjs';
+import { buildQuestion } from '../src/shell-api.mjs';
 import { addLesson } from '../src/lessons.mjs';
 import { buildTaskPrompt, parseBlockedParts, parseCompletionNote, parseImplementBlockedReason, taskBriefWarnings } from '../src/task-builder.mjs';
 import { buildRedactor } from '../src/redact.mjs';
 import { generateEvidencePack } from '../src/evidence.mjs';
-import { classifyInfraError, resolveExecutable, runAdapterProcess } from '../src/adapters/base.mjs';
+import { classifyInfraError, describeToolFailure, resolveExecutable, runAdapterProcess } from '../src/adapters/base.mjs';
 import { codexAdapter } from '../src/adapters/codex.mjs';
 import { getAdapter } from '../src/adapters/index.mjs';
 import { getVerificationCommands } from '../src/verify.mjs';
@@ -884,7 +885,7 @@ test('a plan where no package can start names each reason, and dependency edits 
     cli('manifest-ack', '--reason', '追加 W4');
     const early = JSON.parse(fail('dispatch', '--pack', 'W4', '--dry-run').stdout).question;
     assert.equal(early.title, '请先处理还没完成的前置包');
-    assert.match(early.body, /W4 还不能开工。\n- W4：等 W3 登记提交\n请运行 grow-loop next/);
+    assert.match(early.body, /为什么停：W4 要等前置包做完才能开工。\n现在什么情况：\n- W4：等 W3 登记提交\n下一步：\n运行 grow-loop next/);
   } finally {
     fs.rmSync(repoDir, { recursive: true, force: true });
   }
@@ -1098,11 +1099,11 @@ test('shell status and answer acknowledge a changed manifest, reject stale quest
     });
     assert.deepEqual(pending.packs, [
       { id: 'W1', title: '确认界面行为', status: 'PAUSED_FOR_HUMAN', tier: 'tier1', instance: 'tier1-cli',
-        tier1_repairs: 0, tier2_repairs: 0, review_rounds: 0, needs: [], inflight_run: null, commit: null,
-        completed_externally: null, gate: 'AMBIGUITY' },
+        tier1_repairs: 0, tier2_repairs: 0, review_rounds: 0, tier1_reviews: 0, tier2_reviews: 0, passed_by: null,
+        needs: [], inflight_run: null, commit: null, completed_externally: null, gate: 'AMBIGUITY' },
       { id: 'W2', title: '验证界面行为', status: 'PENDING', tier: null, instance: null,
-        tier1_repairs: 0, tier2_repairs: 0, review_rounds: 0, needs: [], inflight_run: null, commit: null,
-        completed_externally: null, gate: null }
+        tier1_repairs: 0, tier2_repairs: 0, review_rounds: 0, tier1_reviews: 0, tier2_reviews: 0, passed_by: null,
+        needs: [], inflight_run: null, commit: null, completed_externally: null, gate: null }
     ]);
     assert.deepEqual(pending.pending, {
       manifest_change: cli('status').manifest_change_pending, lesson_drafts: 0, open_todos: 0, in_round_tech_debt: 0
@@ -1618,9 +1619,10 @@ test('report counts packages, repairs, verifications and missing notes straight 
     assert.match(text, /- 返工：共 1 次（loop 让执行者回头修的轮数）；审查共 0 轮/);
     assert.match(text, /- 机器验证：最近一次 A 通过（自报，`npm test`）；累计登记 2 次：loop 实跑 0 次（含自动重跑共跑 0 遍）、自报 2 次/);
     assert.match(text, /- 完成说明缺段：A（缺：怎么验证的）/);
-    assert.match(text, /\| A \| 审查中 \| 1 \| 0 \| — \|/);
-    assert.match(text, /\| B \| 没开始 \| 0 \| 0 \| — \|/);
-    assert.match(text, /\| \[REDACTED:INTERNAL\] \| 没开始 \| 0 \| 0 \| — \|/);
+    assert.match(text, /\| A \| 审查中 \| 1 \| 一档审 0 次，二档审 0 次 \| 0 次 \| — \| — \|/);
+    assert.match(text, /\| B \| 没开始 \| 0 \| 一档审 0 次，二档审 0 次 \| 0 次 \| — \| — \|/);
+    assert.match(text, /\| \[REDACTED:INTERNAL\] \| 没开始 \| 0 \| 一档审 0 次，二档审 0 次 \| 0 次 \| — \| — \|/);
+    assert.match(text, /- 丢弃的旧派单结果：无/);
     assert.ok(!text.includes('fixture-private-marker'));
     assert.ok(!text.includes('secret-pack'));
     assert.match(text, /以上数字由 `grow-loop report` 从 state\.json、events\.jsonl、manifest\.snapshot\.json、lessons\.json 和 tech-debt\.json 算出。/);
@@ -1628,7 +1630,7 @@ test('report counts packages, repairs, verifications and missing notes straight 
     cli('record', 'external', '--pack', 'B', '--note', '文档另行写完');
     const external = report();
     assert.match(external, /- 工作包 3 个：已提交 0，loop 外完成 1，进行中 1，等人 0，没开始 1（其中 1 个在等前置包）/);
-    assert.match(external, /\| B \| loop 外完成 \| 0 \| 0 \| — \|/);
+    assert.match(external, /\| B \| loop 外完成 \| 0 \| 一档审 0 次，二档审 0 次 \| 0 次 \| 在 loop 外完成：文档另行写完 \| — \|/);
 
     // An unacknowledged manifest edit does not change the numbers.
     const manifest = readJsonSafe(ctx.paths.manifestPath);
@@ -2694,7 +2696,7 @@ test('grow-loop verify runs configured commands itself; self-reported passes nee
     assert.equal(v1.git_watch.status, 'skipped');
     assert.equal(v1.commands.length, 2);
     assert.equal(v1.commands[1].exit_code, 3);
-    assert.match(v1.summary, /exited 3: assertion failed: fixed\.txt missing/);
+    assert.match(v1.summary, /退出码 3：assertion failed: fixed\.txt missing/);
     assert.equal(v1.transition.outcome, 'repair_tier1');
     assert.equal(v1.run_dirs.length, 2);
     let state = JSON.parse(fs.readFileSync(path.join(repoDir, '.loop', 'state.json'), 'utf8'));
@@ -2713,7 +2715,7 @@ test('grow-loop verify runs configured commands itself; self-reported passes nee
     runCli(['record', 'implement', '--repo', repoDir, '--passed', '--summary', 'added fixed.txt']);
     const v2 = runCli(['verify', '--repo', repoDir]);
     assert.equal(v2.passed, true);
-    assert.match(v2.summary, /^2\/2 commands exited 0/);
+    assert.match(v2.summary, /^2\/2 条命令退出码都是 0/);
     assert.equal(v2.transition.outcome, 'ready_for_review');
 
     // Explicit opt-in still allows a manual pass, labelled as self-reported in evidence
@@ -3344,7 +3346,7 @@ test('review severity floor overrides fail on MEDIUM/LOW only, and 2-round revie
     fs.rmSync(a.repoDir, { recursive: true, force: true });
   }
 
-  // Case B: tier1 hits 2/2 review cap -> escalates to tier2 -> after VERIFY pauses for commit sign-off (NO 3rd review)
+  // Case B: tier1 hits 2/2 review cap -> escalates to tier2, which brings its own two reviews
   const b = setupCtx([{ id: 'W01', title: 'Review cap on tier1', risk: 'low', estimated_files: 5 }]);
   try {
     startOrAdvanceActivePack(b.ctx);
@@ -3369,15 +3371,19 @@ test('review severity floor overrides fail on MEDIUM/LOW only, and 2-round revie
     assert.equal(r2.outcome, 'escalated_tier2_on_review_cap');
     assert.equal(b.ctx.state.packs.W01.current_tier, 'tier2');
 
-    // Tier2 fixes & passes VERIFY -> does NOT open 3rd review; pauses for human commit sign-off
+    // Tier2 fixes & passes VERIFY -> goes to its own first review instead of asking the human
     recordImplementOutcome(b.ctx, { passed: true });
     const vFinal = recordVerifyOutcome(b.ctx, { passed: true, summary: 'all checks green' });
-    assert.equal(vFinal.outcome, 'paused_review_cap_verified');
-    assert.deepEqual(vFinal.question.options.map(({ id }) => id), ['commit', 'repair', 'abort']);
-    assert.equal(b.ctx.state.packs.W01.gate.reason, ALLOWED_GATE_REASONS.REVIEW_CAP_REACHED);
+    assert.equal(vFinal.outcome, 'ready_for_review');
+    assert.deepEqual([vFinal.tier, vFinal.next_tier_review_round, vFinal.next_review_round], ['tier2', 1, 3]);
+    assert.equal(buildNextDirective(b.ctx, b.ctx.state.packs.W01, b.ctx.manifest.packs[0]).non_divergent_closure_only, true);
     assert.equal(readJsonSafe(b.ctx.paths.techDebtJsonPath).items[0].status, 'IN_ROUND');
-    runCli(['resume', '--action', 'commit', '--decision', 'Verification passed after the review cap'], b.repoDir);
+    // The tier2 reviewer reports the in-round item again, so it is still open at commit.
+    assert.equal(recordReviewOutcome(b.ctx, { verdict: 'pass', findings: [{ severity: 'LOW', title: 'Add transaction metrics' }] }).outcome, 'review_passed');
+    assert.deepEqual(b.ctx.state.packs.W01.passed_by, { kind: 'review', tier: 'tier2', tier_round: 1, review_run_id: null, implement_run_id: null });
     runCli(['record', 'commit', '--sha', '111111111111'], b.repoDir);
+    const committed = readJsonSafe(b.ctx.paths.statePath).packs.W01;
+    assert.deepEqual([committed.tier1_reviews, committed.tier2_reviews, committed.review_rounds], [2, 1, 3]);
     assert.equal(readJsonSafe(b.ctx.paths.techDebtJsonPath).items[0].status, 'PENDING');
     assert.match(fs.readFileSync(b.ctx.paths.techDebtMdPath, 'utf8'), /Add transaction metrics — 待办/);
   } finally {
@@ -3403,13 +3409,19 @@ test('review severity floor overrides fail on MEDIUM/LOW only, and 2-round revie
     });
     assert.equal(r2.outcome, 'paused_review_cap_reached');
     assert.equal(c.ctx.state.packs.W01.gate.reason, ALLOWED_GATE_REASONS.REVIEW_CAP_REACHED);
+    // "再修一轮" brings one more fix, verification and review.
     resumeFromGate(c.ctx, { action: 'repair', decision: 'Allow a final repair' });
+    const extra = c.ctx.state.packs.W01;
+    assert.deepEqual([extra.tier2_repairs, extra.tier2_reviews, extra.tier2_review_limit], [1, 2, 3]);
     recordImplementOutcome(c.ctx, { passed: true });
-    recordVerifyOutcome(c.ctx, { passed: true });
+    assert.equal(recordVerifyOutcome(c.ctx, { passed: true }).outcome, 'ready_for_review');
+    const r3 = recordReviewOutcome(c.ctx, { verdict: 'fail', findings: [{ severity: 'HIGH', title: 'Still broken after the extra round' }] });
+    assert.equal(r3.outcome, 'paused_review_cap_reached');
     resumeFromGate(c.ctx, { action: 'commit', decision: 'Final repair verified' });
+    assert.equal(c.ctx.state.packs.W01.passed_by.kind, 'human');
     recordCommitOutcome(c.ctx, { sha: '222222222222' });
     assert.equal(c.ctx.state.packs.W01.tier2_repairs, 1);
-    assert.deepEqual(readJsonSafe(c.ctx.paths.lessonsJsonPath).items.map(({ repair_rounds }) => repair_rounds), [2, 2]);
+    assert.deepEqual(readJsonSafe(c.ctx.paths.lessonsJsonPath).items.map(({ repair_rounds }) => repair_rounds), [2, 2, 2]);
   } finally {
     fs.rmSync(c.repoDir, { recursive: true, force: true });
   }
@@ -5167,5 +5179,254 @@ test('out-of-scope check pauses instead of silently allowing COMMIT when Git fai
     assert.equal(cli('next').action, 'COMMIT');
   } finally {
     fs.rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
+const ENGLISH_SENTENCE = /[A-Za-z][\w'-]*(?:[ ,]+[A-Za-z][\w'-]*){3,}/;
+
+function assertThreePartStop(question) {
+  assert.ok(question, 'expected a question');
+  const { body, options } = question;
+  assert.match(body, /^为什么停：\S/m);
+  assert.match(body, /^现在什么情况：$/m);
+  assert.match(body, /^(?:怎么选|下一步)：$/m);
+  if (options.length) {
+    assert.match(body, /^建议：\S/m);
+    for (const { label } of options.filter(({ id }) => !id.startsWith('switch_instance:'))) assert.ok(body.includes(`「${label}」：`), label);
+  }
+  assert.doesNotMatch(body, ENGLISH_SENTENCE);
+}
+
+test('停下的问题三段齐全、没有整句英文', async (t) => {
+  const pausedWith = (gate, packOverrides = {}) => {
+    const setup = setupCtx([{ id: 'W', ...packOverrides }]);
+    startOrAdvanceActivePack(setup.ctx);
+    const pack = setup.ctx.state.packs.W;
+    pack.status = 'PAUSED_FOR_HUMAN';
+    pack.gate = gate;
+    return { setup, pack };
+  };
+  const cases = {
+    AMBIGUITY: () => {
+      const setup = setupCtx([{ id: 'W', open_questions: ['列表按时间还是按名字排？'] }]);
+      return { setup, result: startOrAdvanceActivePack(setup.ctx) };
+    },
+    EXTERNAL_EFFECT: () => {
+      const setup = setupCtx([{ id: 'W', external_effects: ['给客户发通知邮件'] }]);
+      return { setup, result: startOrAdvanceActivePack(setup.ctx) };
+    },
+    BLAST_RADIUS_SPLIT: () => {
+      const setup = setupCtx([{ id: 'W', estimated_files: 80 }]);
+      return { setup, result: startOrAdvanceActivePack(setup.ctx) };
+    },
+    BUDGET_EXCEEDED: () => {
+      const setup = setupCtx([{ id: 'W' }]);
+      startOrAdvanceActivePack(setup.ctx);
+      let result;
+      for (let attempt = 0; attempt < 5; attempt++) {
+        recordImplementOutcome(setup.ctx, { passed: true });
+        result = recordVerifyOutcome(setup.ctx, {
+          passed: false, source: 'cli', runDirs: [], summary: '「npm test」退出码 1：expected 2',
+          failure: { command: 'npm test', exit_code: 1, assertion_lines: ['AssertionError: expected 1 to equal 2'], excerpt: '', test_names: [] }
+        });
+      }
+      assert.match(result.question.body, /最后一次没过的是测试：npm test，退出码 1\n {2}AssertionError/);
+      return { setup, result };
+    },
+    REVIEW_CAP_REACHED: () => {
+      const setup = setupCtx([{ id: 'W', risk: 'high' }]);
+      startOrAdvanceActivePack(setup.ctx);
+      let result;
+      for (let round = 0; round < 2; round++) {
+        recordImplementOutcome(setup.ctx, { passed: true });
+        recordVerifyOutcome(setup.ctx, { passed: true });
+        result = recordReviewOutcome(setup.ctx, { verdict: 'fail', findings: [{ severity: 'HIGH', title: '保存前没检查空输入', locator: 'src/save.mjs' }] });
+      }
+      assert.match(result.question.body, /为什么停：二档的 2 次审查都没过。/);
+      assert.match(result.question.body, /最后一版已审过。\n挡住的问题（1 条）：\n- \[HIGH\] 保存前没检查空输入（src\/save\.mjs）/);
+      return { setup, result };
+    },
+    INFRA_BLOCKED: () => {
+      const setup = setupCtx([{ id: 'W' }]);
+      startOrAdvanceActivePack(setup.ctx);
+      const result = recordImplementOutcome(setup.ctx, { infraError: 'INFRA_TOOL_REPORTED', summary: 'status: provider_error；provider_errors: permission_denied' });
+      assert.match(result.question.body, /一档已修复 0 次，二档已修复 0 次。\n工具原话：status: provider_error；provider_errors: permission_denied/);
+      return { setup, result };
+    },
+    EXECUTOR_BLOCKED: () => {
+      const setup = setupCtx([{ id: 'W' }]);
+      startOrAdvanceActivePack(setup.ctx);
+      return { setup, result: recordImplementOutcome(setup.ctx, { blockedReason: '- 卡在哪：缺接口地址\n- 需要人做什么：在配置里填上接口地址' }) };
+    },
+    EXTERNAL_COMMIT: () => pausedWith({
+      reason: 'EXTERNAL_COMMIT', summary: '外部提交改到了保护文件', allowed_resume_actions: ['approve', 'abort'],
+      external_commits: [{ sha: 'abc1234', files: ['src/save.mjs'] }], conflicting_files: ['src/save.mjs']
+    }),
+    OUT_OF_SCOPE_CHANGE: () => pausedWith({
+      reason: 'OUT_OF_SCOPE_CHANGE', summary: '发现本包范围外的改动', allowed_resume_actions: ['expand', 'revert', 'ignore', 'abort'],
+      out_of_scope_files: [{ path: 'README.md', status: 'M' }], resume_status: 'VERIFY'
+    }),
+    RELEASE: () => pausedWith({ reason: 'RELEASE', summary: '要把分支推到远端', allowed_resume_actions: ['approve', 'abort'] }),
+    NEEDS_FILL: () => ({ setup: setupCtx([{ id: 'W', goal: '' }]) }),
+    BLOCKED_DEPENDENCY: () => ({ setup: setupCtx([{ id: 'A' }, { id: 'W', depends_on: ['A'] }]) })
+  };
+  for (const [kind, build] of Object.entries(cases)) {
+    await t.test(`停下的问题三段齐全：${kind}`, () => {
+      const { setup, result, pack } = build();
+      try {
+        const target = pack ?? setup.ctx.state.packs.W;
+        const question = buildQuestion(setup.ctx, target);
+        if (result?.question) assert.deepEqual(question, result.question);
+        assert.equal(question.kind, kind);
+        assertThreePartStop(question);
+      } finally {
+        fs.rmSync(setup.repoDir, { recursive: true, force: true });
+      }
+    });
+  }
+  await t.test('停下的问题三段齐全：MANIFEST_CHANGED', () => {
+    const { repoDir, ctx } = setupCtx([{ id: 'W' }]);
+    try {
+      writeJsonAtomic(ctx.paths.manifestPath, { ...ctx.manifest, packs: [...ctx.manifest.packs, startablePack({ id: 'X' })] });
+      const { question } = runCli(['status', '--format', 'shell'], repoDir);
+      assert.equal(question.kind, 'MANIFEST_CHANGED');
+      assertThreePartStop(question);
+    } finally {
+      fs.rmSync(repoDir, { recursive: true, force: true });
+    }
+  });
+});
+
+test('classifyInfraError recognizes tool-reported status lines and permission errors', () => {
+  const statusLine = JSON.stringify({ provider: 'agy', status: 'provider_error', exit_code: 0, provider_errors: ['permission_denied'] });
+  assert.equal(classifyInfraError(1, statusLine, '', false), 'INFRA_TOOL_REPORTED');
+  assert.equal(classifyInfraError(0, statusLine, '', false), 'INFRA_TOOL_REPORTED');
+  assert.equal(classifyInfraError(3, JSON.stringify({ status: 'process_error', provider_errors: ['error'] }), '', false), 'INFRA_TOOL_REPORTED');
+  assert.equal(classifyInfraError(1, '', 'Error: EACCES: permission denied, open C:\\repo\\a.txt', false), 'INFRA_TOOL_REPORTED');
+  // Quota and auth keep their own classes; an ordinary failure stays a code failure.
+  assert.equal(classifyInfraError(1, '', 'HTTP 429 too many requests', false), 'INFRA_QUOTA');
+  assert.equal(classifyInfraError(1, '', 'AssertionError: expected 1 to equal 2', false), null);
+  assert.equal(classifyInfraError(0, JSON.stringify({ type: 'assistant', text: 'status provider_error' }), '', false), null);
+  assert.equal(describeToolFailure(`${JSON.stringify({ status: 'starting' })}\n${statusLine}`, '', 1), 'status: provider_error；provider_errors: permission_denied');
+  assert.equal(describeToolFailure('', '', 3), '工具没交回任何说明，退出码 3');
+});
+
+test('dispatch charges no repair for a tool-reported error or a silent exit unless the executor handed back a note', () => {
+  const { repoDir, ctx } = setupCtx([{ id: 'W', scope_files: ['app.txt'] }], { verification: { commands: [] } });
+  const mock = path.join(repoDir, 'mock-agent.cjs');
+  const modeFile = path.join(repoDir, 'mode.txt');
+  const readPack = () => readJsonSafe(ctx.paths.statePath).packs.W;
+  try {
+    fs.writeFileSync(mock, [
+      "const fs = require('node:fs');",
+      "if (process.argv.includes('--version')) { console.log('mock 1.0'); process.exit(0); }",
+      `const mode = fs.readFileSync(${JSON.stringify(modeFile)}, 'utf8').trim();`,
+      "if (mode === 'env') { console.log(JSON.stringify({ status: 'provider_error', provider_errors: ['permission_denied'] })); process.exit(1); }",
+      "if (mode === 'silent') process.exit(3);",
+      "console.log(JSON.stringify({ status: 'process_error', provider_errors: ['error'] }));",
+      "console.log(['## 原因', '改了', '## 怎么解决的', '改了文件', '## 怎么验证的', '没跑'].join('\\n'));",
+      'process.exit(2);'
+    ].join('\n'));
+    ctx.config.executors['tier1-cli'] = { kind: 'custom-cmd', executable: process.execPath, args: [mock], model: 'mock-model', pass_stdin: false };
+    writeJsonAtomic(ctx.paths.configPath, ctx.config);
+    runCli(['next'], repoDir);
+
+    fs.writeFileSync(modeFile, 'env');
+    const env = runCli(['dispatch'], repoDir);
+    assert.equal(env.transition.outcome, 'paused_infra_blocked');
+    assert.equal(env.transition.gate.error_class, 'INFRA_TOOL_REPORTED');
+    assert.equal(env.transition.gate.tool_said, 'status: provider_error；provider_errors: permission_denied');
+    assert.deepEqual([readPack().tier1_repairs, readPack().repair_rounds ?? 0], [0, 0]);
+    assertThreePartStop(env.question);
+
+    runCli(['resume', '--action', 'retry', '--decision', '已补权限'], repoDir);
+    fs.writeFileSync(modeFile, 'silent');
+    const silent = runCli(['dispatch'], repoDir);
+    assert.equal(silent.transition.gate.error_class, 'INFRA_NO_OUTPUT');
+    assert.match(silent.question.body, /工具没交回任何说明，退出码 3。/);
+    assert.equal(readPack().tier1_repairs, 0);
+
+    // With a completion note the run is judged by its exit code, as before.
+    runCli(['resume', '--action', 'retry', '--decision', '再试'], repoDir);
+    fs.writeFileSync(modeFile, 'env-with-note');
+    const withNote = runCli(['dispatch'], repoDir);
+    assert.equal(withNote.transition.outcome, 'repair_tier1');
+    assert.equal(readPack().tier1_repairs, 1);
+    const events = readEvents(ctx.paths.eventsPath);
+    assert.equal(events.filter(({ type }) => type === 'infra_failure').length, 2);
+    assert.equal(events.filter(({ type, gate_reason: reason }) => type === 'gate_paused' && reason === 'INFRA_BLOCKED').length, 2);
+  } finally {
+    fs.rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
+function runCliText(args, cwd) {
+  return execFileSync(process.execPath, [CLI_PATH, ...args, '--repo', cwd], { encoding: 'utf8', env: { ...process.env, GROW_LOOP_STATE_DIR: '' } });
+}
+
+test('旧派单的结果晚到时丢弃并留一条记录', async () => {
+  const { repoDir, ctx } = setupCtx([{ id: 'W', scope_files: ['app.txt'] }], { verification: { commands: [] } });
+  const mock = path.join(repoDir, 'slow-agent.cjs');
+  const release = path.join(repoDir, 'release.txt');
+  try {
+    fs.writeFileSync(mock, [
+      "const fs = require('node:fs');",
+      "if (process.argv.includes('--version')) { console.log('slow 1.0'); process.exit(0); }",
+      'const started = Date.now();',
+      `const wait = () => fs.existsSync(${JSON.stringify(release)}) || Date.now() - started > 20000`,
+      "  ? console.log(['## 原因', '慢', '## 怎么解决的', '等', '## 怎么验证的', '没跑'].join('\\n')) : setTimeout(wait, 50);",
+      'wait();'
+    ].join('\n'));
+    ctx.config.executors['tier1-cli'] = { kind: 'custom-cmd', executable: process.execPath, args: [mock], model: 'slow-model', pass_stdin: false };
+    writeJsonAtomic(ctx.paths.configPath, ctx.config);
+    runCli(['next'], repoDir);
+    const pending = promisify(execFile)(process.execPath, [CLI_PATH, 'dispatch', '--repo', repoDir], { env: { ...process.env, GROW_LOOP_STATE_DIR: '' } });
+    // Wait until the executor is running, past the version probe.
+    for (let tries = 0; tries < 200 && !readEvents(ctx.paths.eventsPath).some(({ type }) => type === 'dispatch_started'); tries++) await delay(50);
+    const state = readJsonSafe(ctx.paths.statePath);
+    const staleRunId = state.packs.W.inflight_run.run_id;
+    // A newer dispatch took over the pack while the first one was still running.
+    state.packs.W.inflight_run = { ...state.packs.W.inflight_run, run_id: 'newer-run', pid: null };
+    saveState(ctx.stateDir, state);
+    fs.writeFileSync(release, 'go');
+    const { stdout } = await pending;
+    assert.equal(JSON.parse(stdout).transition, null);
+    const dropped = readEvents(ctx.paths.eventsPath).filter(({ type }) => type === 'stale_result_dropped');
+    assert.deepEqual(dropped.map(({ run_id: runId, current_run_id: current, stage }) => [runId, current, stage]), [[staleRunId, 'newer-run', 'implement']]);
+    assert.equal(readJsonSafe(ctx.paths.statePath).packs.W.status, 'IMPLEMENT');
+    assert.match(runCliText(['report'], repoDir), /- 丢弃的旧派单结果：1 次/);
+    console.log(`丢弃旧结果：派单号 ${staleRunId}`);
+  } finally {
+    fs.rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
+test('practice scenarios for batch 1 stop or commit where VERIFY.md says', () => {
+  const root = makeTempDir('grow-loop-practice-');
+  const practice = (...args) => execFileSync(process.execPath, [path.join(PKG_ROOT, 'scripts', 'practice.mjs'), ...args], { encoding: 'utf8' });
+  try {
+    assert.equal(practice('list').trim().split(/\r?\n/).length, 10);
+
+    const t1 = path.join(root, 't1');
+    assert.match(practice('tier1-review-cap', '--out', t1, '--run'), /派审查（二档第 1 次）：通过，可以提交[\s\S]*全部完成/);
+    assert.match(runCliText(['report'], t1), /\| P1 \| 已提交 \| 2 \| 一档审 2 次，二档审 1 次 \| 0 次 \| 审查通过（二档第 1 次） \|/);
+
+    const t2 = path.join(root, 't2');
+    assert.match(practice('tier2-review-cap', '--out', t2, '--run'), /为什么停：二档的 2 次审查都没过。[\s\S]*最后一版已审过。/);
+    const { question } = runCli(['status', '--format', 'shell', '--repo', t2]);
+    runCli(['answer', '--question', question.id, '--option', 'repair', '--text', '再修一轮', '--repo', t2]);
+    practice('continue', '--out', t2);
+    const tail = practice('events', '--out', t2, '--last', '6').trim().split(/\r?\n/);
+    assert.deepEqual(tail.map((line) => line.split(' ')[1]), ['停下', '你的回答', '开发完成', '测试', '审查', '提交']);
+    assert.match(tail[4], /二档第 3 次 通过/);
+
+    for (const [name, said] of [['tool-env-error', /工具原话：status: provider_error；provider_errors: permission_denied/], ['tool-silent-exit', /工具没交回任何说明，退出码 3。/]]) {
+      const text = practice(name, '--out', path.join(root, name), '--run');
+      assert.match(text, /—— 停下了：执行工具遇到环境问题/);
+      assert.match(text, /一档已修复 0 次，二档已修复 0 次。/);
+      assert.match(text, said);
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
   }
 });

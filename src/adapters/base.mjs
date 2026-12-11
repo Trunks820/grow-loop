@@ -19,6 +19,62 @@ import { buildRedactor } from '../redact.mjs';
 const QUOTA_ERROR_RE = /\b429\b|rate[_ -]?limit|quota[_ -]?exhausted|free-usage-exhausted|insufficient_quota|too many requests|usage[_ -]?limit|hit\s+(?:your|the)\s+(?:usage\s+)?limit|out\s+of\s+(?:extra\s+)?usage|credit\s+balance\s+is\s+too\s+low|billing\s+limit/i;
 const AUTH_ERROR_RE = /\b401\b|\b403\b|unauthenticated|not logged in|auth(?:entication)? (?:failed|required|expired)|missing[_ -]?credential|invalid api key/i;
 const CLI_CRASH_RE = /ENOENT|not recognized as an internal or external command|不是内部或外部命令|command not found|0xC0000142/i;
+const PERMISSION_ERROR_RE = /permission[_ ]denied|\bEACCES\b|\bEPERM\b/i;
+const TOOL_STATUS_RE = /^(?:provider_error|process_error|permission_denied)$/i;
+
+// The executor tool reported an environment problem itself, or exited without handing back anything.
+// Both are told apart from code failures only when the final reply has no completion note.
+export const TOOL_REPORTED_ERROR = 'INFRA_TOOL_REPORTED';
+export const TOOL_SILENT_EXIT = 'INFRA_NO_OUTPUT';
+export const SOFT_INFRA_ERRORS = new Set([TOOL_REPORTED_ERROR, TOOL_SILENT_EXIT]);
+
+const INFRA_ERROR_LABELS = {
+  INFRA_TIMEOUT: '超时',
+  INFRA_QUOTA: '额度用完或被限流',
+  INFRA_AUTH: '登录或授权失效',
+  INFRA_CLI_CRASH: '程序没能启动',
+  INFRA_EXECUTABLE_NOT_FOUND: '找不到执行程序',
+  [TOOL_REPORTED_ERROR]: '工具自己报了错',
+  [TOOL_SILENT_EXIT]: '工具没交回任何说明'
+};
+
+export function infraErrorLabel(errorClass) {
+  return INFRA_ERROR_LABELS[errorClass] ?? errorClass;
+}
+
+// Top-level status lines a wrapper CLI prints about itself, e.g. {"status":"provider_error","provider_errors":["permission_denied"]}.
+function toolStatusReports(stdoutText) {
+  const reports = [];
+  for (const line of String(stdoutText || '').split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith('{')) continue;
+    let obj;
+    try {
+      obj = JSON.parse(trimmed);
+    } catch {
+      continue;
+    }
+    const errors = Array.isArray(obj?.provider_errors) ? obj.provider_errors.filter((item) => typeof item === 'string') : [];
+    if ((typeof obj?.status === 'string' && TOOL_STATUS_RE.test(obj.status)) || errors.length) {
+      reports.push({ status: typeof obj.status === 'string' ? obj.status : null, errors, exit_code: obj.exit_code ?? null });
+    }
+  }
+  return reports;
+}
+
+/**
+ * Quote what the tool itself said about the failure, so a human sees its own words.
+ */
+export function describeToolFailure(stdoutText, stderrText, exitCode) {
+  const report = toolStatusReports(stdoutText).at(-1);
+  if (report) {
+    return [report.status && `status: ${report.status}`, report.errors.length && `provider_errors: ${report.errors.join(', ')}`]
+      .filter(Boolean).join('；');
+  }
+  const lines = `${extractCliErrorText(stdoutText)}\n${stderrText || ''}`.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  if (lines.length) return lines.slice(-3).join(' / ').slice(0, 600);
+  return `工具没交回任何说明，退出码 ${exitCode ?? '无'}`;
+}
 
 export function classifyInfraError(exitCode, stdoutText, stderrText, timedOut) {
   if (timedOut) return 'INFRA_TIMEOUT';
@@ -26,10 +82,9 @@ export function classifyInfraError(exitCode, stdoutText, stderrText, timedOut) {
   // so model or tool text mentioning 429/401/403 never masquerades as an infra failure.
   if (exitCode === 0) {
     const jsonErrors = extractJsonCliErrorEvents(stdoutText);
-    if (!jsonErrors) return null;
-    if (QUOTA_ERROR_RE.test(jsonErrors)) return 'INFRA_QUOTA';
-    if (AUTH_ERROR_RE.test(jsonErrors)) return 'INFRA_AUTH';
-    return null;
+    if (jsonErrors && QUOTA_ERROR_RE.test(jsonErrors)) return 'INFRA_QUOTA';
+    if (jsonErrors && AUTH_ERROR_RE.test(jsonErrors)) return 'INFRA_AUTH';
+    return toolStatusReports(stdoutText).length ? TOOL_REPORTED_ERROR : null;
   }
   const combined = `${extractCliErrorText(stdoutText)}\n${stderrText || ''}`;
   if (QUOTA_ERROR_RE.test(combined)) {
@@ -40,6 +95,9 @@ export function classifyInfraError(exitCode, stdoutText, stderrText, timedOut) {
   }
   if (exitCode !== 0 && CLI_CRASH_RE.test(combined)) {
     return 'INFRA_CLI_CRASH';
+  }
+  if (toolStatusReports(stdoutText).length || PERMISSION_ERROR_RE.test(combined)) {
+    return TOOL_REPORTED_ERROR;
   }
   return null;
 }

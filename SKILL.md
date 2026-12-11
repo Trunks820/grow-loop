@@ -1,6 +1,6 @@
 ---
 name: grow-loop
-description: Harness-agnostic multi-package delivery loop with deterministic state machine, 2+2+2 repair/escalation/review brakes, live CLI probing, cross-pack lesson injection, and redacted evidence packs. Trigger when executing multi-pack feature delivery, running a controlled implement-verify-review-commit loop, or handing off delivery state across AI coding harnesses (Codex, Antigravity, Claude Code, DeepSeek Harness, Cursor).
+description: Harness-agnostic multi-package delivery loop with deterministic state machine, per-tier repair and review budgets with escalation, live CLI probing, cross-pack lesson injection, and redacted evidence packs. Trigger when executing multi-pack feature delivery, running a controlled implement-verify-review-commit loop, or handing off delivery state across AI coding harnesses (Codex, Antigravity, Claude Code, DeepSeek Harness, Cursor).
 ---
 
 # grow-loop — Harness-Agnostic Multi-Package Delivery Loop
@@ -34,7 +34,7 @@ Inside the loop you may read code, edit files in the current repo or worktree, r
 
 When `next` returns `PAUSE_FOR_HUMAN`, the decision belongs to the human.
 
-1. Run `grow-loop status --format shell`, show the `question` body and options, and wait.
+1. Run `grow-loop status --format shell` and paste the `question` body verbatim with its options, then wait. The body already says why the loop stopped, where things stand, what each option does and which one is recommended; do not summarize or reword it.
 2. Submit the human's choice with `grow-loop answer --question <id> --option <id> --text "<the human's exact words>"`. `grow-loop resume --action <action> --decision "<the human's exact words>"` also works.
 3. Never answer on your own judgment or put your own summary in `--text` or `--decision`. An executor's reply is input, not an answer.
 4. If the human gave a standing authorization for this kind of gate, you may answer it. Quote the authorization verbatim and say it is a standing authorization.

@@ -3,7 +3,8 @@ import { statSync } from 'node:fs';
 import { packNeeds } from './handoff.mjs';
 import { loadLessons } from './lessons.mjs';
 import { buildRedactor } from './redact.mjs';
-import { getPackDef, resumeFromGate } from './router.mjs';
+import { EXECUTABLE_NOT_FOUND, infraErrorLabel, TOOL_SILENT_EXIT } from './adapters/base.mjs';
+import { getBudgets, getPackDef, getTierReviews, resumeFromGate, TIER_LABELS, tierKey } from './router.mjs';
 import { parseBlockedParts } from './task-builder.mjs';
 import { checkDependencies, explainBlock, selectActivePack } from './schedule.mjs';
 import { readJsonSafe, readManifest, syncManifestIntoState, writeManifestWithReason } from './state.mjs';
@@ -19,66 +20,70 @@ export const NEXT_COMMANDS = Object.freeze({
   manifestAck: 'grow-loop manifest-ack --reason "<原因>"'
 });
 
+// Each option is [label, text hint, what happens after choosing it]; a missing entry uses ACTIONS.
 const GATE_COPY = {
   AMBIGUITY: {
     title: '开工前需要你回答几个问题',
-    body: '请逐项回答这些问题，执行者会按你的回答继续。',
-    approve: ['按我的回答开工', '请填写每个问题的回答。']
+    approve: ['按我的回答开工', '请填写每个问题的回答。', '记下你的回答写进任务书，然后开工。'],
+    recommend: ['approve', '逐条回答后开工。']
   },
   EXTERNAL_EFFECT: {
     title: '需要你确认会影响外部的操作',
-    body: '下面这些操作会影响工作区以外的系统或人员，请核对后决定是否授权。',
-    approve: ['授权列出的操作并继续开工']
+    approve: ['授权列出的操作并继续开工', null, '记下授权，然后开工。'],
+    recommend: ['approve', '核对上面每一项都是你要的，再授权。']
   },
   BLAST_RADIUS_SPLIT: {
     title: '这个包改动较多，需要你决定怎么做',
-    body: '可以允许直接用高档执行，也可以先终止，再把这个包拆小。',
-    approve: ['允许高档直接执行这个包']
+    approve: ['允许二档直接执行这个包', null, '这个包直接交给二档执行。'],
+    abort: [null, null, '整个流程停下；把这个包拆小后重新导入。'],
+    recommend: ['approve', '拆包要终止整个流程重来，代价更大；包里确实是一件事就直接放行。']
   },
   BUDGET_EXCEEDED: {
     title: '本包可用的修复机会已用完',
-    body: '请决定再给一次修复机会、允许进入本地提交阶段，还是终止。'
+    recommend: ['repair', '先看上面最后一次没过的原话；你认同这个问题就再修一轮。']
   },
   REVIEW_CAP_REACHED: {
-    title: '审查轮次已到上限',
-    body: '请核对验证和审查结果，决定继续修复、允许进入本地提交阶段，还是终止。'
+    title: '审查次数到上限，还有问题没过',
+    commit: [null, null, '带着这些问题去本地提交；提交记录写明是你拍板放行的，附上你的原话。'],
+    recommend: ['repair', '你认同这些问题就再修一轮；你认为是审错了，就选允许提交，并在原话里写明理由。']
   },
   INFRA_BLOCKED: {
     title: '执行工具遇到环境问题',
-    body: '可以排除环境问题后用当前实例重试，也可以换一个执行实例。'
+    retry: [null, null, '排除环境问题后，用同一个执行工具从头再跑一次，不扣修复次数。'],
+    recommend: ['retry', '先按工具原话排除环境问题（比如补权限、重新登录、换网络），再重试。']
   },
   EXECUTOR_BLOCKED: {
     title: '执行者报告没做完',
-    body: '请根据执行者的说明选择下一步。',
-    continue: ['已扩范围或补好条件，让执行者接着写（不扣修复次数）', '请填写同意扩范围或确认条件已补齐的原话。'],
-    retry: ['用当前实例从头重新执行'],
-    approve: ['代码已写完，接受现有改动进入验证']
+    continue: ['已扩范围或补好条件，让执行者接着写（不扣修复次数）', '请填写同意扩范围或确认条件已补齐的原话。', '执行者接着上次的进度写，不扣修复次数。'],
+    retry: ['用当前实例从头重新执行', null, '同一个执行工具从头重新执行，不扣修复次数。'],
+    approve: ['代码已写完，接受现有改动进入验证', null, '不再派执行者，直接拿现在的改动去测试。'],
+    recommend: ['continue', '先照「需要你做什么」处理好，再让执行者接着写。']
   },
   EXTERNAL_COMMIT: {
     title: '外部提交改到了需要保护的文件',
-    body: '请核对以下提交和冲突文件。放行后会以当前 Git HEAD 为基线，从原来的阶段继续。',
-    approve: ['接受这些外部提交并从原阶段继续', '请填写核对结果和放行理由。']
+    approve: ['接受这些外部提交并从原阶段继续', '请填写核对结果和放行理由。', '以当前 Git HEAD 为新基线，从原来的阶段接着做。'],
+    recommend: ['approve', '核对这些提交是你有意做的，再放行。']
   },
   OUT_OF_SCOPE_CHANGE: {
     title: '发现本包范围外的改动',
-    body: '请核对以下文件及其 Git 状态。处理后会从暂停前的阶段继续。',
-    expand: ['把这些文件加进本包范围，继续', '请填写同意扩大范围的原话。'],
-    revert: ['我已撤掉这些改动，继续'],
-    ignore: ['这些不是本包改的，放行', '请填写确认这些改动不属于本包的原话。']
+    expand: ['把这些文件加进本包范围，继续', '请填写同意扩大范围的原话。', '这些文件加进本包范围，从暂停前的阶段继续。'],
+    revert: ['我已撤掉这些改动，继续', null, 'loop 复查确实撤掉了，再从暂停前的阶段继续。'],
+    ignore: ['这些不是本包改的，放行', '请填写确认这些改动不属于本包的原话。', '记下这些改动不属于本包，放行后继续。'],
+    recommend: [null, '本包确实需要改这些文件就扩范围；是误改就撤掉后选「我已撤掉」；是你自己在别处改的就放行。']
   },
   RELEASE: {
     title: '发布相关操作需要你批准',
-    body: '推送、合并或部署需要你的授权。请选择是否记录批准并继续任务。',
-    approve: ['记录发布批准并继续任务']
+    approve: ['记录发布批准并继续任务', null, '记下你的批准，继续任务。'],
+    recommend: [null, '只有确定要推送、合并或部署时才批准。']
   }
 };
 
-const ACTION_LABELS = {
-  approve: '确认并继续执行',
-  abort: '先不做，终止整个流程',
-  repair: '再给当前档一次修复机会',
-  retry: '用当前实例重新执行',
-  commit: '允许进入本地提交阶段'
+const ACTIONS = {
+  approve: ['确认并继续执行', null, '记下你的决定，继续往下做。'],
+  abort: ['先不做，终止整个流程', null, '整个流程停下，这个包和后面的包都不再往下做。'],
+  repair: ['再修一轮（修、测、审各一次）', null, '当前档再修一次，修完自动测试，测过了自动送审；审查只看还没解决的问题和这次改动新带进来的问题。'],
+  retry: ['用当前实例重新执行', null, '同一个执行工具从头再跑一次，不扣修复次数。'],
+  commit: ['允许进入本地提交阶段', null, '不再修，拿现在的改动去本地提交；提交记录写明是你拍板放行的，附上你的原话。']
 };
 
 const HANDOFF_FIELDS = {
@@ -115,14 +120,17 @@ function bullets(items) {
 
 function manifestQuestion(ctx) {
   const { changes } = ctx.manifestChange;
-  const body = ['请核对手动修改的清单。确认后会更新包清单，并记下你填写的原因。'];
-  if (changes.added_packs.length) body.push(`新增的包：${changes.added_packs.join('、')}`);
-  if (changes.removed_packs.length) body.push(`移除的包：${changes.removed_packs.join('、')}`);
-  if (changes.order_changed) body.push(`包顺序：${changes.old_order.join('、')} → ${changes.new_order.join('、')}`);
+  const state = [];
+  if (changes.added_packs.length) state.push(`新增的包：${changes.added_packs.join('、')}`);
+  if (changes.removed_packs.length) state.push(`移除的包：${changes.removed_packs.join('、')}`);
+  if (changes.order_changed) state.push(`包顺序：${changes.old_order.join('、')} → ${changes.new_order.join('、')}`);
   for (const { id, fields } of changes.changed_packs) {
-    body.push(`${id} 改动的字段：${fields.map(({ field }) => field).join('、')}`);
+    state.push(`${id} 改动的字段：${fields.map(({ field }) => field).join('、')}`);
   }
-  if (changes.manifest_fields.length) body.push(`清单改动的字段：${changes.manifest_fields.map(({ field }) => field).join('、')}`);
+  if (changes.manifest_fields.length) state.push(`清单改动的字段：${changes.manifest_fields.map(({ field }) => field).join('、')}`);
+  const body = [stopBody(null, { why: '工作区的 manifest.json 被手动改过，loop 要你确认后才按新清单继续。', state },
+    ['怎么选：', '- 「确认这些改动」：按新清单继续，并记下你填写的原因。'],
+    '「确认这些改动」。改动不是你做的，就先把 manifest.json 改回去。')];
   const snapshotPath = ctx.paths.manifestSnapshotPath;
   const identity = [
     statSync(snapshotPath, { throwIfNoEntry: false })?.mtimeMs,
@@ -146,55 +154,136 @@ function gitStatusLabel(status) {
   return status;
 }
 
+const repairCounts = (pack) => `一档已修复 ${pack.tier1_repairs ?? 0} 次，二档已修复 ${pack.tier2_repairs ?? 0} 次。`;
+
+function findingLines(findings) {
+  return (findings ?? []).map(({ severity, title, summary, locator }) =>
+    `[${severity ?? '无级别'}] ${title || summary || '没写标题'}${locator ? `（${locator}）` : ''}`);
+}
+
+// The last failure in the human's own terms: the failing command and its first error lines, or the review findings.
+function lastFailureLines(pack, gate) {
+  const source = gate.last_failure?.source ?? '';
+  if (source === 'VERIFY' && pack.last_verify && !pack.last_verify.passed) {
+    const failure = pack.last_verify.failure;
+    const errors = failure?.assertion_lines?.length ? failure.assertion_lines
+      : String(failure?.excerpt ?? '').split('\n').map((line) => line.trim()).filter(Boolean).slice(-3);
+    return [`最后一次没过的是测试：${failure?.command ?? pack.last_verify.command ?? '配置的测试命令'}，退出码 ${failure?.exit_code ?? '无'}`,
+      ...errors.slice(0, 3).map((line) => `  ${line}`)];
+  }
+  if (source.startsWith('REVIEW') && pack.pending_blocking_findings?.length) {
+    return ['最后一次没过的是审查，挡住的问题：', ...findingLines(pack.pending_blocking_findings).map((line) => `  - ${line}`)];
+  }
+  const summary = gate.last_failure?.summary ?? gate.summary;
+  return [`最后一次没过：${summary}`];
+}
+
+function gateFacts(ctx, pack) {
+  const { gate } = pack;
+  switch (gate.reason) {
+    case 'AMBIGUITY':
+      return { why: '清单里这个包还有没回答的需求问题，按规矩开工前要先定下来。', state: ['要回答的问题：', bullets(gate.questions ?? [])] };
+    case 'EXTERNAL_EFFECT':
+      return { why: '这个包声明了会影响工作区以外的操作，按规矩要你授权。', state: ['要授权的操作：', bullets(gate.questions ?? [])] };
+    case 'BLAST_RADIUS_SPLIT': {
+      const files = pack.blast_radius?.estimated_files ?? '未知';
+      const limit = getBudgets(ctx.config).blastRadius.pauseSplitFiles;
+      return { why: `预计改动 ${files} 个文件，到了 ${limit} 个的上限；改动太大容易反复返工。`, state: [`预计改动 ${files} 个文件。`] };
+    }
+    case 'BUDGET_EXCEEDED':
+      return { why: '一档和二档的修复机会都用完了，最后一次还是没过。', state: [repairCounts(pack), ...lastFailureLines(pack, gate)] };
+    case 'REVIEW_CAP_REACHED': {
+      // A gate from 0.2.5 could pause after a verified repair that nobody reviewed.
+      const tier = gate.tier ?? pack.current_tier;
+      const reviewed = Boolean(gate.tier);
+      const findings = findingLines(pack.pending_blocking_findings);
+      return {
+        why: reviewed ? `${TIER_LABELS[tierKey(tier)]}的 ${getTierReviews(pack, tier)} 次审查都没过。` : '审查次数到了上限，最后一版测试过了但还没审。',
+        state: [
+          `一档审了 ${getTierReviews(pack, 'tier1')} 次，二档审了 ${getTierReviews(pack, 'tier2')} 次。`,
+          reviewed ? '最后一版已审过。' : '最后一版还没审过。',
+          ...(findings.length ? [`挡住的问题（${findings.length} 条）：`, bullets(findings)] : [])
+        ]
+      };
+    }
+    case 'INFRA_BLOCKED': {
+      const missing = gate.infra_error === EXECUTABLE_NOT_FOUND;
+      return {
+        why: missing ? gate.summary : `执行工具「${gate.instance ?? pack.active_instance}」遇到环境问题（${infraErrorLabel(gate.error_class)}），这不是代码的问题，所以没扣修复次数。`,
+        state: [repairCounts(pack), ...(missing ? [] : gate.error_class === TOOL_SILENT_EXIT
+          ? [`${gate.tool_said}。`] : [`工具原话：${gate.tool_said ?? gate.summary}`])]
+      };
+    }
+    case 'EXECUTOR_BLOCKED': {
+      // A gate from an older version keeps only the summary, so read the two lines from it.
+      const parts = gate.stuck_at || gate.human_action ? gate : parseBlockedParts(gate.summary);
+      const state = [`卡在哪：${parts.stuck_at ?? '执行者没写'}`,
+        parts.human_action ? `需要你做什么：${parts.human_action}` : '执行者没写「需要人做什么」，请按下面的原话判断。',
+        '执行者的原话：', gate.summary];
+      if (gate.allowed_resume_actions?.includes('continue')) {
+        state.push('如果执行者因为范围外的文件停下，你同意改这些文件，请先用 grow-loop pack scope 扩范围，再选「接着写」。');
+      }
+      return { why: '执行者报告没做完，停下来等你。', state };
+    }
+    case 'EXTERNAL_COMMIT':
+      return {
+        why: '有 loop 以外的提交改到了本包要保护的文件。',
+        state: ['外部提交：', bullets((gate.external_commits ?? []).map(({ sha, files }) => `${sha}（${files.join('、')}）`)),
+          '冲突文件：', bullets(gate.conflicting_files ?? [])]
+      };
+    case 'OUT_OF_SCOPE_CHANGE': {
+      const state = [bullets(gate.out_of_scope_files.map(({ path, status }) => `${path}（${gitStatusLabel(status)}）`))];
+      if (gate.worktree_notice) {
+        state.push(gate.worktree_notice);
+        if (gate.allowed_resume_actions?.includes('ignore')) {
+          state.push('这些文件里可能有开工前就改过的，不是本包改的请选「这些不是本包改的，放行」');
+        }
+      }
+      return { why: gate.git_unavailable ? '读不到 Git 工作区状态，没法确认有没有改到本包范围外的文件。' : '发现本包范围外的文件被改了。', state };
+    }
+    default:
+      return { why: '推送、合并或部署会影响仓库以外的地方，要你批准。', state: [gate.summary ?? '无'] };
+  }
+}
+
+// Every stop reads the same way: why it stopped, where things stand, and what each choice does.
+function stopBody(packId, { why, state }, choices, recommendation) {
+  return [
+    ...(packId ? [`工作包 ${packId}。`] : []),
+    `为什么停：${why}`,
+    '现在什么情况：', ...state.filter((line) => line !== ''),
+    ...choices
+  ].concat(recommendation ? [`建议：${recommendation}`] : []).join('\n');
+}
+
 function gateQuestion(ctx, pack) {
   const { gate } = pack;
   const redactor = buildRedactor(ctx.config?.redaction?.extra_patterns || []);
   const copy = GATE_COPY[gate.reason];
-  const body = [`工作包 ${pack.id}。${copy.body}`];
-  if (gate.reason === 'BLAST_RADIUS_SPLIT' && pack.blast_radius?.estimated_files != null) {
-    body.push(`预计改动 ${pack.blast_radius.estimated_files} 个文件。`);
-  }
-  if (gate.reason === 'BUDGET_EXCEEDED') {
-    body.push(`一档已修复 ${pack.tier1_repairs ?? 0} 次，二档已修复 ${pack.tier2_repairs ?? 0} 次。`);
-  }
-  if (gate.reason === 'REVIEW_CAP_REACHED') body.push(`已审查 ${pack.review_rounds ?? 0} 轮。`);
-  if (gate.reason === 'INFRA_BLOCKED' && gate.summary) body.push('', gate.summary);
-  if (gate.reason === 'EXECUTOR_BLOCKED') {
-    // A gate from an older version keeps only the summary, so read the two lines from it.
-    const parts = gate.stuck_at || gate.human_action ? gate : parseBlockedParts(gate.summary);
-    body.push('', `卡在哪：${parts.stuck_at ?? '执行者没写'}`,
-      parts.human_action ? `需要你做什么：${parts.human_action}` : '执行者没写「需要人做什么」，请按下面的原话判断。',
-      '', '执行者的原话：', gate.summary);
-    if (gate.allowed_resume_actions?.includes('continue')) {
-      body.push('', '如果执行者因为范围外的文件停下，你同意改这些文件，请先用 grow-loop pack scope 扩范围，再选「接着写」。');
-    }
-  }
-  if (gate.questions?.length) body.push(bullets(gate.questions));
-  if (gate.reason === 'EXTERNAL_COMMIT') {
-    body.push('外部提交', bullets((gate.external_commits ?? []).map(({ sha, files }) => `${sha}（${files.join('、')}）`)),
-      '冲突文件', bullets(gate.conflicting_files ?? []));
-  }
-  if (gate.reason === 'OUT_OF_SCOPE_CHANGE') {
-    body.push(bullets(gate.out_of_scope_files.map(({ path, status }) => `${path}（${gitStatusLabel(status)}）`)));
-    if (gate.worktree_notice) {
-      body.push(gate.worktree_notice);
-      if (gate.allowed_resume_actions?.includes('ignore')) {
-        body.push('这些文件里可能有开工前就改过的，不是本包改的请选「这些不是本包改的，放行」');
-      }
-    }
-  }
+  const effects = [];
   const options = (gate.allowed_resume_actions ?? []).flatMap((action) => {
     if (action === 'switch_instance') {
       const currentInstance = gate.reason === 'INFRA_BLOCKED' && gate.resume_status === 'REVIEW'
         ? pack.review_instance : pack.active_instance;
-      return Object.keys(ctx.config?.executors ?? {}).filter((id) => id !== currentInstance)
+      const switches = Object.keys(ctx.config?.executors ?? {}).filter((id) => id !== currentInstance)
         .map((id) => option(switchOptionId(id), `改用 ${redactor.redactString(id)} 并重新执行`));
+      if (switches.length) effects.push('- 「改用 … 并重新执行」：换成选中的执行工具从头执行，不扣修复次数。');
+      return switches;
     }
-    if (Array.isArray(copy[action])) return [option(action, ...copy[action])];
-    return Object.hasOwn(ACTION_LABELS, action) ? [option(action, ACTION_LABELS[action])] : [];
+    const entry = copy[action] ?? [];
+    const [label, hint, effect] = [0, 1, 2].map((index) => entry[index] ?? ACTIONS[action]?.[index] ?? null);
+    if (!label) return [];
+    effects.push(`- 「${label}」：${effect}`);
+    return [option(action, label, hint)];
   });
+  const [recommended, reason] = copy.recommend ?? [];
+  const recommendedOption = options.find(({ id }) => id === recommended)
+    ?? (recommended === 'continue' ? options.find(({ id }) => id === 'retry') : null);
+  const recommendation = recommendedOption ? `「${recommendedOption.label}」。${reason}` : reason;
+  const body = stopBody(pack.id, gateFacts(ctx, pack), ['怎么选：', ...effects], recommendation);
   const choices = options.map(({ id, needs_text }) => [id, needs_text]);
-  return question(ctx, gate.reason, [pack.id, gate, choices], copy.title, redactor.redactString(body.join('\n')), options);
+  const result = question(ctx, gate.reason, [pack.id, gate, choices], copy.title, redactor.redactString(body), options);
+  return { ...result, recommended: recommendedOption?.id ?? null };
 }
 
 export function buildQuestion(ctx, pack) {
@@ -210,8 +299,9 @@ export function buildQuestion(ctx, pack) {
   if (!checkDependencies(ctx.state, packDef).satisfied) return blockedQuestion(ctx, pack, redactor);
   const needs = packNeeds(packDef, ctx.state.repo_dir);
   if (!needs.length) return null;
-  return question(ctx, 'NEEDS_FILL', [pack.id, packDef, needs], '开工前请补齐清单字段',
-    `请在工作区的 manifest.json 里找到 ${packId}，补齐以下字段。\n${bullets(needs.map((field) => HANDOFF_FIELDS[field]))}\n这些字段在清单里填写。补完后确认清单改动，再运行 grow-loop next。`, []);
+  return question(ctx, 'NEEDS_FILL', [pack.id, packDef, needs], '开工前请补齐清单字段', stopBody(packId,
+    { why: '这个包缺开工必需的清单字段。', state: ['缺这些字段：', bullets(needs.map((field) => HANDOFF_FIELDS[field]))] },
+    ['下一步：', `在工作区的 manifest.json 里找到 ${packId}，补齐上面的字段。补完后确认清单改动，再运行 grow-loop next。`]), []);
 }
 
 function blockedQuestion(ctx, pack, redactor) {
@@ -227,11 +317,13 @@ function blockedQuestion(ctx, pack, redactor) {
     return `${redactor.redactString(id)}：${reasons.join('；')}`;
   });
   if (!stuck) {
-    return question(ctx, 'BLOCKED_DEPENDENCY', [pack.id, stuck, blocked], '请先处理还没完成的前置包',
-      `${redactor.redactString(pack.id)} 还不能开工。\n${bullets(lines)}\n请运行 grow-loop next，先做能开工的包。`, []);
+    return question(ctx, 'BLOCKED_DEPENDENCY', [pack.id, stuck, blocked], '请先处理还没完成的前置包', stopBody(null,
+      { why: `${redactor.redactString(pack.id)} 要等前置包做完才能开工。`, state: [bullets(lines)] },
+      ['下一步：', '运行 grow-loop next，先做能开工的包。']), []);
   }
-  return question(ctx, 'BLOCKED_DEPENDENCY', [pack.id, stuck, blocked], '没有能开工的包',
-    `剩下的包都在等前置包，现在没有能开工的包。\n${bullets(lines)}\n请在清单里改这些包的依赖（depends_on）并确认清单改动；前置包已在 loop 外做完的，用 grow-loop record external 登记。之后再运行 grow-loop next。`, []);
+  return question(ctx, 'BLOCKED_DEPENDENCY', [pack.id, stuck, blocked], '没有能开工的包', stopBody(null,
+    { why: '剩下的包都在等前置包，现在没有能开工的包。', state: [bullets(lines)] },
+    ['下一步：', '在清单里改这些包的依赖（depends_on）并确认清单改动；前置包已在 loop 外做完的，用 grow-loop record external 登记。之后再运行 grow-loop next。']), []);
 }
 
 export function dispatchStillRunning(run) {
@@ -298,6 +390,9 @@ export function buildShellStatus(ctx) {
       tier1_repairs: pack.tier1_repairs ?? 0,
       tier2_repairs: pack.tier2_repairs ?? 0,
       review_rounds: pack.review_rounds ?? 0,
+      tier1_reviews: getTierReviews(pack, 'tier1'),
+      tier2_reviews: getTierReviews(pack, 'tier2'),
+      passed_by: pack.passed_by ? redactor.redactValue(pack.passed_by) : null,
       needs: pack.status === 'PENDING' ? packNeeds(packDefs.get(id), state.repo_dir) : [],
       inflight_run: run ? { stage: run.stage ?? null, started_at: run.started_at ?? null } : null,
       commit: pack.commit?.sha ?? null,

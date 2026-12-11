@@ -175,8 +175,8 @@ async function runAttempt(commands, runDir, options, baseline) {
 
   const assertion = failure?.assertion_lines[0];
   const summary = failure
-    ? baselineSummary ?? `"${failure.command}" exited ${failure.exit_code}${failure.timed_out ? ' (timeout)' : ''}${assertion ? `: ${assertion}` : ''}`
-    : `${results.length}/${commands.length} commands ${baselineResult ? 'passed' : 'exited 0'} (${totalSec.toFixed(1)}s)`;
+    ? baselineSummary ?? `「${failure.command}」退出码 ${failure.exit_code}${failure.timed_out ? '（超时）' : ''}${assertion ? `：${assertion}` : ''}`
+    : `${results.length}/${commands.length} 条命令${baselineResult ? '通过' : '退出码都是 0'}（${totalSec.toFixed(1)} 秒）`;
   const report = redactor.redactValue({
     passed: !failure,
     summary,

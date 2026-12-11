@@ -9,7 +9,7 @@ import { ALLOWED_GATE_REASONS, createGate, PREFLIGHT_GATE_REASONS } from './gate
 import { addLesson, closeLessonsForPack, deferInRoundTechDebt, recordReviewTechDebt, removeLesson, selectLessonsForPack } from './lessons.mjs';
 import { getBlockingReviewSeverities } from './review-report.mjs';
 import { checkExternalCommits, readCommitFiles, readGitPosition, readWorktreeSnapshot, scanCommitScope, scanOutOfScopeChanges } from './git-watch.mjs';
-import { EXECUTABLE_NOT_FOUND, writeRunResult } from './adapters/base.mjs';
+import { EXECUTABLE_NOT_FOUND, infraErrorLabel, writeRunResult } from './adapters/base.mjs';
 import { buildQuestion, dispatchStillRunning, NEXT_COMMANDS } from './shell-api.mjs';
 import { checkDependencies, explainBlock, selectActivePack } from './schedule.mjs';
 
@@ -196,7 +196,7 @@ export function startOrAdvanceActivePack(ctx, packId = null) {
       pack.status = 'PAUSED_FOR_HUMAN';
       pack.gate = createGate(
         ALLOWED_GATE_REASONS.BLAST_RADIUS_SPLIT,
-        `Pack ${activeId} has estimated_files=${br.estimated_files} (threshold ${getBudgets(config).blastRadius.pauseSplitFiles}). Split into smaller packs or approve running directly on tier2.`,
+        `${activeId} 预计改动 ${br.estimated_files} 个文件，到了 ${getBudgets(config).blastRadius.pauseSplitFiles} 个的上限。请决定拆小，还是直接用二档执行。`,
         {
           recommended_action: 'split_or_approve_tier2',
           allowed_resume_actions: ['approve', 'abort']
@@ -222,7 +222,7 @@ export function startOrAdvanceActivePack(ctx, packId = null) {
       pack.status = 'PAUSED_FOR_HUMAN';
       pack.gate = createGate(
         ALLOWED_GATE_REASONS.AMBIGUITY,
-        `Pack ${activeId} has unresolved requirement questions before implementation.`,
+        `${activeId} 开工前还有没回答的需求问题。`,
         {
           questions: packDef.open_questions,
           recommended_action: 'answer_and_resume',
@@ -248,7 +248,7 @@ export function startOrAdvanceActivePack(ctx, packId = null) {
       pack.status = 'PAUSED_FOR_HUMAN';
       pack.gate = createGate(
         ALLOWED_GATE_REASONS.EXTERNAL_EFFECT,
-        `Pack ${activeId} declares external side effects requiring explicit authorization: ${packDef.external_effects.join(', ')}`,
+        `${activeId} 声明了需要你授权的外部操作：${packDef.external_effects.join('、')}`,
         {
           questions: packDef.external_effects,
           recommended_action: 'confirm_scope_and_resume',
@@ -340,8 +340,10 @@ export function buildNextDirective(ctx, pack, packDef) {
       action: 'REVIEW',
       ...packInfo,
       review_round: nextRound,
-      max_review_rounds: budgets.maxReviewRounds,
-      non_divergent_closure_only: nextRound >= 2 && budgets.round2NonDivergent,
+      tier: tierKey(pack.current_tier),
+      tier_review_round: getTierReviews(pack) + 1,
+      max_review_rounds: tierReviewLimit(pack, pack.current_tier, budgets),
+      non_divergent_closure_only: isClosureReview(pack, budgets),
       blocking_severities: [...budgets.blockingSeverities],
       injected_lessons: injectedLessons(),
       reviewer_instance: reviewerInstance,
@@ -418,6 +420,64 @@ export function getRepairRounds(pack) {
 function countRepairRound(pack) {
   // An approved extra repair can reset the tier budget without resetting the cumulative count.
   pack.repair_rounds = getRepairRounds(pack) + 1;
+}
+
+export function tierKey(tier) {
+  return tier === 'tier2' ? 'tier2' : 'tier1';
+}
+
+export const TIER_LABELS = { tier1: '一档', tier2: '二档' };
+
+// After the first review, later reviews (tier2's included) check only open and newly introduced issues.
+export function isClosureReview(pack, budgets) {
+  return budgets.round2NonDivergent && (pack.review_rounds ?? 0) >= 1;
+}
+
+// Reviews are budgeted per tier, so an escalated tier gets its own reviews. A package recorded
+// before 0.2.6 counted reviews per package: its reviews count against tier1, and tier2 starts at 0.
+export function getTierReviews(pack, tier = pack.current_tier) {
+  const key = tierKey(tier);
+  return pack[`${key}_reviews`] ?? (key === 'tier1' ? pack.review_rounds ?? 0 : 0);
+}
+
+// Review counts only go up; "再修一轮" raises this tier's limit instead.
+export function tierReviewLimit(pack, tier, budgets) {
+  return Math.max(budgets.maxReviewRounds, pack[`${tierKey(tier)}_review_limit`] ?? 0);
+}
+
+// "再修一轮" grants one more fix, verification and review on the current tier.
+function grantRepairRound(pack, budgets) {
+  const key = tierKey(pack.current_tier);
+  countRepairRound(pack);
+  pack[`${key}_repairs`] = Math.max(0, budgets[`${key}MaxRepairs`] - 1);
+  pack[`${key}_review_limit`] = Math.max(tierReviewLimit(pack, key, budgets), getTierReviews(pack, key) + 1);
+}
+
+// How a package got to commit: reviewed, released by the human, completed outside the loop, or review off.
+export function passedByLabel(passedBy) {
+  if (!passedBy) return '无记录';
+  if (passedBy.kind === 'review') {
+    const withdrawn = passedBy.withdrawn ? `，撤回 ${passedBy.withdrawn} 条审错的意见` : '';
+    return `审查通过（${TIER_LABELS[tierKey(passedBy.tier)]}第 ${passedBy.tier_round} 次${withdrawn}）`;
+  }
+  if (passedBy.kind === 'human') return `你拍板放行：${passedBy.decision || '没写原话'}`;
+  if (passedBy.kind === 'external') return `在 loop 外完成：${passedBy.note}`;
+  return '审查已关闭，只过了测试';
+}
+
+export function failureSourceLabel(source) {
+  if (source === 'VERIFY') return '测试';
+  if (source === 'IMPLEMENT') return '开发';
+  return String(source).startsWith('REVIEW') ? '审查' : source;
+}
+
+function pauseForHuman(ctx, pack, gate, event = {}) {
+  pack.status = 'PAUSED_FOR_HUMAN';
+  pack.gate = gate;
+  appendEvent(ctx.stateDir, ctx.config, {
+    type: 'gate_paused', pack_id: pack.id, gate_reason: gate.reason, summary: gate.summary, ...event
+  });
+  saveState(ctx.stateDir, ctx.state);
 }
 
 function recordFailureLesson(ctx, pack, input) {
@@ -505,22 +565,16 @@ export function applyRepairLadder(ctx, pack, source, reasonSummary) {
   }
 
   // Tier 2 exhausted -> hard brake to human
-  pack.status = 'PAUSED_FOR_HUMAN';
-  pack.gate = createGate(
+  const gate = createGate(
     ALLOWED_GATE_REASONS.BUDGET_EXCEEDED,
-    `Pack ${pack.id} exhausted repair budget (tier1=${pack.tier1_repairs}/${budgets.tier1MaxRepairs}, tier2=${pack.tier2_repairs}/${budgets.tier2MaxRepairs}). Last failure (${source}): ${reasonSummary}`,
+    `${pack.id} 的修复机会用完了（一档 ${pack.tier1_repairs}/${budgets.tier1MaxRepairs}，二档 ${pack.tier2_repairs}/${budgets.tier2MaxRepairs}）。最后一次没过（${failureSourceLabel(source)}）：${reasonSummary}`,
     {
-      recommended_action: 'inspect_and_decide',
+      recommended_action: 'repair',
       allowed_resume_actions: ['repair', 'commit', 'abort']
     }
   );
-  appendEvent(stateDir, config, {
-    type: 'gate_paused',
-    pack_id: pack.id,
-    gate_reason: ALLOWED_GATE_REASONS.BUDGET_EXCEEDED,
-    summary: pack.gate.summary
-  });
-  saveState(stateDir, stateFor(ctx));
+  gate.last_failure = { source, summary: reasonSummary };
+  pauseForHuman(ctx, pack, gate);
   return { outcome: 'paused_budget_exceeded', gate: pack.gate, question: buildQuestion(ctx, pack) };
 }
 
@@ -625,18 +679,20 @@ export function recordInfraFailure(ctx, pack, { instance, infraError, summary, c
   }
 
   const gateSummary = missingExecutable ? reason
-    : redactor.redactString(`Executor "${instance}" hit infrastructure failure (${infraError}): ${summary || ''}. Repair budget was NOT consumed.`);
-  pack.status = 'PAUSED_FOR_HUMAN';
-  pack.gate = createGate(ALLOWED_GATE_REASONS.INFRA_BLOCKED, gateSummary, {
-    recommended_action: 'fix_cli_or_switch_instance',
+    : redactor.redactString(`执行工具「${instance}」遇到环境问题（${infraErrorLabel(infraError)}），没有扣修复次数。`);
+  const gate = createGate(ALLOWED_GATE_REASONS.INFRA_BLOCKED, gateSummary, {
+    recommended_action: 'retry',
     allowed_resume_actions: ['retry', 'switch_instance', 'abort']
   });
-  if (missingExecutable) pack.gate.infra_error = infraError;
+  gate.error_class = infraError;
+  gate.instance = instance;
+  if (!missingExecutable) gate.tool_said = reason;
+  if (missingExecutable) gate.infra_error = infraError;
   if (stage === 'review') {
-    pack.gate.resume_status = 'REVIEW';
+    gate.resume_status = 'REVIEW';
     pack.review_instance = instance;
   }
-  saveState(stateDir, state);
+  pauseForHuman(ctx, pack, gate, { error_class: infraError });
   return { outcome: 'paused_infra_blocked', gate: pack.gate, question: buildQuestion(ctx, pack) };
 }
 
@@ -655,6 +711,7 @@ export function recordImplementOutcome(ctx, payload) {
   const runStatus = payload.infraError ? 'infra_error'
     : payload.blockedReason ? 'blocked' : (payload.passed ? 'completed' : 'failed');
   const { executor, selfRunId } = completeSelfRun(ctx, pack, 'implement', payload, runStatus, runInstance);
+  const wasRepair = getRepairRounds(pack) > 0;
   delete pack.continue_pending;
   if (pack.last_verify) delete pack.last_verify.repair_undo;
 
@@ -694,6 +751,9 @@ export function recordImplementOutcome(ctx, payload) {
       type: 'implement_blocked', pack_id: pack.id, run_id: runId,
       tier: runTier, instance: runInstance, ...executor, summary
     });
+    appendEvent(stateDir, config, {
+      type: 'gate_paused', pack_id: pack.id, gate_reason: ALLOWED_GATE_REASONS.EXECUTOR_BLOCKED, summary
+    });
     saveState(stateDir, state);
     return { outcome: 'paused_executor_blocked', gate: pack.gate, question: buildQuestion(ctx, pack) };
   }
@@ -706,6 +766,7 @@ export function recordImplementOutcome(ctx, payload) {
     appendEvent(stateDir, config, {
       type: 'implement_completed',
       pack_id: pack.id,
+      mode: wasRepair ? 'repair' : 'initial',
       tier: runTier,
       instance: runInstance,
       session_id: payload.sessionId || (canResume ? pack.last_session_id : null),
@@ -809,6 +870,7 @@ export function recordVerifyOutcome(ctx, payload) {
     source,
     summary: payload.summary || '',
     command: payload.command || null,
+    implement_run_id: pack.last_run_id ?? null,
     ...(source === 'cli' && {
       flaky: pack.last_verify.flaky,
       run_dirs: pack.last_verify.run_dirs,
@@ -841,35 +903,20 @@ export function recordVerifyOutcome(ctx, payload) {
   else delete pack.last_passed_baseline_failures;
   if (budgets.reviewMode === 'none') {
     pack.status = 'READY_TO_COMMIT';
+    pack.passed_by = { kind: 'no_review', implement_run_id: pack.last_run_id ?? null };
     saveState(stateDir, state);
     return { outcome: 'ready_to_commit', review_skipped: true };
   }
 
-  // If closing review rounds already hit the cap (e.g., final Tier2 repair after round-2 review),
-  // do NOT open a 3rd adversarial review; pause cleanly for quick human sign-off to commit.
-  if (pack.review_rounds >= budgets.maxReviewRounds) {
-    pack.status = 'PAUSED_FOR_HUMAN';
-    pack.gate = createGate(
-      ALLOWED_GATE_REASONS.REVIEW_CAP_REACHED,
-      `Pack ${pack.id} passed machine verification after final repair, and closing review cap (${pack.review_rounds}/${budgets.maxReviewRounds}) is already reached. Approve commit or request manual review.`,
-      {
-        recommended_action: 'commit',
-        allowed_resume_actions: ['commit', 'repair', 'abort']
-      }
-    );
-    appendEvent(stateDir, config, {
-      type: 'gate_paused',
-      pack_id: pack.id,
-      gate_reason: ALLOWED_GATE_REASONS.REVIEW_CAP_REACHED,
-      summary: pack.gate.summary
-    });
-    saveState(stateDir, state);
-    return { outcome: 'paused_review_cap_verified', gate: pack.gate, question: buildQuestion(ctx, pack) };
-  }
-
+  // Every version headed for a commit gets reviewed: the review cap is checked when a review fails.
   pack.status = 'REVIEW';
   saveState(stateDir, state);
-  return { outcome: 'ready_for_review', next_review_round: pack.review_rounds + 1 };
+  return {
+    outcome: 'ready_for_review',
+    next_review_round: pack.review_rounds + 1,
+    tier: tierKey(pack.current_tier),
+    next_tier_review_round: getTierReviews(pack) + 1
+  };
 }
 
 export function recordReviewOutcome(ctx, payload) {
@@ -893,6 +940,9 @@ export function recordReviewOutcome(ctx, payload) {
   const summary = redactor.redactString(payload.summary || '');
 
   delete pack.review_instance;
+  const tier = tierKey(pack.current_tier);
+  const tierRound = getTierReviews(pack, tier) + 1;
+  pack[`${tier}_reviews`] = tierRound;
   pack.review_rounds += 1;
   const findings = Array.isArray(payload.findings) ? payload.findings : [];
   const blocking = [];
@@ -921,8 +971,12 @@ export function recordReviewOutcome(ctx, payload) {
   const verdictNormalized = effectivePass ? 'PASS' : 'FAIL';
   const debtCount = recordReviewTechDebt(stateDir, config, pack.id, pack.review_rounds, nonBlocking, effectivePass);
 
+  const reviewRunId = payload.runId || selfRunId || null;
   pack.last_review = {
     round: pack.review_rounds,
+    tier,
+    tier_round: tierRound,
+    run_id: reviewRunId,
     reviewer: redactor.redactString(reviewer),
     reviewer_model: redactor.redactString(reviewerModel || null),
     verdict: verdictNormalized,
@@ -937,10 +991,13 @@ export function recordReviewOutcome(ctx, payload) {
     type: 'review_recorded',
     pack_id: pack.id,
     round: pack.review_rounds,
-    max_rounds: budgets.maxReviewRounds,
+    tier,
+    tier_round: tierRound,
+    max_rounds: tierReviewLimit(pack, tier, budgets),
     reviewer: pack.last_review.reviewer,
     reviewer_model: pack.last_review.reviewer_model,
-    run_id: payload.runId || selfRunId || null,
+    run_id: reviewRunId,
+    implement_run_id: pack.last_run_id ?? null,
     ...executor,
     verdict: verdictNormalized,
     blocking_count: blocking.length,
@@ -952,6 +1009,7 @@ export function recordReviewOutcome(ctx, payload) {
   if (effectivePass) {
     pack.pending_blocking_findings = [];
     pack.status = 'READY_TO_COMMIT';
+    pack.passed_by = { kind: 'review', tier, tier_round: tierRound, review_run_id: reviewRunId, implement_run_id: pack.last_run_id ?? null };
     saveState(stateDir, state);
     return {
       outcome: 'review_passed',
@@ -973,16 +1031,15 @@ export function recordReviewOutcome(ctx, payload) {
     });
   }
 
-  // Review round cap reached (2/2)!
-  if (pack.review_rounds >= budgets.maxReviewRounds) {
-    // Allow a remaining tier2 repair after tier1 without scheduling a third review.
-    if (pack.current_tier === 'tier1' && pack.tier2_repairs < budgets.tier2MaxRepairs) {
+  // This tier used its reviews: escalate to tier2, which brings its own reviews, or ask the human.
+  if (tierRound >= tierReviewLimit(pack, tier, budgets)) {
+    if (tier === 'tier1' && pack.tier2_repairs < budgets.tier2MaxRepairs) {
       const prev = pack.active_instance;
       const next = resolveTierInstance(config, 'tier2');
       pack.current_tier = 'tier2';
       pack.active_instance = next;
       pack.escalated = true;
-      pack.escalation_reason = `Review cap (${pack.review_rounds}/${budgets.maxReviewRounds}) hit on tier1 with ${blocking.length} blocking findings`;
+      pack.escalation_reason = `一档的 ${tierRound} 次审查都没过，还剩 ${blocking.length} 条挡住的问题`;
       countRepairRound(pack);
       pack.tier2_repairs += 1;
       invalidateSession(pack);
@@ -1000,23 +1057,16 @@ export function recordReviewOutcome(ctx, payload) {
       return { outcome: 'escalated_tier2_on_review_cap', blocking_count: blocking.length };
     }
 
-    pack.status = 'PAUSED_FOR_HUMAN';
-    pack.gate = createGate(
+    const gate = createGate(
       ALLOWED_GATE_REASONS.REVIEW_CAP_REACHED,
-      `Pack ${pack.id} hit closing review cap (${pack.review_rounds}/${budgets.maxReviewRounds}) on ${pack.current_tier} with ${blocking.length} blocking finding(s).`,
+      `${pack.id} ${TIER_LABELS[tier]}的 ${tierRound} 次审查都没过，还剩 ${blocking.length} 条挡住的问题。`,
       {
-        recommended_action: 'inspect_blocking_findings',
+        recommended_action: 'repair',
         allowed_resume_actions: ['repair', 'commit', 'abort']
       }
     );
-    appendEvent(stateDir, config, {
-      type: 'gate_paused',
-      pack_id: pack.id,
-      gate_reason: ALLOWED_GATE_REASONS.REVIEW_CAP_REACHED,
-      blocking_count: blocking.length,
-      summary: pack.gate.summary
-    });
-    saveState(stateDir, state);
+    gate.tier = tier;
+    pauseForHuman(ctx, pack, gate, { blocking_count: blocking.length });
     return { outcome: 'paused_review_cap_reached', blocking_count: blocking.length, gate: pack.gate, question: buildQuestion(ctx, pack) };
   }
 
@@ -1095,6 +1145,8 @@ export function recordCommitOutcome(ctx, payload) {
     pack_id: pack.id,
     tier: pack.current_tier,
     instance: pack.active_instance,
+    implement_run_id: pack.last_run_id ?? null,
+    passed_by: pack.passed_by ?? null,
     commit: pack.commit
   });
 
@@ -1131,6 +1183,7 @@ export function recordExternalCompletion(ctx, { packId, note }) {
   const at = new Date().toISOString();
   const redactor = buildRedactor(config?.redaction?.extra_patterns || []);
   pack.completed_externally = { note: redactor.redactString(reason), at };
+  pack.passed_by = { kind: 'external', note: pack.completed_externally.note };
   pack.status = 'COMMITTED';
   pack.completed_at = at;
   pack.commit = null;
@@ -1308,6 +1361,10 @@ export function resumeFromGate(ctx, { packId, action, decision, instance }) {
   if (act === 'commit') {
     pack.gate = null;
     pack.status = 'READY_TO_COMMIT';
+    pack.passed_by = {
+      kind: 'human', gate_reason: gateReason, decision: redactor.redactString(decision || ''),
+      implement_run_id: pack.last_run_id ?? null
+    };
     saveState(stateDir, state);
     return { outcome: 'ready_to_commit', pack_id: pack.id };
   }
@@ -1346,15 +1403,7 @@ export function resumeFromGate(ctx, { packId, action, decision, instance }) {
         added_scope: [...currentScope].filter((file) => !previousScope.has(file))
       };
     }
-    if (act === 'repair') {
-      // Explicit human authorization grants one extra repair round on current tier
-      countRepairRound(pack);
-      if (pack.current_tier === 'tier2') {
-        pack.tier2_repairs = Math.max(0, getBudgets(config).tier2MaxRepairs - 1);
-      } else {
-        pack.tier1_repairs = Math.max(0, getBudgets(config).tier1MaxRepairs - 1);
-      }
-    }
+    if (act === 'repair') grantRepairRound(pack, getBudgets(config));
     pack.status = 'IMPLEMENT';
     saveState(stateDir, state);
     return { outcome: 'resumed_implement', pack_id: pack.id, active_instance: pack.active_instance };

@@ -31,6 +31,7 @@ import {
   getBudgets,
   getPackDef,
   getRepairRounds,
+  getTierReviews,
   recordCommitOutcome,
   recordExternalCompletion,
   recordInfraFailure,
@@ -43,10 +44,10 @@ import {
   resumeFromGate,
   startOrAdvanceActivePack
 } from '../src/router.mjs';
-import { EXECUTABLE_NOT_FOUND } from '../src/adapters/base.mjs';
+import { describeToolFailure, EXECUTABLE_NOT_FOUND, SOFT_INFRA_ERRORS, TOOL_SILENT_EXIT } from '../src/adapters/base.mjs';
 import { getAdapter } from '../src/adapters/index.mjs';
 import { probeAllInstances, probeDispatchVersion } from '../src/probe.mjs';
-import { buildTaskPrompt, isScopeDirectory, parseCompletionNote, parseImplementBlockedReason, parseOutOfScopeItems, TASK_BRIEF_FORMAT, taskBriefWarnings } from '../src/task-builder.mjs';
+import { buildTaskPrompt, completionSections, isScopeDirectory, parseCompletionNote, parseImplementBlockedReason, parseOutOfScopeItems, TASK_BRIEF_FORMAT, taskBriefWarnings } from '../src/task-builder.mjs';
 import { addLesson, loadLessons, updateLesson } from '../src/lessons.mjs';
 import { generateEvidencePack } from '../src/evidence.mjs';
 import { buildProgressReport } from '../src/report.mjs';
@@ -62,6 +63,7 @@ import { acknowledgeManifest, answerQuestion, buildQuestion, buildShellStatus, d
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const PKG_ROOT = path.resolve(__dirname, '..');
+const PKG_VERSION = JSON.parse(fs.readFileSync(path.join(PKG_ROOT, 'package.json'), 'utf8')).version;
 
 function parseArgs(argv) {
   const positionals = [];
@@ -96,7 +98,7 @@ function outJson(obj) {
 }
 
 function printHelp() {
-  process.stdout.write(`grow-loop v0.2.4 — Harness-agnostic multi-package delivery loop
+  process.stdout.write(`grow-loop v${PKG_VERSION} — Harness-agnostic multi-package delivery loop
 
 Usage:
   grow-loop init      [--repo <dir>] [--state-dir <dir>] [--profile standard-test|live-smoke] [--manifest <file> | --handoff <file>] [--project <name>] [--no-gitignore] [--force]
@@ -301,6 +303,7 @@ function cmdStatus(flags) {
       instance: p.active_instance,
       repairs: `${p.tier1_repairs}/${p.tier2_repairs}`,
       reviews: p.review_rounds,
+      tier_reviews: `${getTierReviews(p, 'tier1')}/${getTierReviews(p, 'tier2')}`,
       infra_failures: p.infra_failures,
       inflight_run: redactor.redactValue(p.inflight_run ?? null),
       commit: p.commit?.sha?.slice(0, 9) || null,
@@ -605,6 +608,9 @@ function taskFingerprint(ctx, pack, stage) {
     tier1_repairs: pack.tier1_repairs,
     tier2_repairs: pack.tier2_repairs,
     review_rounds: pack.review_rounds,
+    tier1_reviews: pack.tier1_reviews,
+    tier2_reviews: pack.tier2_reviews,
+    review_limits: [pack.tier1_review_limit, pack.tier2_review_limit],
     current_tier: pack.current_tier,
     active_instance: pack.active_instance,
     last_verify: pack.last_verify,
@@ -823,16 +829,18 @@ async function cmdDispatch(flags) {
           transition = pendingGate;
         } else if (stage === 'implement' && result.status !== 'interrupted') {
           const markdown = readFinalReply(result.final_md);
-          const passed = result.status === 'completed';
-          const blockedReason = passed && result.exit_code === 0 && !result.infra_error && markdown !== null
+          const infraError = implementInfraError(result, markdown);
+          // A tool-reported error with a completion note is judged like any other run, by its exit code.
+          const passed = !infraError && (result.status === 'completed' || (result.status === 'infra_error' && result.exit_code === 0));
+          const blockedReason = passed && result.exit_code === 0 && markdown !== null
             ? parseImplementBlockedReason(markdown) : null;
-          const completionNote = passed && !blockedReason && !result.infra_error ? parseCompletionNote(markdown) : null;
+          const completionNote = passed && !blockedReason ? parseCompletionNote(markdown) : null;
           if (completionNote?.missing.length) warnings.push(completionWarning(completionNote));
           transition = recordImplementOutcome(ctx, {
-            packId, passed: passed && !blockedReason, blockedReason, completionNote, infraError: result.infra_error || null,
+            packId, passed: passed && !blockedReason, blockedReason, completionNote, infraError,
             sessionId: startedSessionId || result.session_id || resumeSessionId, runId, dispatch, executor,
-            summary: result.summary ?? (result.infra_error
-              ? `Adapter ${instanceId} hit ${result.infra_error}` : `Adapter ${instanceId} exited with code ${result.exit_code}`)
+            summary: result.summary ?? (infraError
+              ? toolFailureSummary(runDir, result, infraError) : `执行工具「${instanceId}」退出码 ${result.exit_code}`)
           });
           recordOutOfScopeReport(ctx, packId, runId, markdown, warnings);
         } else if (readOnly && result.infra_error === EXECUTABLE_NOT_FOUND) {
@@ -845,6 +853,13 @@ async function cmdDispatch(flags) {
             reviewRound, runId, executor, dispatch
           });
         }
+      } else {
+        // A newer dispatch, a commit or an abort superseded this run; keep a trace of the result.
+        appendEvent(ctx.stateDir, ctx.config, {
+          type: 'stale_result_dropped', pack_id: packId, run_id: runId, stage,
+          current_run_id: run?.run_id ?? null, pack_status: current?.status ?? null,
+          loop_status: ctx.state.loop_status, result_status: result.status
+        });
       }
     }
   } finally {
@@ -860,6 +875,32 @@ async function cmdDispatch(flags) {
 
   outJson({ run_id: runId, run_dir: runDir, result, transition, warnings, ...gitCheck,
     ...(transition?.question && { question: transition.question }) });
+}
+
+// The tool's environment problem counts only when it handed back no completion note or blocked section;
+// a failed run that handed back nothing at all is treated the same way.
+function implementInfraError(result, markdown) {
+  const handedBack = markdown !== null && (parseImplementBlockedReason(markdown) !== null
+    || parseCompletionNote(markdown).missing.length < Object.keys(completionSections).length);
+  if (SOFT_INFRA_ERRORS.has(result.infra_error)) return handedBack ? null : result.infra_error;
+  if (result.infra_error) return result.infra_error;
+  return result.status === 'failed' && !handedBack ? TOOL_SILENT_EXIT : null;
+}
+
+function readLogTail(file) {
+  try {
+    return fs.readFileSync(file, 'utf8').slice(-16384);
+  } catch {
+    return '';
+  }
+}
+
+function toolFailureSummary(runDir, result, infraError) {
+  const stdout = readLogTail(path.join(runDir, 'stdout.log'));
+  const stderr = readLogTail(path.join(runDir, 'stderr.log'));
+  if (infraError !== TOOL_SILENT_EXIT) return describeToolFailure(stdout, stderr, result.exit_code);
+  const tail = stderr.split(/\r?\n/).map((line) => line.trim()).filter(Boolean).slice(-3).join(' / ');
+  return `工具没交回任何说明，退出码 ${result.exit_code ?? '无'}${tail ? `；最后几行输出：${tail.slice(0, 600)}` : ''}`;
 }
 
 function completionWarning({ missing }) {

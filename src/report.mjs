@@ -2,7 +2,7 @@ import { getStatePaths, readEvents, readJsonSafe, readManifest } from './state.m
 import { buildRedactor } from './redact.mjs';
 import { checkDependencies, selectActivePack } from './schedule.mjs';
 import { buildShellStatus } from './shell-api.mjs';
-import { getPackDef, getRepairRounds } from './router.mjs';
+import { getPackDef, getRepairRounds, getTierReviews, passedByLabel } from './router.mjs';
 
 const PHASE_LABELS = {
   PENDING: '没开始',
@@ -60,6 +60,9 @@ export function buildProgressReport(ctx) {
     return packDef && !checkDependencies(state, packDef).satisfied;
   }).length;
 
+  const waits = (id) => events.filter(({ type, pack_id: packId }) => type === 'gate_paused' && packId === id).length;
+  const staleDrops = events.filter(({ type }) => type === 'stale_result_dropped').length;
+  const cell = (text) => show(text).replace(/\|/g, '\\|').replace(/\r?\n/g, ' ');
   const totalReworks = packs.reduce((total, pack) => total + getRepairRounds(pack), 0);
   const totalReviews = packs.reduce((total, pack) => total + (pack.review_rounds ?? 0), 0);
 
@@ -105,10 +108,11 @@ export function buildProgressReport(ctx) {
     `- 机器验证：${verifyLine}`,
     `- 完成说明缺段：${notes.length ? notes.join('、') : '无'}`,
     `- 待办 ${shell.pending.open_todos} 条，没修的技术债 ${techDebt} 条（本轮一起修 ${shell.pending.in_round_tech_debt} 条），教训草稿 ${shell.pending.lesson_drafts} 条`,
+    `- 丢弃的旧派单结果：${staleDrops ? `${staleDrops} 次（派单已被取代，结果没记）` : '无'}`,
     '',
-    '| 包 | 状态 | 返工 | 审查轮次 | 提交 |',
-    '|---|---|---|---|---|',
-    ...packs.map((pack) => `| ${show(pack.id)} | ${statusLabel(pack)} | ${getRepairRounds(pack)} | ${pack.review_rounds ?? 0} | ${pack.commit?.sha?.slice(0, 7) ?? '—'} |`),
+    '| 包 | 状态 | 返工 | 审查 | 等人 | 怎么过的 | 提交 |',
+    '|---|---|---|---|---|---|---|',
+    ...packs.map((pack) => `| ${show(pack.id)} | ${statusLabel(pack)} | ${getRepairRounds(pack)} | 一档审 ${getTierReviews(pack, 'tier1')} 次，二档审 ${getTierReviews(pack, 'tier2')} 次 | ${waits(pack.id)} 次 | ${pack.status === 'COMMITTED' ? cell(passedByLabel(pack.passed_by)) : '—'} | ${pack.commit?.sha?.slice(0, 7) ?? '—'} |`),
     '',
     '以上数字由 `grow-loop report` 从 state.json、events.jsonl、manifest.snapshot.json、lessons.json 和 tech-debt.json 算出。'
   ];

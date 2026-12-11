@@ -4,6 +4,7 @@ import { getStatePaths, readEvents, readJsonSafe } from './state.mjs';
 import { loadLessons } from './lessons.mjs';
 import { buildRedactor } from './redact.mjs';
 import { completionSections } from './task-builder.mjs';
+import { getTierReviews, passedByLabel, TIER_LABELS, tierKey } from './router.mjs';
 
 function esc(val) {
   return String(val ?? '无记录').replace(/\|/g, '\\|').replace(/\r?\n/g, ' ');
@@ -55,8 +56,8 @@ export function generateEvidencePack(ctx, outputPath) {
   lines.push('');
   lines.push('## 第一部分：人读层（一页总表）');
   lines.push('');
-  lines.push('| 包号 | 目标 | 最终执行者 | Commit | 文件数 / 增删行 | 返工轮次 (T1/T2) | 审查轮次 | 状态 |');
-  lines.push('|---|---|---|---|---|---|---|---|');
+  lines.push('| 包号 | 目标 | 最终执行者 | Commit | 文件数 / 增删行 | 返工轮次 (T1/T2) | 审查次数 (T1/T2) | 怎么过的 | 状态 |');
+  lines.push('|---|---|---|---|---|---|---|---|---|');
 
   for (const id of state.pack_order) {
     const p = state.packs[id];
@@ -70,8 +71,10 @@ export function generateEvidencePack(ctx, outputPath) {
     const diffStat = p.commit ? `${p.commit.files} files (\`+${p.commit.insertions}/-${p.commit.deletions}\`)` : '无记录';
     const repairs = `${p.tier1_repairs} / ${p.tier2_repairs}${p.escalated ? ' (已升级T2)' : ''}`;
     const completion = p.completed_externally ? ` · 在 loop 外完成（${esc(p.completed_externally.note)}）` : '';
+    const reviews = `${getTierReviews(p, 'tier1')} / ${getTierReviews(p, 'tier2')}`;
+    const passedBy = p.status === 'COMMITTED' ? esc(passedByLabel(p.passed_by)) : '还没提交';
     lines.push(
-      `| **${esc(p.id)}** | ${esc(p.title)} | ${esc(instance)} · ${esc(tool)} / ${esc(model)}${versionLabel} | ${sha} | ${diffStat} | ${repairs} | ${p.review_rounds} | **${esc(p.status)}**${completion} |`
+      `| **${esc(p.id)}** | ${esc(p.title)} | ${esc(instance)} · ${esc(tool)} / ${esc(model)}${versionLabel} | ${sha} | ${diffStat} | ${repairs} | ${reviews} | ${passedBy} | **${esc(p.status)}**${completion} |`
     );
   }
   lines.push('');
@@ -108,7 +111,7 @@ export function generateEvidencePack(ctx, outputPath) {
     lines.push('|---|---|---|---|---|---|---|---|');
     for (const e of reviewEvents) {
       lines.push(
-        `| ${esc(e.ts)} | ${esc(e.pack_id)} | ${e.round}/${e.max_rounds} | \`${esc(e.reviewer)}\` | **${esc(e.verdict)}** | ${e.blocking_count} | ${e.non_blocking_count} | ${esc(e.summary)} |`
+        `| ${esc(e.ts)} | ${esc(e.pack_id)} | ${e.tier ? `${TIER_LABELS[tierKey(e.tier)]} ${e.tier_round}/${e.max_rounds}` : `${e.round}/${e.max_rounds}`} | \`${esc(e.reviewer)}\` | **${esc(e.verdict)}** | ${e.blocking_count} | ${e.non_blocking_count} | ${esc(e.summary)} |`
       );
     }
   }
@@ -136,7 +139,7 @@ export function generateEvidencePack(ctx, outputPath) {
   lines.push('### 4. 派发、升级与基建故障免疫记录');
   lines.push('');
   const routingEvents = events.filter((e) =>
-    ['preflight_evaluated', 'escalated_to_tier2', 'infra_failure', 'infra_fallback'].includes(e.type)
+    ['preflight_evaluated', 'escalated_to_tier2', 'infra_failure', 'infra_fallback', 'stale_result_dropped'].includes(e.type)
   );
   if (!routingEvents.length) {
     lines.push('_无派发或升级事件记录。_');
@@ -149,7 +152,9 @@ export function generateEvidencePack(ctx, outputPath) {
           ? `initial_tier=${e.initial_tier}, instance=${e.active_instance}, files=${e.blast_radius?.estimated_files ?? 0}`
           : e.type === 'escalated_to_tier2'
             ? `${e.from_instance} → ${e.to_instance} (${e.reason})`
-            : `${e.error_class || e.trigger}: ${e.summary || `${e.from_instance} -> ${e.to_instance}`} (修复额度未扣减)`;
+            : e.type === 'stale_result_dropped'
+              ? `丢弃旧派单 ${e.run_id} 的结果（${e.stage}；当前派单 ${e.current_run_id ?? '无'}，包状态 ${e.pack_status ?? '无'}）`
+              : `${e.error_class || e.trigger}: ${e.summary || `${e.from_instance} -> ${e.to_instance}`} (修复额度未扣减)`;
       lines.push(`| ${esc(e.ts)} | \`${esc(e.type)}\` | ${esc(e.pack_id)} | ${esc(detail)} |`);
     }
   }

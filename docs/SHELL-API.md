@@ -44,7 +44,9 @@
 | `tier` | 字符串或 `null` | 当前档位 `tier1` 或 `tier2`。 |
 | `instance` | 字符串或 `null` | 当前实施执行实例。 |
 | `tier1_repairs`、`tier2_repairs` | 整数 | 两档分别已用了几次修复机会。 |
-| `review_rounds` | 整数 | 已登记的审查轮次。 |
+| `review_rounds` | 整数 | 已登记的审查次数，两档合计。 |
+| `tier1_reviews`、`tier2_reviews` | 整数 | 两档分别审了几次。审查次数按档算，每档各有 `review.max_rounds` 次。0.2.6 之前登记的包，以前的审查都算在一档。 |
+| `passed_by` | 对象或 `null` | 这一包是怎么走到提交的。`kind` 取 `review`（审查通过，带 `tier`、`tier_round`、`review_run_id`）、`human`（人在关口放行，带 `gate_reason`、`decision` 原话）、`external`（在 loop 外完成，带 `note`）或 `no_review`（审查已关闭）。都带开发派单号 `implement_run_id`（`external` 除外）。还没走到提交时为 `null`。 |
 | `needs` | 字符串数组 | 还没开工的包在 `manifest.json` 里缺的字段，可含 `goal`、`scope_files`、`acceptance_criteria`，导入的包还可含 `risk`、`tags`。齐全或已经开工时为 `[]`。 |
 | `inflight_run` | 对象或 `null` | 已登记且尚未清掉的派发，`stage` 是 `implement` 或 `review`，`started_at` 是 ISO 8601 时间。旧记录缺少 `stage` 或 `started_at` 时，对应字段为 `null`。当前是否在等待外部执行器由 `now.waiting_for` 表示。 |
 | `commit` | 字符串或 `null` | 登记时保存的提交号，保留完整值。 |
@@ -70,7 +72,8 @@
 | --- | --- | --- |
 | `id` | 字符串 | 不透明的停点标识。同一工作区同一停点反复读取时保持稳定。 |
 | `kind` | 字符串 | 下表中的停点类型。 |
-| `title`、`body` | 字符串 | 中文标题和正文。正文可能含换行，以及原清单里的问题或 Git 文件名等原始内容。 |
+| `title`、`body` | 字符串 | 中文标题和正文。正文固定分三段：`为什么停：`、`现在什么情况：`、`怎么选：`（没有选项时是 `下一步：`），有选项时最后一行是 `建议：`。正文可能含换行，以及原清单里的问题、工具原话或 Git 文件名等原始内容。总控原样贴给人，不要自己概括。 |
+| `recommended` | 字符串或 `null` | 建议选的选项 `id`。要看情况才能定时为 `null`，理由仍写在正文的建议里。 |
 | `options` | 数组 | 可提交的选项。每项含字符串 `id`、中文字符串 `label`、布尔值 `needs_text` 和中文字符串或 `null` 的 `text_hint`。 |
 | `answer_command` | 字符串或 `null` | 回填命令模板，自带本问题 `id`。需要在清单中处理时为 `null`。 |
 
@@ -83,9 +86,9 @@
 | `AMBIGUITY` | 正文列出需回答的问题。`approve` 按回答开工（必填），`abort` 终止流程。 |
 | `EXTERNAL_EFFECT` | 正文列出有外部影响的操作。`approve` 授权列出的操作并继续，`abort` 终止。 |
 | `BLAST_RADIUS_SPLIT` | `approve` 允许整包按高档执行，`abort` 终止，以便重新拆包。 |
-| `BUDGET_EXCEEDED` | `repair` 给当前档一次额外修复机会，`commit` 允许进入本地提交阶段，`abort` 终止。 |
-| `REVIEW_CAP_REACHED` | `repair` 给当前档一次额外修复机会，`commit` 允许进入本地提交阶段，`abort` 终止。 |
-| `INFRA_BLOCKED` | `retry` 用当前实例重试，`switch_instance:<标识>` 选择一个已配置的其他实例并重新执行，`abort` 终止。每个实例各有一个选项。 |
+| `BUDGET_EXCEEDED` | 正文给出两档各修了几次，和最后一次没过的原话（测试命令和前几行报错，或审查挡住的问题）。`repair` 再修一轮：当前档再修一次，修完自动测试、自动送审；`commit` 允许进入本地提交阶段，提交记录写明是人拍板放行；`abort` 终止。 |
+| `REVIEW_CAP_REACHED` | 正文给出两档各审了几次、最后一版有没有审过、挡住的问题和位置。`repair` 再修一轮，修、测、审各一次，审查只看还没解决的问题和新带进来的问题；`commit` 允许进入本地提交阶段，提交记录写明是人拍板放行；`abort` 终止。 |
+| `INFRA_BLOCKED` | 正文给出两档各修了几次和工具原话；环境问题不扣修复次数。`retry` 用当前实例重试，`switch_instance:<标识>` 选择一个已配置的其他实例并重新执行，`abort` 终止。每个实例各有一个选项。 |
 | `EXECUTOR_BLOCKED` | 正文显示执行者没做完的原因（固定两行：卡在哪、需要人做什么；没写第二行时正文会提示）。`continue` 在扩范围或补好条件后让执行者接着写（原话必填，不扣修复次数），`retry` 用当前实例从头重新执行，`approve` 确认代码已写完并接受现有改动进入验证，`switch_instance:<标识>` 换一个已配置的实例重新实现，`abort` 终止。 |
 | `EXTERNAL_COMMIT` | 正文列出外部提交及其文件、冲突文件。`approve` 以当前 Git HEAD 为基线并回到原阶段（必填），`abort` 终止。 |
 | `OUT_OF_SCOPE_CHANGE` | 正文用中文显示范围外文件的 Git 状态。`expand` 将列出的文件加入包范围（必填），`revert` 确认改动已撤掉，`ignore` 将非本包改动的当前内容记入开工快照（必填，登记提交时仍按范围外文件检查），`abort` 终止。越界复查通过后回到验证或准备提交阶段。 |

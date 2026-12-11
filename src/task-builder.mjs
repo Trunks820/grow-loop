@@ -3,7 +3,7 @@ import path from 'node:path';
 import { ensureDir, getStatePaths, readVerificationBaseline } from './state.mjs';
 import { formatLessonScope, inRoundTechDebt, selectLessonsForPack } from './lessons.mjs';
 import { buildRedactor } from './redact.mjs';
-import { getBudgets, getRepairRounds } from './router.mjs';
+import { getBudgets, getRepairRounds, getTierReviews, isClosureReview, tierKey, tierReviewLimit } from './router.mjs';
 import { getVerificationPlan } from './verify.mjs';
 import { namesCode, scanReferences } from './ref-scan.mjs';
 import { hasGlob, isScopeDirectory, repoRelativePath, scopeMatcher } from './scope-paths.mjs';
@@ -19,7 +19,7 @@ const briefFields = {
 const emptyReport = /^(?:无|没有|暂无)[。.!！]?$/;
 export const completionSections = { reason: '原因', solution: '怎么解决的', verification: '怎么验证的' };
 // Bump when the brief format changes, so a brief prepared by an older version is rebuilt.
-export const TASK_BRIEF_FORMAT = 2;
+export const TASK_BRIEF_FORMAT = 3;
 
 function textItems(value) {
   return Array.isArray(value) ? value.filter((item) => typeof item === 'string' && item.trim()) : [];
@@ -298,10 +298,10 @@ export function buildTaskPrompt(ctx, { pack, packDef, stage, runDir }) {
   const lines = [];
 
   if (stage === 'review') {
-    const nextRound = pack.review_rounds + 1;
-    const isRound2Closure = nextRound >= 2 && budgets.round2NonDivergent;
+    const tier = tierKey(pack.current_tier);
+    const isRound2Closure = isClosureReview(pack, budgets);
     const blocking = [...budgets.blockingSeverities].map((severity) => `\`${severity}\``).join(' or ');
-    lines.push(`# Closing Code Review (Round ${nextRound}/${budgets.maxReviewRounds}) · ${pack.id}: ${pack.title}`);
+    lines.push(`# Closing Code Review (${tier} Round ${getTierReviews(pack, tier) + 1}/${tierReviewLimit(pack, tier, budgets)}) · ${pack.id}: ${pack.title}`);
     lines.push('');
     lines.push('## Hard Constraints');
     lines.push('- **READ-ONLY MODE**: Do NOT edit any source files, do NOT commit/push/deploy, do NOT run destructive commands.');
@@ -331,7 +331,7 @@ export function buildTaskPrompt(ctx, { pack, packDef, stage, runDir }) {
     addArtifactDirectory(lines, stateDir, pack.id);
 
     addReviewFindings(lines, 'Prior Round Blocking Findings to Verify Closed', pack.pending_blocking_findings);
-    if (nextRound >= 2) {
+    if (pack.review_rounds >= 1) {
       addReviewFindings(lines, '顺手一起修（不阻断）', inRoundTechDebt(stateDir, pack.id),
         '只核对下列条目。仍未修好的按原 `title` 再报一次，已修好的省略。');
     }
