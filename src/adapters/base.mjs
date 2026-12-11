@@ -68,14 +68,14 @@ function toolStatusReports(stdoutText) {
  * Quote what the tool itself said about the failure, so a human sees its own words.
  */
 export function describeToolFailure(stdoutText, stderrText, exitCode) {
-  const report = [...toolStatusReports(stdoutText), ...toolStatusReports(stderrText)].at(-1);
-  if (report) {
-    return [report.status && `status: ${report.status}`, report.errors.length && `provider_errors: ${report.errors.join(', ')}`, ...report.details]
-      .filter(Boolean).join('；');
+  const reports = [...toolStatusReports(stdoutText), ...toolStatusReports(stderrText)];
+  // The status line that says the most, and any permission error line even when a stack trace follows it.
+  const report = reports.findLast((entry) => entry.details.length || entry.errors.length) ?? reports.at(-1);
+  const permission = String(stderrText || '').split(/\r?\n/).map((line) => line.trim()).filter((line) => PERMISSION_ERROR_RE.test(line)).slice(0, 3);
+  if (report || permission.length) {
+    const status = report ? [report.status && `status: ${report.status}`, report.errors.length && `provider_errors: ${report.errors.join(', ')}`, ...report.details] : [];
+    return [...status, ...permission].filter(Boolean).join('；').slice(0, 600);
   }
-  // A permission error is quoted even when a stack trace follows it.
-  const permission = String(stderrText || '').split(/\r?\n/).map((line) => line.trim()).filter((line) => PERMISSION_ERROR_RE.test(line));
-  if (permission.length) return permission.slice(0, 3).join(' / ').slice(0, 600);
   const lines = `${extractCliErrorText(stdoutText)}\n${stderrText || ''}`.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
   if (lines.length) return lines.slice(-3).join(' / ').slice(0, 600);
   return `工具没交回任何说明，退出码 ${exitCode ?? '无'}`;
@@ -84,8 +84,24 @@ export function describeToolFailure(stdoutText, stderrText, exitCode) {
 // The tool reported a problem itself: a structured error event or status line on either stream, or a
 // permission error on stderr. Callers use it only when the run handed back no completion note.
 export function reportsToolProblem(stdoutText, stderrText) {
-  return Boolean(extractJsonCliErrorEvents(stdoutText)) || toolStatusReports(stdoutText).length > 0
+  return hasCliFailureEvent(stdoutText) || toolStatusReports(stdoutText).length > 0
     || toolStatusReports(stderrText).length > 0 || PERMISSION_ERROR_RE.test(String(stderrText || ''));
+}
+
+// Events a coding CLI prints about its own run failing, such as Codex error or turn.failed and a Claude
+// error result. Test reporter events such as test:fail are not the tool's.
+function hasCliFailureEvent(stdoutText) {
+  return String(stdoutText || '').split(/\r?\n/).some((line) => {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith('{')) return false;
+    try {
+      const obj = JSON.parse(trimmed);
+      return obj?.type === 'error' || obj?.type === 'turn.failed' || obj?.is_error === true
+        || (typeof obj?.subtype === 'string' && obj.subtype.startsWith('error'));
+    } catch {
+      return false;
+    }
+  });
 }
 
 export function classifyInfraError(exitCode, stdoutText, stderrText, timedOut) {
@@ -108,7 +124,7 @@ export function classifyInfraError(exitCode, stdoutText, stderrText, timedOut) {
   if (exitCode !== 0 && CLI_CRASH_RE.test(combined)) {
     return 'INFRA_CLI_CRASH';
   }
-  if (toolStatusReports(stdoutText).length || PERMISSION_ERROR_RE.test(combined)) {
+  if (toolStatusReports(stdoutText).length || toolStatusReports(stderrText).length || PERMISSION_ERROR_RE.test(combined)) {
     return TOOL_REPORTED_ERROR;
   }
   return null;

@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { closeSync, lstatSync, openSync, readFileSync, readSync, readlinkSync, rmSync } from 'node:fs';
+import { closeSync, copyFileSync, existsSync, lstatSync, openSync, readFileSync, readSync, readlinkSync, rmSync } from 'node:fs';
 import path from 'node:path';
 import { ALLOWED_GATE_REASONS, createGate } from './gate.mjs';
 import { buildRedactor } from './redact.mjs';
@@ -36,10 +36,12 @@ function gitWithIndex(cwd, args, indexFile) {
  * real index and the worktree stay untouched. Line endings and filters apply exactly as in a commit.
  */
 export function snapshotReviewedTree(repoDir, scratchDir) {
-  if (!git(repoDir, ['rev-parse', '--verify', 'HEAD'])) return null;
+  const realIndex = git(repoDir, ['rev-parse', '--path-format=absolute', '--git-path', 'index'])?.trim();
+  if (!realIndex) return null;
   const indexFile = path.join(scratchDir, `review-index-${process.pid}-${Date.now()}`);
   try {
-    if (gitWithIndex(repoDir, ['read-tree', 'HEAD'], indexFile) === null) return null;
+    // Starting from the real index keeps files staged on purpose, even ignored ones; a new repository has none.
+    if (existsSync(realIndex)) copyFileSync(realIndex, indexFile);
     if (gitWithIndex(repoDir, ['add', '-A', '--', '.'], indexFile) === null) return null;
     return gitWithIndex(repoDir, ['write-tree'], indexFile)?.trim() || null;
   } finally {
