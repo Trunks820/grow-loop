@@ -177,6 +177,7 @@ function useFixtureReviewer(cfg) {
 }
 
 const REVIEW_REPORTS = fs.mkdtempSync(path.join(os.tmpdir(), 'grow-loop-reports-'));
+process.on('exit', () => fs.rmSync(REVIEW_REPORTS, { recursive: true, force: true }));
 let reviewReportCount = 0;
 
 // Record a review the supported way: a report from a qualifying reviewer with a result for AC1.
@@ -6066,6 +6067,68 @@ test('the acceptance table does not pair new evidence with an older review', () 
     cli('evidence');
     const section = fs.readFileSync(ctx.paths.evidenceMdPath, 'utf8').split('### 8. 验收对照表')[1];
     assert.match(section, /\| AC1 · 运行 npm test，最后一行是 ok \| 执行者交、审查员核对 \| 没写 \| 这一版还没审 \| {2}\|/);
+  } finally {
+    fs.rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
+test('a reviewer entry without a kind is the coordinator, a repeated ID is renumbered, and undo data is redacted', () => {
+  assert.deepEqual(packAcceptance({ acceptance_criteria: ['AC1 · 标题', 'AC1 · 导航', '回执'] }).map(({ id }) => id), ['AC1', 'AC2', 'AC3']);
+  const { repoDir, ctx } = setupCtx([{ id: 'W' }], { redaction: { extra_patterns: ['example-password-value'] } });
+  const cli = (...args) => runCli(args, repoDir);
+  try {
+    ctx.config.executors.kindless = { model: 'm' };
+    writeJsonAtomic(ctx.paths.configPath, ctx.config);
+    cli('next');
+    cli('record', 'implement', '--passed');
+    cli('record', 'verify', '--passed', '--allow-self-report');
+    assert.match(JSON.parse(runCliFailure(reviewArgs('pass', [], 'kindless'), repoDir).stdout).errors.join('\n'), /审查员不能是总控自己（「kindless」）/);
+    cli(...reviewArgs('fail', [{ severity: 'HIGH', title: 'real' }, { severity: 'MEDIUM', title: 'tidy', detail: 'password=example-password-value' }]));
+    assert.ok(!fs.readFileSync(ctx.paths.statePath, 'utf8').includes('example-password-value'));
+  } finally {
+    fs.rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
+test('switching to a qualifying reviewer still reviews after review.mode is set to none', () => {
+  const { repoDir, ctx } = setupCtx([{ id: 'W' }], { routing: { tier1: 'tier1-cli', tier2: 'tier2-cli', reviewer: 'self' } });
+  const cli = (...args) => runCli(args, repoDir);
+  try {
+    cli('next');
+    cli('record', 'implement', '--passed');
+    cli('record', 'verify', '--passed', '--allow-self-report');
+    cli('next');
+    ctx.config.review.mode = 'none';
+    writeJsonAtomic(ctx.paths.configPath, ctx.config);
+    assert.equal(cli('resume', '--action', 'switch_instance', '--instance', 'reviewer-cli', '--decision', '换审查员').outcome, 'switched_instance');
+    assert.equal(readJsonSafe(ctx.paths.statePath).packs.W.status, 'REVIEW');
+  } finally {
+    fs.rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
+test('withdrawal handles paths with spaces and files that were present but untracked at the start', () => {
+  const { repoDir, ctx } = setupCtx([{ id: 'W', scope_files: ['src/app file.txt', 'src/draft.txt'] }]);
+  const cli = (...args) => runCli(args, repoDir);
+  const quote = path.join(REVIEW_REPORTS, 'space-quote.txt');
+  try {
+    fixtureGit(repoDir, 'init');
+    fs.mkdirSync(path.join(repoDir, 'src'));
+    fs.writeFileSync(path.join(repoDir, 'src/app file.txt'), 'v1\n');
+    fixtureCommit(repoDir, 'init', 'src/app file.txt');
+    fs.writeFileSync(path.join(repoDir, 'src/draft.txt'), 'untracked before the start\n');
+    cli('next');
+    fs.appendFileSync(path.join(repoDir, 'src/app file.txt'), 'handles retries\n');
+    fs.rmSync(path.join(repoDir, 'src/draft.txt'));
+    cli('record', 'implement', '--passed');
+    cli('record', 'verify', '--passed', '--allow-self-report');
+    cli(...reviewArgs('fail', [
+      { severity: 'HIGH', title: 'draft still needed', locator: 'src/draft.txt' },
+      { severity: 'HIGH', title: 'no retries', locator: 'src/app file.txt' }
+    ]));
+    assert.match(runCliFailure(['review', 'withdraw', '--finding', '1', '--missing-locator', '--reason', 'x'], repoDir).stderr, /开工时还在，是本包删掉的/);
+    fs.writeFileSync(quote, 'handles retries\n');
+    assert.equal(cli('review', 'withdraw', '--finding', '2', '--diff-quote', quote, '--reason', '已经处理重试').remaining, 1);
   } finally {
     fs.rmSync(repoDir, { recursive: true, force: true });
   }

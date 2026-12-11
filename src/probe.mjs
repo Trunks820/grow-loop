@@ -54,7 +54,7 @@ export async function probeAllInstances(ctx, options = {}) {
   // The configured reviewer is checked the way a review dispatch checks it, before any package runs.
   const reviewer = config?.routing?.reviewer || config?.routing?.tier2 || config?.routing?.tier1 || 'self';
   const reviewerCfg = executors[reviewer];
-  const reviewerWarning = reviewer === 'self' || String(reviewerCfg?.kind ?? '').toLowerCase() === 'self'
+  const reviewerWarning = reviewer === 'self' || (reviewerCfg && String(reviewerCfg.kind ?? 'self').toLowerCase() === 'self')
     ? `审查员「${reviewer}」是总控自己，派审查时会停下：在 routing.reviewer 指定另一个执行实例。`
     : !reviewerCfg ? `审查员「${reviewer}」不在 executors 里。`
       : !reviewerCfg.model ? `审查员「${reviewer}」没登记模型：在 executors.${reviewer} 里写上 "model"。` : null;

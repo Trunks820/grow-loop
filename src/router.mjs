@@ -46,7 +46,8 @@ export function resolveTierInstance(config, tier, pack) {
 // config, so the record says who reviewed with what. Returns the problem in words, or null.
 export function reviewerProblem(ctx, pack, reviewer) {
   const cfg = ctx.config?.executors?.[reviewer];
-  if (reviewer === 'self' || String(cfg?.kind ?? '').toLowerCase() === 'self') return `审查员不能是总控自己（「${reviewer}」）。`;
+  // An entry without a kind runs on the self adapter, so it is the coordinator too.
+  if (reviewer === 'self' || (cfg && String(cfg.kind ?? 'self').toLowerCase() === 'self')) return `审查员不能是总控自己（「${reviewer}」）。`;
   if (pack && packImplementers(ctx, pack).has(reviewer)) return `审查员「${reviewer}」写过这个包的代码，不能审自己写的。`;
   if (!cfg) return `审查员「${reviewer}」不在配置的 executors 里。`;
   if (typeof cfg.model !== 'string' || !cfg.model.trim()) {
@@ -1099,7 +1100,8 @@ export function recordReviewOutcome(ctx, payload) {
   // What the failed review changes from here on, so withdrawing all its blocking findings can undo it.
   const undoFields = Object.fromEntries(verifyRepairFields.map((field) => [field, pack[field]]));
   pack.last_review.repair_undo = {
-    fields: { ...undoFields, repair_rounds: getRepairRounds(pack) }, lesson_ids: [], reviewed_tree: reviewedTree, non_blocking: nonBlocking
+    fields: { ...undoFields, repair_rounds: getRepairRounds(pack) }, lesson_ids: [], reviewed_tree: reviewedTree,
+    non_blocking: redactor.redactValue(nonBlocking)
   };
   for (const bf of blocking) {
     pack.last_review.repair_undo.lesson_ids.push(recordFailureLesson(ctx, pack, {
@@ -1211,7 +1213,9 @@ export function withdrawFinding(ctx, { packId, index, reason, missingLocator, qu
     if (relative !== null && fs.existsSync(path.join(state.repo_dir, relative))) {
       throw new Error(`这个文件存在，不能用这个理由撤：${redactor.redactString(relative)}`);
     }
-    if (relative !== null && pack.base_commit && existedAtCommit(state.repo_dir, pack.base_commit, relative)) {
+    const atStart = relative !== null && ((pack.base_commit && existedAtCommit(state.repo_dir, pack.base_commit, relative))
+      || Object.hasOwn(pack.start_worktree ?? {}, relative));
+    if (atStart) {
       throw new Error(`这个文件开工时还在，是本包删掉的，不能用这个理由撤：${redactor.redactString(relative)}`);
     }
     // A bare name could be a symbol, so only a path with a directory part counts as a missing file.
@@ -1550,7 +1554,7 @@ export function resumeFromGate(ctx, { packId, action, decision, instance }) {
   if (retryReview && (act === 'retry' || act === 'switch_instance')) {
     if (act === 'switch_instance') pack.review_instance = instance;
     else if (gateReason === ALLOWED_GATE_REASONS.REVIEWER_INVALID) delete pack.review_instance;
-    if (gateReason === ALLOWED_GATE_REASONS.REVIEWER_INVALID && getBudgets(config).reviewMode === 'none') {
+    if (act === 'retry' && gateReason === ALLOWED_GATE_REASONS.REVIEWER_INVALID && getBudgets(config).reviewMode === 'none') {
       // Review was switched off in the config: the package goes to commit, recorded as not reviewed.
       pack.gate = null;
       pack.status = 'READY_TO_COMMIT';

@@ -21,8 +21,13 @@ export function packAcceptance(packDef) {
   const criteria = (Array.isArray(packDef?.acceptance_criteria) ? packDef.acceptance_criteria : [])
     .filter((entry) => typeof entry === 'string' && entry.trim())
     .map((entry) => entry.match(/^(\S+?)\s+·\s+([\s\S]+)$/) ?? [null, null, entry]);
-  // A criterion without an ID gets the next number no other criterion uses.
+  // A criterion without an ID, or repeating an earlier one, gets the next number no other criterion uses.
   const used = new Set(criteria.map(([, id]) => id).filter(Boolean));
+  const seen = new Set();
+  for (const match of criteria) {
+    if (match[1] && seen.has(match[1])) match[1] = null;
+    else if (match[1]) seen.add(match[1]);
+  }
   let next = 1;
   const freeId = () => {
     while (used.has(`AC${next}`)) next += 1;

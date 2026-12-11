@@ -348,7 +348,8 @@ export function differencesFromReviewed(ctx, pack, packDef, sha, changedFiles) {
 export function readPackageAddedLines(ctx, pack, packDef) {
   const repoDir = ctx.state.repo_dir;
   if (!pack.base_commit) return null;
-  const diff = git(repoDir, ['-c', 'core.quotePath=false', 'diff', '-U0', '--no-color', '--no-ext-diff', pack.base_commit, '--']);
+  const diff = git(repoDir, ['-c', 'core.quotePath=false', '-c', 'diff.mnemonicPrefix=false', 'diff', '-U0', '--no-color', '--no-ext-diff',
+    '--src-prefix=a/', '--dst-prefix=b/', pack.base_commit, '--']);
   const untracked = git(repoDir, ['ls-files', '--others', '--exclude-standard', '-z']);
   if (diff === null || untracked === null) return null;
   const scope = scopeFiles(repoDir, packDef, pack);
@@ -360,7 +361,8 @@ export function readPackageAddedLines(ctx, pack, packDef) {
       file = null;
       inHunk = false;
     } else if (!inHunk && line.startsWith('+++ ')) {
-      const target = line.slice(4).replace(/^"(.*)"$/, '$1');
+      // Git ends the name of a path with spaces with a tab.
+      const target = line.slice(4).replace(/\t$/, '').replace(/^"(.*)"$/, '$1');
       file = target === '/dev/null' ? null : target.replace(/^b\//, '');
     } else if (line.startsWith('@@')) {
       inHunk = true;
