@@ -56,7 +56,9 @@ function toolStatusReports(stdoutText) {
     }
     const errors = Array.isArray(obj?.provider_errors) ? obj.provider_errors.filter((item) => typeof item === 'string') : [];
     if ((typeof obj?.status === 'string' && TOOL_STATUS_RE.test(obj.status)) || errors.length) {
-      reports.push({ status: typeof obj.status === 'string' ? obj.status : null, errors, exit_code: obj.exit_code ?? null });
+      const details = ['message', 'error', 'detail', 'reason'].filter((key) => typeof obj[key] === 'string' && obj[key].trim())
+        .map((key) => `${key}: ${obj[key].trim().slice(0, 300)}`);
+      reports.push({ status: typeof obj.status === 'string' ? obj.status : null, errors, details, exit_code: obj.exit_code ?? null });
     }
   }
   return reports;
@@ -68,12 +70,17 @@ function toolStatusReports(stdoutText) {
 export function describeToolFailure(stdoutText, stderrText, exitCode) {
   const report = toolStatusReports(stdoutText).at(-1);
   if (report) {
-    return [report.status && `status: ${report.status}`, report.errors.length && `provider_errors: ${report.errors.join(', ')}`]
+    return [report.status && `status: ${report.status}`, report.errors.length && `provider_errors: ${report.errors.join(', ')}`, ...report.details]
       .filter(Boolean).join('；');
   }
   const lines = `${extractCliErrorText(stdoutText)}\n${stderrText || ''}`.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
   if (lines.length) return lines.slice(-3).join(' / ').slice(0, 600);
   return `工具没交回任何说明，退出码 ${exitCode ?? '无'}`;
+}
+
+// A permission error the tool printed on stderr, even when it exited 0.
+export function reportsPermissionError(stderrText) {
+  return PERMISSION_ERROR_RE.test(String(stderrText || ''));
 }
 
 export function classifyInfraError(exitCode, stdoutText, stderrText, timedOut) {

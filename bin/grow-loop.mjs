@@ -44,7 +44,7 @@ import {
   resumeFromGate,
   startOrAdvanceActivePack
 } from '../src/router.mjs';
-import { describeToolFailure, EXECUTABLE_NOT_FOUND, SOFT_INFRA_ERRORS, TOOL_SILENT_EXIT } from '../src/adapters/base.mjs';
+import { describeToolFailure, EXECUTABLE_NOT_FOUND, reportsPermissionError, SOFT_INFRA_ERRORS, TOOL_REPORTED_ERROR, TOOL_SILENT_EXIT } from '../src/adapters/base.mjs';
 import { getAdapter } from '../src/adapters/index.mjs';
 import { probeAllInstances, probeDispatchVersion } from '../src/probe.mjs';
 import { buildTaskPrompt, completionSections, isScopeDirectory, parseCompletionNote, parseImplementBlockedReason, parseOutOfScopeItems, TASK_BRIEF_FORMAT, taskBriefWarnings } from '../src/task-builder.mjs';
@@ -829,7 +829,7 @@ async function cmdDispatch(flags) {
           transition = pendingGate;
         } else if (stage === 'implement' && result.status !== 'interrupted') {
           const markdown = readFinalReply(result.final_md);
-          const infraError = implementInfraError(result, markdown);
+          const infraError = implementInfraError(result, markdown, runDir);
           // A tool-reported error with a completion note is judged like any other run, by its exit code.
           const passed = !infraError && (result.status === 'completed' || (result.status === 'infra_error' && result.exit_code === 0));
           const blockedReason = passed && result.exit_code === 0 && markdown !== null
@@ -840,7 +840,7 @@ async function cmdDispatch(flags) {
             packId, passed: passed && !blockedReason, blockedReason, completionNote, infraError,
             sessionId: startedSessionId || result.session_id || resumeSessionId, runId, dispatch, executor,
             summary: result.summary ?? (infraError
-              ? toolFailureSummary(runDir, result, infraError) : `执行工具「${instanceId}」退出码 ${result.exit_code}`)
+              ? toolFailureSummary(runDir, result, infraError) : failedRunSummary(runDir, result, instanceId, markdown))
           });
           recordOutOfScopeReport(ctx, packId, runId, markdown, warnings);
         } else if (readOnly && result.infra_error === EXECUTABLE_NOT_FOUND) {
@@ -877,14 +877,28 @@ async function cmdDispatch(flags) {
     ...(transition?.question && { question: transition.question }) });
 }
 
-// The tool's environment problem counts only when it handed back no completion note or blocked section;
-// a failed run that handed back nothing at all is treated the same way.
-function implementInfraError(result, markdown) {
+// The tool's environment problem counts only when it handed back no completion note or blocked section.
+// A failed run that printed nothing at all, and a run whose tool printed a permission error on stderr,
+// are treated the same way.
+function implementInfraError(result, markdown, runDir) {
   const handedBack = markdown !== null && (parseImplementBlockedReason(markdown) !== null
     || parseCompletionNote(markdown).missing.length < Object.keys(completionSections).length);
   if (SOFT_INFRA_ERRORS.has(result.infra_error)) return handedBack ? null : result.infra_error;
-  if (result.infra_error) return result.infra_error;
-  return result.status === 'failed' && !handedBack ? TOOL_SILENT_EXIT : null;
+  if (result.infra_error || handedBack) return result.infra_error || null;
+  const stderr = readLogTail(path.join(runDir, 'stderr.log'));
+  if (result.status === 'failed' && !String(markdown ?? '').trim() && !stderr.trim()) return TOOL_SILENT_EXIT;
+  if (result.status === 'completed' && reportsPermissionError(stderr)) return TOOL_REPORTED_ERROR;
+  return null;
+}
+
+function lastLines(text, count = 3) {
+  return String(text ?? '').split(/\r?\n/).map((line) => line.trim()).filter(Boolean).slice(-count).join(' / ').slice(0, 600);
+}
+
+// A code failure keeps the last lines the tool printed, so the repair brief and the human see the error.
+function failedRunSummary(runDir, result, instanceId, markdown) {
+  const tail = lastLines(readLogTail(path.join(runDir, 'stderr.log'))) || lastLines(markdown);
+  return `执行工具「${instanceId}」退出码 ${result.exit_code}${tail ? `：${tail}` : ''}`;
 }
 
 function readLogTail(file) {
@@ -899,8 +913,7 @@ function toolFailureSummary(runDir, result, infraError) {
   const stdout = readLogTail(path.join(runDir, 'stdout.log'));
   const stderr = readLogTail(path.join(runDir, 'stderr.log'));
   if (infraError !== TOOL_SILENT_EXIT) return describeToolFailure(stdout, stderr, result.exit_code);
-  const tail = stderr.split(/\r?\n/).map((line) => line.trim()).filter(Boolean).slice(-3).join(' / ');
-  return `工具没交回任何说明，退出码 ${result.exit_code ?? '无'}${tail ? `；最后几行输出：${tail.slice(0, 600)}` : ''}`;
+  return `工具没交回任何说明，退出码 ${result.exit_code ?? '无'}`;
 }
 
 function completionWarning({ missing }) {

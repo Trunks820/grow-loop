@@ -207,6 +207,8 @@ export function createInitialPackState(packDef) {
     tier1_repairs: 0,
     tier2_repairs: 0,
     review_rounds: 0,
+    tier1_reviews: 0,
+    tier2_reviews: 0,
     infra_failures: 0,
     last_session_id: null,
     last_session_route: null,

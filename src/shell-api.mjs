@@ -83,7 +83,7 @@ const ACTIONS = {
   abort: ['先不做，终止整个流程', null, '整个流程停下，这个包和后面的包都不再往下做。'],
   repair: ['再修一轮（修、测、审各一次）', null, '当前档再修一次，修完自动测试，测过了自动送审；审查只看还没解决的问题和这次改动新带进来的问题。'],
   retry: ['用当前实例重新执行', null, '同一个执行工具从头再跑一次，不扣修复次数。'],
-  commit: ['允许进入本地提交阶段', null, '不再修，拿现在的改动去本地提交；提交记录写明是你拍板放行的，附上你的原话。']
+  commit: ['允许进入本地提交阶段', '请填写为什么放行，这句原话会写进提交记录。', '不再修，拿现在的改动去本地提交；提交记录写明是你拍板放行的，附上你的原话。']
 };
 
 const HANDOFF_FIELDS = {
@@ -156,6 +156,13 @@ function gitStatusLabel(status) {
 
 const repairCounts = (pack) => `一档已修复 ${pack.tier1_repairs ?? 0} 次，二档已修复 ${pack.tier2_repairs ?? 0} 次。`;
 
+// Whether the version a human may release has been tested and reviewed.
+function versionLine(source) {
+  if (source === 'VERIFY') return '当前这一版测试没过，也还没审过。';
+  if (source.startsWith('REVIEW')) return '当前这一版测试过了，审查没过。';
+  return '当前这一版开发没做完，没测也没审。';
+}
+
 function findingLines(findings) {
   return (findings ?? []).map(({ severity, title, summary, locator }) =>
     `[${severity ?? '无级别'}] ${title || summary || '没写标题'}${locator ? `（${locator}）` : ''}`);
@@ -191,7 +198,10 @@ function gateFacts(ctx, pack) {
       return { why: `预计改动 ${files} 个文件，到了 ${limit} 个的上限；改动太大容易反复返工。`, state: [`预计改动 ${files} 个文件。`] };
     }
     case 'BUDGET_EXCEEDED':
-      return { why: '一档和二档的修复机会都用完了，最后一次还是没过。', state: [repairCounts(pack), ...lastFailureLines(pack, gate)] };
+      return {
+        why: `${TIER_LABELS[tierKey(pack.current_tier)]}的修复机会用完了，最后一次还是没过。`,
+        state: [repairCounts(pack), versionLine(gate.last_failure?.source ?? ''), ...lastFailureLines(pack, gate)]
+      };
     case 'REVIEW_CAP_REACHED': {
       // A gate from 0.2.5 could pause after a verified repair that nobody reviewed.
       const tier = gate.tier ?? pack.current_tier;

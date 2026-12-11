@@ -46,7 +46,7 @@
 | `tier1_repairs`、`tier2_repairs` | 整数 | 两档分别已用了几次修复机会。 |
 | `review_rounds` | 整数 | 已登记的审查次数，两档合计。 |
 | `tier1_reviews`、`tier2_reviews` | 整数 | 两档分别审了几次。审查次数按档算，每档各有 `review.max_rounds` 次。0.2.6 之前登记的包，以前的审查都算在一档。 |
-| `passed_by` | 对象或 `null` | 这一包是怎么走到提交的。`kind` 取 `review`（审查通过，带 `tier`、`tier_round`、`review_run_id`）、`human`（人在关口放行，带 `gate_reason`、`decision` 原话）、`external`（在 loop 外完成，带 `note`）或 `no_review`（审查已关闭）。都带开发派单号 `implement_run_id`（`external` 除外）。还没走到提交时为 `null`。 |
+| `passed_by` | 对象或 `null` | 这一包是怎么走到提交的。`kind` 取 `review`（审查通过，带 `tier`、`tier_round`、`review_run_id`；提交的文件和审查时看到的不一样时，带 `changed_after_review` 文件列表）、`human`（人在关口放行，带 `gate_reason`、`decision` 原话）、`external`（在 loop 外完成，带 `note`）或 `no_review`（审查已关闭）。都带开发派单号 `implement_run_id`（`external` 除外）。还没走到提交时为 `null`。 |
 | `needs` | 字符串数组 | 还没开工的包在 `manifest.json` 里缺的字段，可含 `goal`、`scope_files`、`acceptance_criteria`，导入的包还可含 `risk`、`tags`。齐全或已经开工时为 `[]`。 |
 | `inflight_run` | 对象或 `null` | 已登记且尚未清掉的派发，`stage` 是 `implement` 或 `review`，`started_at` 是 ISO 8601 时间。旧记录缺少 `stage` 或 `started_at` 时，对应字段为 `null`。当前是否在等待外部执行器由 `now.waiting_for` 表示。 |
 | `commit` | 字符串或 `null` | 登记时保存的提交号，保留完整值。 |
@@ -86,8 +86,8 @@
 | `AMBIGUITY` | 正文列出需回答的问题。`approve` 按回答开工（必填），`abort` 终止流程。 |
 | `EXTERNAL_EFFECT` | 正文列出有外部影响的操作。`approve` 授权列出的操作并继续，`abort` 终止。 |
 | `BLAST_RADIUS_SPLIT` | `approve` 允许整包按高档执行，`abort` 终止，以便重新拆包。 |
-| `BUDGET_EXCEEDED` | 正文给出两档各修了几次，和最后一次没过的原话（测试命令和前几行报错，或审查挡住的问题）。`repair` 再修一轮：当前档再修一次，修完自动测试、自动送审；`commit` 允许进入本地提交阶段，提交记录写明是人拍板放行；`abort` 终止。 |
-| `REVIEW_CAP_REACHED` | 正文给出两档各审了几次、最后一版有没有审过、挡住的问题和位置。`repair` 再修一轮，修、测、审各一次，审查只看还没解决的问题和新带进来的问题；`commit` 允许进入本地提交阶段，提交记录写明是人拍板放行；`abort` 终止。 |
+| `BUDGET_EXCEEDED` | 正文给出两档各修了几次，和最后一次没过的原话（测试命令和前几行报错，或审查挡住的问题）。`repair` 再修一轮：当前档再修一次，修完自动测试、自动送审；`commit` 允许进入本地提交阶段（原话必填，写进提交记录）；`abort` 终止。再修一轮之后还不过，会回来问人，不再自动修。 |
+| `REVIEW_CAP_REACHED` | 正文给出两档各审了几次、最后一版有没有审过、挡住的问题和位置。`repair` 再修一轮，修、测、审各一次，审查只看还没解决的问题和新带进来的问题；`commit` 允许进入本地提交阶段（原话必填，写进提交记录）；`abort` 终止。 |
 | `INFRA_BLOCKED` | 正文给出两档各修了几次和工具原话；环境问题不扣修复次数。`retry` 用当前实例重试，`switch_instance:<标识>` 选择一个已配置的其他实例并重新执行，`abort` 终止。每个实例各有一个选项。 |
 | `EXECUTOR_BLOCKED` | 正文显示执行者没做完的原因（固定两行：卡在哪、需要人做什么；没写第二行时正文会提示）。`continue` 在扩范围或补好条件后让执行者接着写（原话必填，不扣修复次数），`retry` 用当前实例从头重新执行，`approve` 确认代码已写完并接受现有改动进入验证，`switch_instance:<标识>` 换一个已配置的实例重新实现，`abort` 终止。 |
 | `EXTERNAL_COMMIT` | 正文列出外部提交及其文件、冲突文件。`approve` 以当前 Git HEAD 为基线并回到原阶段（必填），`abort` 终止。 |

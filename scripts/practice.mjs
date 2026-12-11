@@ -215,8 +215,8 @@ function printStop(out, question) {
   if (question.options.length) {
     say('选项：');
     for (const { id, label, needs_text: needsText } of question.options) say(`  ${id}：${label}${needsText ? '（要写原话）' : ''}`);
-    say(`回答：node bin/grow-loop.mjs answer --question ${question.id} --option <选项> --text "<原话>" --repo ${out}`);
-    say(`然后：node scripts/practice.mjs continue --out ${out}`);
+    say(`回答：node bin/grow-loop.mjs answer --question ${question.id} --option <选项> --text "<原话>" --repo "${out}"`);
+    say(`然后：node scripts/practice.mjs continue --out "${out}"`);
   }
 }
 
@@ -240,7 +240,7 @@ function drive(out, { toEnd = false, honorStop = true } = {}) {
     }
     if (status.loop_status === 'COMPLETED' || status.loop_status === 'ABORTED') {
       say(status.loop_status === 'COMPLETED' ? '全部完成。' : '流程已终止。');
-      say(`看战报：node bin/grow-loop.mjs report --repo ${out}`);
+      say(`看战报：node bin/grow-loop.mjs report --repo "${out}"`);
       return;
     }
     const pack = status.packs.find(({ id }) => id === status.now.pack_id);
@@ -251,7 +251,7 @@ function drive(out, { toEnd = false, honorStop = true } = {}) {
       say(`领下一步：${next.json?.pack_id ?? ''} ${OUTCOMES[next.json?.action] ?? next.json?.action ?? next.stderr}`);
     } else if (phase === 'IMPLEMENT') {
       if (stopAt === 'repair' && pack.review_rounds > 0) {
-        say(`按剧本停在派修复之前。接着跑：node scripts/practice.mjs continue --out ${out}`);
+        say(`按剧本停在派修复之前。接着跑：node scripts/practice.mjs continue --out "${out}"`);
         return;
       }
       const result = cli(out, 'dispatch');
@@ -261,7 +261,7 @@ function drive(out, { toEnd = false, honorStop = true } = {}) {
       say(`跑测试：${describe(result)}`);
     } else if (phase === 'REVIEW') {
       if (stopAt === 'review') {
-        say(`按剧本停在派审查之前。看审查任务书：node bin/grow-loop.mjs dispatch --stage review --dry-run --repo ${out}`);
+        say(`按剧本停在派审查之前。看审查任务书：node bin/grow-loop.mjs dispatch --stage review --dry-run --repo "${out}"`);
         return;
       }
       const round = (pack.tier === 'tier2' ? pack.tier2_reviews : pack.tier1_reviews) + 1;
@@ -300,7 +300,7 @@ function eventLine(event) {
   const details = {
     implement_completed: () => `${event.mode === 'repair' ? '（修复）' : ''}${tier} 派单号 ${event.run_id ?? '无'}`,
     verify_recorded: () => `${event.passed ? '通过' : '没过'} 开发派单号 ${event.implement_run_id ?? '无'}`,
-    review_recorded: () => `${tier}第 ${event.tier_round ?? event.round} 次 ${event.verdict === 'PASS' ? '通过' : '没过'}，挡住 ${event.blocking_count} 条 审查员 ${event.reviewer}`,
+    review_recorded: () => `${tier}第 ${event.tier_round ?? event.round} 次 ${event.verdict === 'PASS' ? '通过' : '没过'}，挡住 ${event.blocking_count} 条 审查员 ${event.reviewer} 开发派单号 ${event.implement_run_id ?? '无'}`,
     pack_committed: () => `${event.commit?.sha?.slice(0, 7) ?? ''} 开发派单号 ${event.implement_run_id ?? '无'}`,
     gate_paused: () => `${event.gate_reason}：${event.summary ?? ''}`,
     gate_resumed: () => `你选了${ACTION_WORDS[event.action] ?? event.action}${event.decision ? `：${event.decision}` : ''}`,
@@ -344,7 +344,7 @@ function main() {
   if (!Object.hasOwn(SCENARIOS, command)) throw new Error(`没有这个关卡：${command}。运行 node scripts/practice.mjs list 看全部关卡。`);
   setup(command, out);
   if (flags.run) drive(out, { toEnd: Boolean(flags['to-end']) });
-  else say(`往下跑：node scripts/practice.mjs continue --out ${out}`);
+  else say(`往下跑：node scripts/practice.mjs continue --out "${out}"`);
 }
 
 try {

@@ -3412,7 +3412,7 @@ test('review severity floor overrides fail on MEDIUM/LOW only, and 2-round revie
     // "再修一轮" brings one more fix, verification and review.
     resumeFromGate(c.ctx, { action: 'repair', decision: 'Allow a final repair' });
     const extra = c.ctx.state.packs.W01;
-    assert.deepEqual([extra.tier2_repairs, extra.tier2_reviews, extra.tier2_review_limit], [1, 2, 3]);
+    assert.deepEqual([extra.tier2_repairs, extra.tier2_reviews, extra.tier2_review_limit], [2, 2, 3]);
     recordImplementOutcome(c.ctx, { passed: true });
     assert.equal(recordVerifyOutcome(c.ctx, { passed: true }).outcome, 'ready_for_review');
     const r3 = recordReviewOutcome(c.ctx, { verdict: 'fail', findings: [{ severity: 'HIGH', title: 'Still broken after the extra round' }] });
@@ -3420,7 +3420,7 @@ test('review severity floor overrides fail on MEDIUM/LOW only, and 2-round revie
     resumeFromGate(c.ctx, { action: 'commit', decision: 'Final repair verified' });
     assert.equal(c.ctx.state.packs.W01.passed_by.kind, 'human');
     recordCommitOutcome(c.ctx, { sha: '222222222222' });
-    assert.equal(c.ctx.state.packs.W01.tier2_repairs, 1);
+    assert.equal(c.ctx.state.packs.W01.tier2_repairs, 2);
     assert.deepEqual(readJsonSafe(c.ctx.paths.lessonsJsonPath).items.map(({ repair_rounds }) => repair_rounds), [2, 2, 2]);
   } finally {
     fs.rmSync(c.repoDir, { recursive: true, force: true });
@@ -3733,8 +3733,9 @@ test('initial, repair and review briefs keep verbatim decisions after an audited
     cli('record', 'review', '--verdict', 'fail', '--summary', '需要补验一个边界');
     cli('record', 'implement', '--passed');
     cli('record', 'verify', '--passed', '--allow-self-report');
+    // The granted repair used up tier1's repairs, so the failed review escalated to tier2's own reviews.
     const r2 = task();
-    assert.match(r2, /Round 2\/2/);
+    assert.match(r2, /tier2 Round 1\/2/);
     assert.match(r2, /ROUND 2 NON-DIVERGENT CLOSURE RULE.*Verify ONLY/);
     assert.match(r2, /## Prior Round Blocking Findings to Verify Closed/);
     for (const content of [initial, repair, r1, r2]) {
@@ -5233,6 +5234,14 @@ test('停下的问题三段齐全、没有整句英文', async (t) => {
       assert.match(result.question.body, /最后一次没过的是测试：npm test，退出码 1\n {2}AssertionError/);
       return { setup, result };
     },
+    BUDGET_EXCEEDED_IMPLEMENT: () => {
+      const setup = setupCtx([{ id: 'W' }]);
+      startOrAdvanceActivePack(setup.ctx);
+      let result;
+      for (let attempt = 0; attempt < 5; attempt++) result = recordImplementOutcome(setup.ctx, { passed: false });
+      assert.match(result.question.body, /最后一次没过：开发失败（执行者没写原因）/);
+      return { setup, result, kind: 'BUDGET_EXCEEDED' };
+    },
     REVIEW_CAP_REACHED: () => {
       const setup = setupCtx([{ id: 'W', risk: 'high' }]);
       startOrAdvanceActivePack(setup.ctx);
@@ -5272,12 +5281,12 @@ test('停下的问题三段齐全、没有整句英文', async (t) => {
   };
   for (const [kind, build] of Object.entries(cases)) {
     await t.test(`停下的问题三段齐全：${kind}`, () => {
-      const { setup, result, pack } = build();
+      const { setup, result, pack, kind: expectedKind = kind } = build();
       try {
         const target = pack ?? setup.ctx.state.packs.W;
         const question = buildQuestion(setup.ctx, target);
         if (result?.question) assert.deepEqual(question, result.question);
-        assert.equal(question.kind, kind);
+        assert.equal(question.kind, expectedKind);
         assertThreePartStop(question);
       } finally {
         fs.rmSync(setup.repoDir, { recursive: true, force: true });
@@ -5428,5 +5437,115 @@ test('practice scenarios for batch 1 stop or commit where VERIFY.md says', () =>
     }
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('再修一轮 gives exactly one fix, test and review, then comes back to the human', () => {
+  const { repoDir, ctx } = setupCtx([{ id: 'W', risk: 'high' }]);
+  try {
+    startOrAdvanceActivePack(ctx);
+    for (let round = 0; round < 2; round++) {
+      recordImplementOutcome(ctx, { passed: true });
+      recordVerifyOutcome(ctx, { passed: true });
+      recordReviewOutcome(ctx, { verdict: 'fail', findings: [{ severity: 'HIGH', title: '还没修好', locator: 'src/a.mjs' }] });
+    }
+    assert.equal(ctx.state.packs.W.gate.reason, ALLOWED_GATE_REASONS.REVIEW_CAP_REACHED);
+    // Started on tier2, so tier1 shows no reviews.
+    assert.match(buildQuestion(ctx, ctx.state.packs.W).body, /一档审了 0 次，二档审了 2 次。/);
+    resumeFromGate(ctx, { action: 'repair', decision: '再修一轮' });
+    recordImplementOutcome(ctx, { passed: true });
+    const failed = recordVerifyOutcome(ctx, { passed: false, summary: '「npm test」退出码 1' });
+    assert.equal(failed.outcome, 'paused_budget_exceeded');
+    assert.match(failed.question.body, /为什么停：二档的修复机会用完了，最后一次还是没过。/);
+    assert.match(failed.question.body, /当前这一版测试没过，也还没审过。/);
+    assert.throws(() => resumeFromGate(ctx, { action: 'commit', decision: '  ' }), /允许提交需要填写非空的 --decision 原话/);
+    assert.equal(failed.question.options.find(({ id }) => id === 'commit').needs_text, true);
+  } finally {
+    fs.rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
+test('a failed implement run without a note counts against the code unless it printed nothing', () => {
+  const { repoDir, ctx } = setupCtx([{ id: 'W', scope_files: ['app.txt'] }], { verification: { commands: [] } });
+  const mock = path.join(repoDir, 'mock-agent.cjs');
+  const modeFile = path.join(repoDir, 'mode.txt');
+  try {
+    fs.writeFileSync(mock, [
+      "const fs = require('node:fs');",
+      "if (process.argv.includes('--version')) { console.log('mock 1.0'); process.exit(0); }",
+      `const mode = fs.readFileSync(${JSON.stringify(modeFile)}, 'utf8').trim();`,
+      "if (mode === 'assert') { console.error('AssertionError: expected 1, got 0'); process.exit(1); }",
+      "if (mode === 'eacces') { console.error('Error: EACCES: permission denied, open app.txt'); process.exit(0); }",
+      "console.log(JSON.stringify({ status: 'process_error', message: '磁盘已满，无法写工作区', exit_code: 3 }));",
+      'process.exit(3);'
+    ].join('\n'));
+    ctx.config.executors['tier1-cli'] = { kind: 'custom-cmd', executable: process.execPath, args: [mock], model: 'mock-model', pass_stdin: false };
+    writeJsonAtomic(ctx.paths.configPath, ctx.config);
+    runCli(['next'], repoDir);
+
+    fs.writeFileSync(modeFile, 'assert');
+    const code = runCli(['dispatch'], repoDir);
+    assert.equal(code.transition.outcome, 'repair_tier1');
+    const events = readEvents(ctx.paths.eventsPath);
+    assert.match(events.findLast(({ type }) => type === 'repair_scheduled').summary, /退出码 1：AssertionError: expected 1, got 0/);
+
+    fs.writeFileSync(modeFile, 'eacces');
+    const permission = runCli(['dispatch'], repoDir);
+    assert.equal(permission.transition.gate.error_class, 'INFRA_TOOL_REPORTED');
+    assert.match(permission.question.body, /工具原话：Error: EACCES: permission denied/);
+
+    runCli(['resume', '--action', 'retry', '--decision', '已补权限'], repoDir);
+    fs.writeFileSync(modeFile, 'message');
+    const message = runCli(['dispatch'], repoDir);
+    assert.equal(message.transition.gate.tool_said, 'status: process_error；message: 磁盘已满，无法写工作区');
+    assert.equal(readJsonSafe(ctx.paths.statePath).packs.W.tier1_repairs, 1);
+  } finally {
+    fs.rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
+test('a commit that differs from the reviewed version says so in how it passed', () => {
+  const { repoDir, ctx } = setupCtx([{ id: 'W', scope_files: ['app.txt', 'notes.txt'] }]);
+  const cli = (...args) => runCli(args, repoDir);
+  try {
+    fixtureGit(repoDir, 'init');
+    fs.writeFileSync(path.join(repoDir, 'app.txt'), 'v1\n');
+    fixtureCommit(repoDir, 'init', 'app.txt');
+    cli('next');
+    fs.writeFileSync(path.join(repoDir, 'app.txt'), 'v2\n');
+    cli('record', 'implement', '--passed');
+    cli('record', 'verify', '--passed', '--allow-self-report');
+    cli('record', 'review', '--verdict', 'pass');
+    // The coordinator edits the file after the review, then commits.
+    fs.writeFileSync(path.join(repoDir, 'app.txt'), 'v3\n');
+    fs.writeFileSync(path.join(repoDir, 'notes.txt'), 'later\n');
+    fixtureCommit(repoDir, 'W', 'app.txt', 'notes.txt');
+    cli('record', 'commit', '--from-git');
+    const pack = readJsonSafe(ctx.paths.statePath).packs.W;
+    assert.deepEqual(pack.passed_by.changed_after_review, ['app.txt', 'notes.txt']);
+    assert.equal(pack.reviewed_worktree, undefined);
+    assert.match(runCliText(['report'], repoDir), /审查通过（一档第 1 次）；审过之后提交前又改了 2 个文件：app\.txt、notes\.txt/);
+  } finally {
+    fs.rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
+test('a commit identical to the reviewed version is simply reviewed', () => {
+  const { repoDir, ctx } = setupCtx([{ id: 'W', scope_files: ['app.txt'] }]);
+  const cli = (...args) => runCli(args, repoDir);
+  try {
+    fixtureGit(repoDir, 'init');
+    fs.writeFileSync(path.join(repoDir, 'app.txt'), 'v1\n');
+    fixtureCommit(repoDir, 'init', 'app.txt');
+    cli('next');
+    fs.writeFileSync(path.join(repoDir, 'app.txt'), 'v2\n');
+    cli('record', 'implement', '--passed');
+    cli('record', 'verify', '--passed', '--allow-self-report');
+    cli('record', 'review', '--verdict', 'pass');
+    fixtureCommit(repoDir, 'W', 'app.txt');
+    cli('record', 'commit', '--from-git');
+    assert.equal(readJsonSafe(ctx.paths.statePath).packs.W.passed_by.changed_after_review, undefined);
+  } finally {
+    fs.rmSync(repoDir, { recursive: true, force: true });
   }
 });

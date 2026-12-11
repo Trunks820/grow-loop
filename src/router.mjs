@@ -437,7 +437,8 @@ export function isClosureReview(pack, budgets) {
 // before 0.2.6 counted reviews per package: its reviews count against tier1, and tier2 starts at 0.
 export function getTierReviews(pack, tier = pack.current_tier) {
   const key = tierKey(tier);
-  return pack[`${key}_reviews`] ?? (key === 'tier1' ? pack.review_rounds ?? 0 : 0);
+  if (pack[`${key}_reviews`] !== undefined) return pack[`${key}_reviews`];
+  return key === 'tier1' && pack.initial_tier !== 'tier2' ? pack.review_rounds ?? 0 : 0;
 }
 
 // Review counts only go up; "再修一轮" raises this tier's limit instead.
@@ -445,11 +446,12 @@ export function tierReviewLimit(pack, tier, budgets) {
   return Math.max(budgets.maxReviewRounds, pack[`${tierKey(tier)}_review_limit`] ?? 0);
 }
 
-// "再修一轮" grants one more fix, verification and review on the current tier.
+// "再修一轮" grants exactly one more fix, verification and review on the current tier: the round
+// uses up the tier's repairs, so a failure afterwards comes back to the human instead of repairing again.
 function grantRepairRound(pack, budgets) {
   const key = tierKey(pack.current_tier);
   countRepairRound(pack);
-  pack[`${key}_repairs`] = Math.max(0, budgets[`${key}MaxRepairs`] - 1);
+  pack[`${key}_repairs`] = Math.max(pack[`${key}_repairs`] ?? 0, budgets[`${key}MaxRepairs`]);
   pack[`${key}_review_limit`] = Math.max(tierReviewLimit(pack, key, budgets), getTierReviews(pack, key) + 1);
 }
 
@@ -458,7 +460,9 @@ export function passedByLabel(passedBy) {
   if (!passedBy) return '无记录';
   if (passedBy.kind === 'review') {
     const withdrawn = passedBy.withdrawn ? `，撤回 ${passedBy.withdrawn} 条审错的意见` : '';
-    return `审查通过（${TIER_LABELS[tierKey(passedBy.tier)]}第 ${passedBy.tier_round} 次${withdrawn}）`;
+    const changed = passedBy.changed_after_review?.length
+      ? `；审过之后提交前又改了 ${passedBy.changed_after_review.length} 个文件：${passedBy.changed_after_review.join('、')}` : '';
+    return `审查通过（${TIER_LABELS[tierKey(passedBy.tier)]}第 ${passedBy.tier_round} 次${withdrawn}）${changed}`;
   }
   if (passedBy.kind === 'human') return `你拍板放行：${passedBy.decision || '没写原话'}`;
   if (passedBy.kind === 'external') return `在 loop 外完成：${passedBy.note}`;
@@ -784,11 +788,11 @@ export function recordImplementOutcome(ctx, payload) {
   recordFailureLesson(ctx, pack, {
     stage: 'IMPLEMENT',
     severity: 'HIGH',
-    summary: payload.summary || 'Implementation execution error',
+    summary: payload.summary || '开发失败（执行者没写原因）',
     rule: payload.rule || '',
     discovered_by: 'executor'
   });
-  return applyRepairLadder(ctx, pack, 'IMPLEMENT', payload.summary || 'Implementation failed');
+  return applyRepairLadder(ctx, pack, 'IMPLEMENT', payload.summary || '开发失败（执行者没写原因）');
 }
 
 const verifyRepairFields = [
@@ -888,14 +892,14 @@ export function recordVerifyOutcome(ctx, payload) {
     const lesson = recordFailureLesson(ctx, pack, {
       stage: 'VERIFY',
       severity: 'HIGH',
-      summary: payload.summary || 'Machine verification failed',
+      summary: payload.summary || '测试没过',
       root_cause: payload.rootCause || '',
       rule: payload.rule || '',
       locator: payload.locator || '',
       discovered_by: 'machine_verify'
     });
     pack.last_verify.repair_undo = { fields, lesson_id: lesson.id };
-    return applyRepairLadder(ctx, pack, 'VERIFY', payload.summary || 'Verification failed');
+    return applyRepairLadder(ctx, pack, 'VERIFY', payload.summary || '测试没过');
   }
 
   // Verify passed! Decide whether to run closing review or commit.
@@ -962,7 +966,7 @@ export function recordReviewOutcome(ctx, payload) {
   if (rawVerdictLower === 'fail' && findings.length === 0 && blockingSeverities.size) {
     blocking.push({
       severity: blockingSeverities.has('HIGH') ? 'HIGH' : blockingSeverities.values().next().value,
-      title: summary || `Review round ${pack.review_rounds} failed without structured findings`,
+      title: summary || `第 ${pack.review_rounds} 次审查没过，审查员没写具体问题`,
       detail: summary
     });
   }
@@ -1010,6 +1014,8 @@ export function recordReviewOutcome(ctx, payload) {
     pack.pending_blocking_findings = [];
     pack.status = 'READY_TO_COMMIT';
     pack.passed_by = { kind: 'review', tier, tier_round: tierRound, review_run_id: reviewRunId, implement_run_id: pack.last_run_id ?? null };
+    // What the reviewer saw, so a commit that differs from it is not reported as simply reviewed.
+    pack.reviewed_worktree = readWorktreeSnapshot(state.repo_dir);
     saveState(stateDir, state);
     return {
       outcome: 'review_passed',
@@ -1023,7 +1029,7 @@ export function recordReviewOutcome(ctx, payload) {
     recordFailureLesson(ctx, pack, {
       stage: `REVIEW_R${pack.review_rounds}`,
       severity: bf.severity,
-      summary: bf.title || bf.summary || 'Blocking review finding',
+      summary: bf.title || bf.summary || '挡住的问题（没写标题）',
       root_cause: bf.detail || '',
       rule: bf.rule || '',
       locator: bf.locator || '',
@@ -1075,7 +1081,7 @@ export function recordReviewOutcome(ctx, payload) {
     ctx,
     pack,
     `REVIEW_R${pack.review_rounds}`,
-    summary || `${blocking.length} blocking finding(s) in review round ${pack.review_rounds}`
+    summary || `第 ${pack.review_rounds} 次审查有 ${blocking.length} 条挡住的问题`
   );
 }
 
@@ -1117,6 +1123,13 @@ export function recordCommitOutcome(ctx, payload) {
   if (gitWatch?.status === 'blocked') return buildNextDirective(ctx, pack, packDef);
 
   updateVerificationBaseline(ctx, pack);
+  if (pack.passed_by?.kind === 'review' && pack.reviewed_worktree && changedFiles) {
+    const current = readWorktreeSnapshot(state.repo_dir, changedFiles);
+    const changed = current && changedFiles.filter((file) =>
+      !Object.hasOwn(pack.reviewed_worktree, file) || pack.reviewed_worktree[file] !== current[file]);
+    if (changed?.length) pack.passed_by.changed_after_review = changed;
+  }
+  delete pack.reviewed_worktree;
   pack.commit = {
     sha: payload.sha,
     message: payload.message || '',
@@ -1334,6 +1347,10 @@ export function resumeFromGate(ctx, { packId, action, decision, instance }) {
       approvedPosition = readGitPosition(state.repo_dir);
       if (!approvedPosition) throw new Error('Git HEAD is unavailable. Restore access to Git before approving the external commits.');
     }
+  }
+
+  if (act === 'commit' && (typeof decision !== 'string' || !decision.trim())) {
+    throw new Error('允许提交需要填写非空的 --decision 原话，它会写进提交记录。');
   }
 
   recordGateResume(ctx, pack, act, decision, instance);
