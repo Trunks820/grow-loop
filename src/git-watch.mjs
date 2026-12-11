@@ -348,12 +348,26 @@ export function differencesFromReviewed(ctx, pack, packDef, sha, changedFiles) {
 export function readPackageAddedLines(ctx, pack, packDef) {
   const repoDir = ctx.state.repo_dir;
   if (!pack.base_commit) return null;
-  const diff = git(repoDir, ['diff', '-U0', '--no-color', '--no-ext-diff', pack.base_commit, '--']);
+  const diff = git(repoDir, ['-c', 'core.quotePath=false', 'diff', '-U0', '--no-color', '--no-ext-diff', pack.base_commit, '--']);
   const untracked = git(repoDir, ['ls-files', '--others', '--exclude-standard', '-z']);
   if (diff === null || untracked === null) return null;
-  const lines = new Set(diff.split(/\r?\n/).filter((line) => line.startsWith('+') && !line.startsWith('+++'))
-    .map((line) => line.slice(1).trim()).filter(Boolean));
   const scope = scopeFiles(repoDir, packDef, pack);
+  const lines = new Set();
+  let file = null;
+  let inHunk = false;
+  for (const line of diff.split(/\r?\n/)) {
+    if (line.startsWith('diff --git ')) {
+      file = null;
+      inHunk = false;
+    } else if (!inHunk && line.startsWith('+++ ')) {
+      const target = line.slice(4).replace(/^"(.*)"$/, '$1');
+      file = target === '/dev/null' ? null : target.replace(/^b\//, '');
+    } else if (line.startsWith('@@')) {
+      inHunk = true;
+    } else if (inHunk && line.startsWith('+') && file && scope.has(file) && line.slice(1).trim()) {
+      lines.add(line.slice(1).trim());
+    }
+  }
   for (const file of gitPaths(untracked).filter((name) => scope.has(name))) {
     try {
       for (const line of readFileSync(path.join(repoDir, file), 'utf8').split(/\r?\n/)) if (line.trim()) lines.add(line.trim());
@@ -362,6 +376,10 @@ export function readPackageAddedLines(ctx, pack, packDef) {
     }
   }
   return lines;
+}
+
+export function existedAtCommit(repoDir, commit, file) {
+  return git(repoDir, ['cat-file', '-e', `${commit}:${file}`]) !== null;
 }
 
 export function scanCommitScope(ctx, pack, packDef, changedFiles) {

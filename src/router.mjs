@@ -10,7 +10,7 @@ import { getVerificationCommands } from './verify.mjs';
 import { ALLOWED_GATE_REASONS, createGate, PREFLIGHT_GATE_REASONS } from './gate.mjs';
 import { addLesson, closeLessonsForPack, deferInRoundTechDebt, recordReviewTechDebt, removeLesson, selectLessonsForPack } from './lessons.mjs';
 import { getBlockingReviewSeverities } from './review-report.mjs';
-import { checkExternalCommits, differencesFromReviewed, readCommitFiles, readGitPosition, readPackageAddedLines, readWorktreeSnapshot, scanCommitScope, scanOutOfScopeChanges, snapshotReviewedTree } from './git-watch.mjs';
+import { checkExternalCommits, differencesFromReviewed, existedAtCommit, readCommitFiles, readGitPosition, readPackageAddedLines, readWorktreeSnapshot, scanCommitScope, scanOutOfScopeChanges, snapshotReviewedTree } from './git-watch.mjs';
 import { EXECUTABLE_NOT_FOUND, infraErrorLabel, writeRunResult } from './adapters/base.mjs';
 import { buildQuestion, dispatchStillRunning, NEXT_COMMANDS } from './shell-api.mjs';
 import { checkDependencies, explainBlock, selectActivePack } from './schedule.mjs';
@@ -46,7 +46,7 @@ export function resolveTierInstance(config, tier, pack) {
 // config, so the record says who reviewed with what. Returns the problem in words, or null.
 export function reviewerProblem(ctx, pack, reviewer) {
   const cfg = ctx.config?.executors?.[reviewer];
-  if (reviewer === 'self' || cfg?.kind === 'self') return `审查员不能是总控自己（「${reviewer}」）。`;
+  if (reviewer === 'self' || String(cfg?.kind ?? '').toLowerCase() === 'self') return `审查员不能是总控自己（「${reviewer}」）。`;
   if (pack && packImplementers(ctx, pack).has(reviewer)) return `审查员「${reviewer}」写过这个包的代码，不能审自己写的。`;
   if (!cfg) return `审查员「${reviewer}」不在配置的 executors 里。`;
   if (typeof cfg.model !== 'string' || !cfg.model.trim()) {
@@ -991,8 +991,14 @@ export function recordReviewOutcome(ctx, payload) {
   const reviewer = payload.reviewer || selfReviewer || resolveTierInstance(config, 'reviewer', pack);
   const problem = reviewerProblem(ctx, pack, reviewer);
   if (problem) throw new Error(`审查结果没记：${problem}`);
+  // The model on record is the one registered for this reviewer, not one typed in with the report.
+  const registeredModel = config.executors[reviewer].model;
+  const claimedModel = payload.executor?.executor_model ?? payload.reviewerModel;
+  if (claimedModel && claimedModel !== registeredModel) {
+    throw new Error(`审查结果没记：审查员「${reviewer}」登记的模型是 ${registeredModel}，报告写的是 ${claimedModel}，对不上。`);
+  }
   const { executor, selfRunId } = completeSelfRun(ctx, pack, 'review', payload, 'completed', selfReviewer || reviewer);
-  const reviewerModel = payload.reviewerModel === undefined ? executor.executor_model : payload.reviewerModel;
+  const reviewerModel = registeredModel;
   const summary = redactor.redactString(payload.summary || '');
 
   delete pack.review_instance;
@@ -1009,8 +1015,9 @@ export function recordReviewOutcome(ctx, payload) {
     locator: `acceptance:${id}`,
     ...((note || evidence) && { detail: note || evidence })
   }));
-  const findings = [...acceptanceFindings, ...(Array.isArray(payload.findings) ? payload.findings : [])];
-  const blocking = [];
+  const findings = Array.isArray(payload.findings) ? payload.findings : [];
+  // A criterion that did not pass blocks whatever the severity settings say.
+  const blocking = [...acceptanceFindings];
   const nonBlocking = [];
 
   for (const f of findings) {
@@ -1024,7 +1031,7 @@ export function recordReviewOutcome(ctx, payload) {
 
   // A legacy --verdict fail without findings still needs a configured blocking severity.
   const rawVerdictLower = String(payload.verdict || '').toLowerCase();
-  if (rawVerdictLower === 'fail' && findings.length === 0 && blockingSeverities.size) {
+  if (rawVerdictLower === 'fail' && findings.length === 0 && !acceptanceFindings.length && blockingSeverities.size) {
     blocking.push({
       severity: blockingSeverities.has('HIGH') ? 'HIGH' : blockingSeverities.values().next().value,
       title: summary || `第 ${pack.review_rounds} 次审查没过，审查员没写具体问题`,
@@ -1033,6 +1040,8 @@ export function recordReviewOutcome(ctx, payload) {
   }
 
   const effectivePass = blocking.length === 0;
+  // What the reviewer saw, so a commit that differs from it is not reported as simply reviewed.
+  const reviewedTree = snapshotReviewedTree(state.repo_dir, stateDir);
   const verdictNormalized = effectivePass ? 'PASS' : 'FAIL';
   const debtCount = recordReviewTechDebt(stateDir, config, pack.id, pack.review_rounds, nonBlocking, effectivePass);
 
@@ -1077,8 +1086,7 @@ export function recordReviewOutcome(ctx, payload) {
     pack.pending_blocking_findings = [];
     pack.status = 'READY_TO_COMMIT';
     pack.passed_by = { kind: 'review', tier, tier_round: tierRound, review_run_id: reviewRunId, implement_run_id: pack.last_run_id ?? null };
-    // What the reviewer saw, so a commit that differs from it is not reported as simply reviewed.
-    pack.reviewed_tree = snapshotReviewedTree(state.repo_dir, stateDir);
+    pack.reviewed_tree = reviewedTree;
     saveState(stateDir, state);
     return {
       outcome: 'review_passed',
@@ -1090,7 +1098,9 @@ export function recordReviewOutcome(ctx, payload) {
   pack.pending_blocking_findings = blocking;
   // What the failed review changes from here on, so withdrawing all its blocking findings can undo it.
   const undoFields = Object.fromEntries(verifyRepairFields.map((field) => [field, pack[field]]));
-  pack.last_review.repair_undo = { fields: { ...undoFields, repair_rounds: getRepairRounds(pack) }, lesson_ids: [] };
+  pack.last_review.repair_undo = {
+    fields: { ...undoFields, repair_rounds: getRepairRounds(pack) }, lesson_ids: [], reviewed_tree: reviewedTree, non_blocking: nonBlocking
+  };
   for (const bf of blocking) {
     pack.last_review.repair_undo.lesson_ids.push(recordFailureLesson(ctx, pack, {
       stage: `REVIEW_R${pack.review_rounds}`,
@@ -1183,7 +1193,8 @@ export function withdrawFinding(ctx, { packId, index, reason, missingLocator, qu
   const pack = getWritablePack(ctx, packId);
   const packDef = getPackDef(ctx.manifest, pack.id);
   const undo = pack.last_review?.repair_undo;
-  const atCap = pack.status === 'PAUSED_FOR_HUMAN' && pack.gate?.reason === ALLOWED_GATE_REASONS.REVIEW_CAP_REACHED;
+  const atCap = pack.status === 'PAUSED_FOR_HUMAN'
+    && [ALLOWED_GATE_REASONS.REVIEW_CAP_REACHED, ALLOWED_GATE_REASONS.BUDGET_EXCEEDED].includes(pack.gate?.reason);
   if (!undo || !(pack.status === 'IMPLEMENT' || atCap) || pack.inflight_run) {
     throw new Error(`${pack.id} 现在没有可以撤回的审查意见：只能在审查没过、还没派修复之前撤回。`);
   }
@@ -1195,10 +1206,13 @@ export function withdrawFinding(ctx, { packId, index, reason, missingLocator, qu
   if (missingLocator) {
     const locator = String(finding.locator ?? '').trim();
     if (!locator || locator.startsWith('acceptance:')) throw new Error('这条意见没写文件位置，不能用「文件不存在」撤回。');
-    const file = locator.split('#')[0].replace(/:\d+(?::\d+)?$/, '').trim();
+    const file = locator.split('#')[0].replace(/:\d+(?:[-:]\d+)?$/, '').trim();
     const relative = repoRelativePath(file, state.repo_dir);
     if (relative !== null && fs.existsSync(path.join(state.repo_dir, relative))) {
       throw new Error(`这个文件存在，不能用这个理由撤：${redactor.redactString(relative)}`);
+    }
+    if (relative !== null && pack.base_commit && existedAtCommit(state.repo_dir, pack.base_commit, relative)) {
+      throw new Error(`这个文件开工时还在，是本包删掉的，不能用这个理由撤：${redactor.redactString(relative)}`);
     }
     // A bare name could be a symbol, so only a path with a directory part counts as a missing file.
     if (!/[\\/]/.test(file)) throw new Error(`「${redactor.redactString(locator)}」不像文件路径（要带目录，比如 src/a.js），不能用「文件不存在」撤回。`);
@@ -1206,14 +1220,15 @@ export function withdrawFinding(ctx, { packId, index, reason, missingLocator, qu
   } else {
     let quoted;
     try {
-      quoted = fs.readFileSync(quoteFile, 'utf8').split(/\r?\n/).map((line) => line.replace(/^[+]/, '').trim()).filter(Boolean);
+      quoted = fs.readFileSync(quoteFile, 'utf8').replace(/^\uFEFF/, '').split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
     } catch {
       throw new Error('--diff-quote 要指向一个能读的文件，里面贴本包改动里的几行。');
     }
     if (!quoted.length) throw new Error('--diff-quote 的文件是空的，贴上本包改动里反驳这条意见的几行。');
     const added = readPackageAddedLines(ctx, pack, packDef);
     if (added === null) throw new Error('Git 读不到本包的改动，没法核对贴的这几行。');
-    const missing = quoted.filter((line) => !added.has(line));
+    // A line copied from a diff may keep its leading +.
+    const missing = quoted.filter((line) => !added.has(line) && !(line.startsWith('+') && added.has(line.slice(1).trim())));
     if (missing.length) throw new Error(`贴的这几行不在本包的改动里：${redactor.redactString(missing.slice(0, 3).join(' / '))}`);
     evidence = { kind: 'diff_quote', detail: redactor.redactString(quoted.join('\n')) };
   }
@@ -1243,7 +1258,8 @@ export function withdrawFinding(ctx, { packId, index, reason, missingLocator, qu
     kind: 'review', tier: pack.last_review.tier, tier_round: pack.last_review.tier_round, withdrawn: count,
     review_run_id: pack.last_review.run_id ?? null, implement_run_id: pack.last_run_id ?? null
   };
-  pack.reviewed_tree = snapshotReviewedTree(state.repo_dir, stateDir);
+  pack.reviewed_tree = undo.reviewed_tree ?? null;
+  recordReviewTechDebt(stateDir, config, pack.id, pack.last_review.round, undo.non_blocking ?? [], true);
   appendEvent(stateDir, config, { type: 'review_passed_after_withdrawal', pack_id: pack.id, round: pack.last_review.round, withdrawn: count });
   saveState(stateDir, state);
   return { outcome: 'review_passed', pack_id: pack.id, withdrawn: count };
@@ -1478,6 +1494,9 @@ export function resumeFromGate(ctx, { packId, action, decision, instance }) {
       throw new Error('Choose a different configured executor with --instance.');
     }
   }
+  if (gateReason === ALLOWED_GATE_REASONS.REVIEWER_INVALID && !prevGate.allowed_resume_actions.includes(act)) {
+    throw new Error('审查员对不上时只能选：改好配置后重新检查（retry）、换审查员（switch_instance）或终止（abort）。');
+  }
   if (gateReason === ALLOWED_GATE_REASONS.EXTERNAL_COMMIT) {
     if (!prevGate.allowed_resume_actions.includes(act)) {
       throw new Error('Use --action approve or abort for an EXTERNAL_COMMIT gate.');
@@ -1531,6 +1550,14 @@ export function resumeFromGate(ctx, { packId, action, decision, instance }) {
   if (retryReview && (act === 'retry' || act === 'switch_instance')) {
     if (act === 'switch_instance') pack.review_instance = instance;
     else if (gateReason === ALLOWED_GATE_REASONS.REVIEWER_INVALID) delete pack.review_instance;
+    if (gateReason === ALLOWED_GATE_REASONS.REVIEWER_INVALID && getBudgets(config).reviewMode === 'none') {
+      // Review was switched off in the config: the package goes to commit, recorded as not reviewed.
+      pack.gate = null;
+      pack.status = 'READY_TO_COMMIT';
+      pack.passed_by = { kind: 'no_review', implement_run_id: pack.last_run_id ?? null };
+      saveState(stateDir, state);
+      return { outcome: 'ready_to_commit', pack_id: pack.id, review_skipped: true };
+    }
     pack.gate = null;
     pack.status = 'REVIEW';
     saveState(stateDir, state);

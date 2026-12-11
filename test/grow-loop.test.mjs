@@ -34,6 +34,7 @@ import {
 } from '../src/router.mjs';
 import { ALLOWED_GATE_REASONS, checkApprovalEnvelope } from '../src/gate.mjs';
 import { buildQuestion } from '../src/shell-api.mjs';
+import { packAcceptance } from '../src/acceptance.mjs';
 import { addLesson } from '../src/lessons.mjs';
 import { buildTaskPrompt, parseBlockedParts, parseCompletionNote, parseImplementBlockedReason, taskBriefWarnings } from '../src/task-builder.mjs';
 import { buildRedactor } from '../src/redact.mjs';
@@ -173,6 +174,16 @@ function useFixtureReviewer(cfg) {
   cfg.executors = { ...cfg.executors, 'fixture-reviewer': FIXTURE_REVIEWER };
   cfg.routing = { ...cfg.routing, reviewer: 'fixture-reviewer' };
   return cfg;
+}
+
+const REVIEW_REPORTS = fs.mkdtempSync(path.join(os.tmpdir(), 'grow-loop-reports-'));
+let reviewReportCount = 0;
+
+// Record a review the supported way: a report from a qualifying reviewer with a result for AC1.
+function reviewArgs(verdict, findings = [], reviewer = 'reviewer-cli', acceptance) {
+  const file = path.join(REVIEW_REPORTS, `review-${++reviewReportCount}.md`);
+  fs.writeFileSync(file, reviewMarkdown(verdict, findings, acceptance));
+  return ['record', 'review', '--report', file, '--reviewer', reviewer];
 }
 
 function setupCtx(packs, configOverrides = {}) {
@@ -826,7 +837,7 @@ test('next runs a reverse-ordered plan through the full flow in dependency order
       fs.writeFileSync(path.join(repoDir, file), `${next.pack_id}\n`, 'utf8');
       cli('record', 'implement', '--passed');
       cli('record', 'verify', '--passed', '--allow-self-report');
-      assert.equal(cli('record', 'review', '--verdict', 'pass').outcome, 'review_passed');
+      assert.equal(cli(...reviewArgs('pass', [], 'fixture-reviewer')).outcome, 'review_passed');
       fixtureCommit(repoDir, `feat(${next.pack_id}): fixture`, file);
       chosenAtCommit.push(cli('record', 'commit', '--from-git').next_pack_id);
     }
@@ -2731,7 +2742,7 @@ test('grow-loop verify runs configured commands itself; self-reported passes nee
     assert.equal(v2.transition.outcome, 'ready_for_review');
 
     // Explicit opt-in still allows a manual pass, labelled as self-reported in evidence
-    runCli(['record', 'review', '--repo', repoDir, '--verdict', 'fail', '--findings', JSON.stringify([{ severity: 'HIGH', title: 'Missing edge case' }])]);
+    runCli([...reviewArgs('fail', [{ severity: 'HIGH', title: 'Missing edge case' }], 'fixture-reviewer'), '--repo', repoDir]);
     runCli(['record', 'implement', '--repo', repoDir, '--passed', '--summary', 'edge case']);
     const manual = runCli(['record', 'verify', '--repo', repoDir, '--passed', '--allow-self-report', '--summary', 'checked by hand']);
     assert.equal(manual.outcome, 'ready_for_review');
@@ -3748,7 +3759,7 @@ test('initial, repair and review briefs keep verbatim decisions after an audited
     cli('record', 'verify', '--passed', '--allow-self-report');
     const r1 = task();
     assert.match(r1, /Round 1\/2/);
-    cli('record', 'review', '--verdict', 'fail', '--summary', '需要补验一个边界');
+    cli(...reviewArgs('fail', [{ severity: 'HIGH', title: '需要补验一个边界' }]));
     cli('record', 'implement', '--passed');
     cli('record', 'verify', '--passed', '--allow-self-report');
     // The granted repair used up tier1's repairs, so the failed review escalated to tier2's own reviews.
@@ -4064,10 +4075,7 @@ test('full CLI E2E flow: init -> probe -> next -> dispatch dry-run -> record -> 
 
     const findingsFile = path.join(repoDir, '.loop', 'r1-findings.json');
     writeJsonAtomic(findingsFile, [{ severity: 'LOW', title: 'Could add JSDoc', locator: 'hello.js:hello' }]);
-    const rev1 = runCli([
-      'record', 'review', '--repo', repoDir,
-      '--verdict', 'pass', '--findings-file', findingsFile, '--summary', '0 blocking'
-    ]);
+    const rev1 = runCli([...reviewArgs('pass', readJsonSafe(findingsFile), 'fixture-reviewer'), '--repo', repoDir]);
     assert.equal(rev1.outcome, 'review_passed');
     assert.equal(rev1.tech_debt_recorded, 1);
 
@@ -4098,7 +4106,7 @@ test('full CLI E2E flow: init -> probe -> next -> dispatch dry-run -> record -> 
     runCli(['record', 'implement', '--repo', repoDir, '--passed', '--summary', 'Added index.js']);
     const ver2 = runCli(['verify', '--repo', repoDir]);
     assert.equal(ver2.passed, true);
-    runCli(['record', 'review', '--repo', repoDir, '--verdict', 'pass', '--summary', 'clean']);
+    runCli([...reviewArgs('pass', [], 'fixture-reviewer'), '--repo', repoDir]);
 
     execFileSync('git', ['add', 'index.js'], { cwd: repoDir, stdio: 'ignore' });
     execFileSync('git', ['commit', '-m', 'feat(W02): wire index.js'], { cwd: repoDir, stdio: 'ignore' });
@@ -4333,7 +4341,7 @@ test('self dispatch records implementation time, refuses a self review, and comm
     fs.unlinkSync(path.join(repoDir, 'other.txt'));
     assert.equal(cli('resume', '--action', 'revert').status, 'VERIFY');
     assert.equal(cli('verify').passed, true);
-    cli('record', 'review', '--verdict', 'pass');
+    cli(...reviewArgs('pass', [], 'reviewer'));
     const next = cli('next');
     assert.equal(next.action, 'COMMIT');
     assert.deepEqual(next.stray_files, [
@@ -4480,7 +4488,7 @@ test('Git checkpoints use globs for stray files and pause for external changes w
     assert.equal(cli('next').action, 'IMPLEMENT');
     cli('record', 'implement', '--passed');
     assert.equal(cli('verify').passed, true);
-    cli('record', 'review', '--verdict', 'pass');
+    cli(...reviewArgs('pass'));
 
     write('src/a.mjs');
     write('src/sub/b.mjs');
@@ -4576,7 +4584,7 @@ test('out-of-scope changes are measured from startup and expand requires a recor
     assert.deepEqual(scopeEvent.details.added_files, approved);
     assert.equal(cli('next').action, 'VERIFY');
     cli('record', 'verify', '--passed', '--allow-self-report');
-    cli('record', 'review', '--verdict', 'pass');
+    cli(...reviewArgs('pass'));
     assert.equal(cli('next').action, 'COMMIT');
 
     write('extraa.mjs'); // The approved literal path contains brackets and must not grant this match.
@@ -4660,7 +4668,7 @@ test('ignoring out-of-scope changes updates the snapshot without approving files
     assert.equal(event.gate_reason, 'OUT_OF_SCOPE_CHANGE');
 
     cli('record', 'verify', '--passed', '--allow-self-report');
-    cli('record', 'review', '--verdict', 'pass');
+    cli(...reviewArgs('pass'));
     assert.equal(cli('next').action, 'COMMIT');
     write('personal.mjs', 'fixture outside change after ignore');
     const pausedAgain = cli('next');
@@ -4773,7 +4781,7 @@ test('out-of-scope checks handle unavailable Git and legacy baselines', () => {
     assert.equal(implementation.status, 'VERIFY');
     assert.match(implementation.worktree_notice, /开工时没记到工作区快照/);
     cli('record', 'verify', '--passed', '--allow-self-report');
-    cli('record', 'review', '--verdict', 'pass');
+    cli(...reviewArgs('pass'));
     const skipped = cli('next');
     assert.equal(skipped.action, 'COMMIT');
     assert.equal(skipped.git_watch.status, 'skipped');
@@ -4858,7 +4866,7 @@ test('Git checkpoints warn once for unrelated commits and gate current and compl
     assert.equal(cli(...answer, '--text', decision).status, 'REVIEW');
     assert.equal(saved().base_commit, scoped);
     assert.equal(saved().resolved_gates.EXTERNAL_COMMIT.decision, decision);
-    cli('record', 'review', '--verdict', 'pass');
+    cli(...reviewArgs('pass'));
 
     write('done[ab].js', 'let value = 4;\n');
     const later = fixtureCommit(repoDir, 'fixture external completed overlap', 'done[ab].js');
@@ -5188,7 +5196,7 @@ test('out-of-scope check pauses instead of silently allowing COMMIT when Git fai
     cli('next');
     cli('record', 'implement', '--passed');
     cli('record', 'verify', '--passed', '--allow-self-report');
-    cli('record', 'review', '--verdict', 'pass');
+    cli(...reviewArgs('pass'));
 
     // Break .git/HEAD to make `git status` fail while inside an initialized Git repo
     const headPath = path.join(repoDir, '.git', 'HEAD');
@@ -5552,7 +5560,7 @@ test('a commit that differs from the reviewed version says so in how it passed',
     fs.writeFileSync(path.join(repoDir, 'app.txt'), 'v2\n');
     cli('record', 'implement', '--passed');
     cli('record', 'verify', '--passed', '--allow-self-report');
-    cli('record', 'review', '--verdict', 'pass');
+    cli(...reviewArgs('pass'));
     // The coordinator edits the file after the review, then commits.
     fs.writeFileSync(path.join(repoDir, 'app.txt'), 'v3\n');
     fs.writeFileSync(path.join(repoDir, 'notes.txt'), 'later\n');
@@ -5578,7 +5586,7 @@ test('a commit identical to the reviewed version is simply reviewed', () => {
     fs.writeFileSync(path.join(repoDir, 'app.txt'), 'v2\n');
     cli('record', 'implement', '--passed');
     cli('record', 'verify', '--passed', '--allow-self-report');
-    cli('record', 'review', '--verdict', 'pass');
+    cli(...reviewArgs('pass'));
     fixtureCommit(repoDir, 'W', 'app.txt');
     cli('record', 'commit', '--from-git');
     assert.equal(readJsonSafe(ctx.paths.statePath).packs.W.passed_by.changed_after_review, undefined);
@@ -5599,7 +5607,7 @@ test('a commit that leaves out reviewed changes is not reported as simply review
     fs.writeFileSync(path.join(repoDir, 'notes.txt'), 'reviewed\n');
     cli('record', 'implement', '--passed');
     cli('record', 'verify', '--passed', '--allow-self-report');
-    cli('record', 'review', '--verdict', 'pass');
+    cli(...reviewArgs('pass'));
     fixtureCommit(repoDir, 'W', 'app.txt');
     cli('record', 'commit', '--from-git');
     assert.deepEqual(readJsonSafe(ctx.paths.statePath).packs.W.passed_by.changed_after_review, ['notes.txt']);
@@ -5727,12 +5735,18 @@ test('implementation and review briefs carry the acceptance table and the projec
 test('a review report must give a result for each criterion the reviewer checks', () => {
   const ids = ['AC1', 'AC2', 'AC3'];
   const report = (acceptance) => parseReviewReport(reviewMarkdown('pass', [], acceptance), undefined, { acceptanceIds: ids });
-  const all = ids.map((id) => ({ id, result: 'pass' }));
+  const all = ids.map((id) => ({ id, result: 'pass', evidence: `${id} 的输出` }));
   assert.deepEqual(report(all).acceptance, all);
   assert.deepEqual(report(all.slice(0, 2)).errors, ['acceptance: 漏了 AC3 的结论（每条不是人验的验收都要给 pass、fail 或 no_evidence）。']);
   assert.match(report([...all, { id: 'AC1', result: 'fail' }]).errors.join('\n'), /AC1 给了不止一次结论/);
   assert.match(report([...all, { id: 'AC9', result: 'pass' }]).errors.join('\n'), /AC9 不是这个包要审查员核对的验收/);
   assert.match(report([{ id: 'AC1', result: 'ok' }, ...all.slice(1)]).errors.join('\n'), /acceptance 1, result: expected pass, fail, or no_evidence/);
+  assert.deepEqual(report([{ id: 'AC1', result: 'pass' }, ...all.slice(1)]).errors, ['acceptance: AC1 给了 pass，但没写在哪核对到的证据（evidence）。']);
+  // A FAIL may rest on the acceptance results alone.
+  const failOnAcceptance = parseReviewReport(reviewMarkdown('fail', [], [{ id: 'AC1', result: 'fail', note: '结果不对' }, ...all.slice(1)]), undefined, { acceptanceIds: ids });
+  assert.equal(failOnAcceptance.verdict, 'FAIL');
+  // When the human checks every criterion, a result for an unknown one is still caught.
+  assert.match(parseReviewReport(reviewMarkdown('pass', [], [{ id: 'AC99', result: 'fail' }]), undefined, { acceptanceIds: [] }).errors.join('\n'), /AC99 不是这个包要审查员核对的验收/);
   assert.match(parseReviewReport(reviewMarkdown('pass', [], []), undefined, { acceptanceIds: ids }).errors.join('\n'), /漏了 AC1 的结论/);
 });
 
@@ -5897,7 +5911,7 @@ test('the reviewed content is compared in a new repository and keeps files stage
     fixtureGit(repoDir, 'add', '-f', '.env.example');
     cli('record', 'implement', '--passed');
     cli('record', 'verify', '--passed', '--allow-self-report');
-    cli('record', 'review', '--verdict', 'pass');
+    cli(...reviewArgs('pass'));
     fs.writeFileSync(path.join(repoDir, 'app.txt'), 'changed after the review\n');
     fixtureCommit(repoDir, 'first commit', '.gitignore', 'app.txt', '.env.example');
     cli('record', 'commit', '--from-git');
@@ -5924,6 +5938,134 @@ test('a failure summary redacts the quoted part on its own', () => {
     assert.equal(run.transition.outcome, 'repair_tier1');
     assert.ok(!fs.readFileSync(ctx.paths.statePath, 'utf8').includes('fixture-private-id-42'));
     assert.match(readEvents(ctx.paths.eventsPath).findLast(({ type }) => type === 'repair_scheduled').summary, /退出码 1：\[REDACTED/);
+  } finally {
+    fs.rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
+test('review results come only from a report by a reviewer whose kind and model are what the config says', () => {
+  const { repoDir, ctx } = setupCtx([{ id: 'W' }], { review: { blocking_severities: [] } });
+  const cli = (...args) => runCli(args, repoDir);
+  const fail = (...args) => runCliFailure(args, repoDir);
+  try {
+    cli('next');
+    cli('record', 'implement', '--passed');
+    cli('record', 'verify', '--passed', '--allow-self-report');
+    assert.match(fail('record', 'review', '--verdict', 'pass').stderr, /审查结果要用审查报告登记/);
+    assert.match(fail(...reviewArgs('pass'), '--executor-model', 'other-model').stderr, /登记的模型是 reviewer-mock-model，报告写的是 other-model/);
+    ctx.config.executors.shouty = { kind: 'SELF', model: 'm' };
+    writeJsonAtomic(ctx.paths.configPath, ctx.config);
+    assert.match(JSON.parse(fail(...reviewArgs('pass', [], 'shouty')).stdout).errors.join('\n'), /审查员不能是总控自己（「shouty」）/);
+    assert.equal(readJsonSafe(ctx.paths.statePath).packs.W.review_rounds, 0);
+    // Even with no blocking severities configured, a criterion without evidence blocks.
+    const result = cli(...reviewArgs('pass', [], 'reviewer-cli', [{ id: 'AC1', result: 'no_evidence', note: '没交' }]));
+    assert.equal(result.outcome, 'repair_tier1');
+    assert.equal(readJsonSafe(ctx.paths.statePath).packs.W.last_review.reviewer_model, 'reviewer-mock-model');
+  } finally {
+    fs.rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
+test('criteria without an ID are numbered after the ones that have one', () => {
+  assert.deepEqual(packAcceptance({ acceptance_criteria: ['AC2 · 检查回执', '检查错误提示', '检查日志'] }).map(({ id }) => id), ['AC2', 'AC1', 'AC3']);
+});
+
+test('withdrawal evidence must come from this package and cannot use a file the package deleted', () => {
+  const { repoDir, ctx } = setupCtx([{ id: 'W', scope_files: ['src/app.txt', 'src/old.txt'] }], { budgets: { tier1_max_repairs: 0, tier2_max_repairs: 0 } });
+  const cli = (...args) => runCli(args, repoDir);
+  const fail = (...args) => runCliFailure(args, repoDir);
+  const quote = path.join(REVIEW_REPORTS, 'quote.txt');
+  try {
+    fixtureGit(repoDir, 'init');
+    fs.mkdirSync(path.join(repoDir, 'src'));
+    fs.mkdirSync(path.join(repoDir, 'docs'));
+    for (const file of ['src/app.txt', 'src/old.txt', 'docs/local.txt']) fs.writeFileSync(path.join(repoDir, file), 'v1\n');
+    fixtureCommit(repoDir, 'init', 'src/app.txt', 'src/old.txt', 'docs/local.txt');
+    fs.appendFileSync(path.join(repoDir, 'docs/local.txt'), 'left over from earlier\n');
+    cli('next');
+    fs.appendFileSync(path.join(repoDir, 'src/app.txt'), '++counter;\n');
+    fs.rmSync(path.join(repoDir, 'src/old.txt'));
+    cli('record', 'implement', '--passed');
+    cli('record', 'verify', '--passed', '--allow-self-report');
+    cli(...reviewArgs('fail', [
+      { severity: 'HIGH', title: 'old.txt still needed', locator: 'src/old.txt:2-6' },
+      { severity: 'HIGH', title: 'counter never increments', locator: 'src/app.txt' },
+      { severity: 'HIGH', title: 'ghost file', locator: 'src/ghost.txt' }
+    ], 'reviewer-cli'));
+    // No repair budget: the review stops at the repair cap, where withdrawal is still allowed.
+    assert.equal(readJsonSafe(ctx.paths.statePath).packs.W.gate.reason, 'BUDGET_EXCEEDED');
+    const withdraw = (...args) => ['review', 'withdraw', ...args, '--reason', '审错了'];
+    assert.match(fail(...withdraw('--finding', '1', '--missing-locator')).stderr, /这个文件开工时还在，是本包删掉的/);
+    fs.writeFileSync(quote, 'left over from earlier\n');
+    assert.match(fail(...withdraw('--finding', '2', '--diff-quote', quote)).stderr, /不在本包的改动里/);
+    fs.writeFileSync(quote, '++counter;\n');
+    assert.equal(cli(...withdraw('--finding', '2', '--diff-quote', quote)).remaining, 2);
+  } finally {
+    fs.rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
+test('withdrawing every finding keeps the reviewed version and settles in-round debt as a pass', () => {
+  const { repoDir, ctx } = setupCtx([{ id: 'W', scope_files: ['src/app.txt'] }]);
+  const cli = (...args) => runCli(args, repoDir);
+  try {
+    fixtureGit(repoDir, 'init');
+    fs.mkdirSync(path.join(repoDir, 'src'));
+    fs.writeFileSync(path.join(repoDir, 'src/app.txt'), 'v1\n');
+    fixtureCommit(repoDir, 'init', 'src/app.txt');
+    cli('next');
+    fs.writeFileSync(path.join(repoDir, 'src/app.txt'), 'v2\n');
+    cli('record', 'implement', '--passed');
+    cli('record', 'verify', '--passed', '--allow-self-report');
+    cli(...reviewArgs('fail', [{ severity: 'HIGH', title: 'real issue', locator: 'src/app.txt' }, { severity: 'MEDIUM', title: 'tidy names' }]));
+    cli('record', 'implement', '--passed');
+    cli('record', 'verify', '--passed', '--allow-self-report');
+    // Round two leaves out the fixed MEDIUM and reports only a wrong HIGH.
+    cli(...reviewArgs('fail', [{ severity: 'HIGH', title: 'ghost', locator: 'src/ghost.txt' }]));
+    fs.writeFileSync(path.join(repoDir, 'src/app.txt'), 'edited after the review\n');
+    assert.equal(cli('review', 'withdraw', '--finding', '1', '--missing-locator', '--reason', '文件不存在').outcome, 'review_passed');
+    assert.deepEqual(readJsonSafe(ctx.paths.techDebtJsonPath).items.map(({ finding, status }) => [finding.title, status]), [['tidy names', 'FIXED']]);
+    fixtureCommit(repoDir, 'W', 'src/app.txt');
+    cli('record', 'commit', '--from-git');
+    assert.deepEqual(readJsonSafe(ctx.paths.statePath).packs.W.passed_by.changed_after_review, ['src/app.txt']);
+  } finally {
+    fs.rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
+test('the reviewer stop offers only its own choices and lets a config without review go to commit', () => {
+  const { repoDir, ctx } = setupCtx([{ id: 'W' }], { routing: { tier1: 'tier1-cli', tier2: 'tier2-cli', reviewer: 'self' } });
+  const cli = (...args) => runCli(args, repoDir);
+  try {
+    cli('next');
+    cli('record', 'implement', '--passed');
+    cli('record', 'verify', '--passed', '--allow-self-report');
+    assert.equal(cli('next').gate.reason, 'REVIEWER_INVALID');
+    assert.match(runCliFailure(['resume', '--action', 'commit', '--decision', '先这样'], repoDir).stderr, /审查员对不上时只能选/);
+    ctx.config.review.mode = 'none';
+    writeJsonAtomic(ctx.paths.configPath, ctx.config);
+    const resumed = cli('resume', '--action', 'retry', '--decision', '只有一个 AI');
+    assert.deepEqual([resumed.outcome, resumed.review_skipped], ['ready_to_commit', true]);
+    assert.equal(readJsonSafe(ctx.paths.statePath).packs.W.passed_by.kind, 'no_review');
+  } finally {
+    fs.rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
+test('the acceptance table does not pair new evidence with an older review', () => {
+  const { repoDir, ctx } = setupCtx([ACCEPTANCE_PACK]);
+  const cli = (...args) => runCli(args, repoDir);
+  try {
+    cli('next');
+    cli('record', 'implement', '--passed');
+    cli('record', 'verify', '--passed', '--allow-self-report');
+    const report = path.join(REVIEW_REPORTS, 'older.md');
+    fs.writeFileSync(report, reviewMarkdown('fail', [{ severity: 'HIGH', title: 'other issue' }], acceptanceResults([])));
+    cli('record', 'review', '--report', report, '--reviewer', 'reviewer-cli');
+    cli('record', 'implement', '--passed');
+    cli('evidence');
+    const section = fs.readFileSync(ctx.paths.evidenceMdPath, 'utf8').split('### 8. 验收对照表')[1];
+    assert.match(section, /\| AC1 · 运行 npm test，最后一行是 ok \| 执行者交、审查员核对 \| 没写 \| 这一版还没审 \| {2}\|/);
   } finally {
     fs.rmSync(repoDir, { recursive: true, force: true });
   }

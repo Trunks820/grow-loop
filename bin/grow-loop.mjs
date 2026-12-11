@@ -1070,6 +1070,9 @@ function cmdRecord(sub, flags) {
       return;
     }
     if (Object.keys(executorFlags(flags)).length) throw new Error('Use --report to record the self-review executor.');
+    if (reviewedAcceptance(packDef).length) {
+      throw new Error('审查结果要用审查报告登记：grow-loop record review --report <report.md> --reviewer <审查员>，报告里逐条给验收结论。');
+    }
     let findings = [];
     if (flags['findings-file']) {
       const parsed = JSON.parse(fs.readFileSync(path.resolve(flags['findings-file']), 'utf8'));

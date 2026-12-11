@@ -18,14 +18,23 @@ export function packAcceptance(packDef) {
   const details = new Map((Array.isArray(packDef?.acceptance_details) ? packDef.acceptance_details : [])
     .filter((detail) => typeof detail?.id === 'string')
     .map((detail) => [detail.id, detail]));
-  const criteria = Array.isArray(packDef?.acceptance_criteria) ? packDef.acceptance_criteria : [];
-  return criteria.filter((entry) => typeof entry === 'string' && entry.trim()).map((entry, index) => {
-    const match = entry.match(/^(\S+?)\s+·\s+([\s\S]+)$/);
-    const id = match?.[1] ?? `AC${index + 1}`;
+  const criteria = (Array.isArray(packDef?.acceptance_criteria) ? packDef.acceptance_criteria : [])
+    .filter((entry) => typeof entry === 'string' && entry.trim())
+    .map((entry) => entry.match(/^(\S+?)\s+·\s+([\s\S]+)$/) ?? [null, null, entry]);
+  // A criterion without an ID gets the next number no other criterion uses.
+  const used = new Set(criteria.map(([, id]) => id).filter(Boolean));
+  let next = 1;
+  const freeId = () => {
+    while (used.has(`AC${next}`)) next += 1;
+    used.add(`AC${next}`);
+    return `AC${next}`;
+  };
+  return criteria.map((match) => {
+    const id = match[1] ?? freeId();
     const detail = details.get(id);
     return {
       id,
-      text: (match?.[2] ?? entry).trim(),
+      text: match[2].trim(),
       evidence: Array.isArray(detail?.evidence) ? detail.evidence.filter((type) => typeof type === 'string') : [],
       checker: detail?.checker === 'human' ? 'human' : 'ai'
     };

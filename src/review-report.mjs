@@ -158,8 +158,13 @@ export function parseReviewReport(markdown, blockingSeverities = getBlockingRevi
       });
     }
   }
-  if (acceptanceIds?.length) {
+  if (acceptanceIds) {
     const given = (acceptance ?? []).map(({ id }) => id);
+    for (const { id, result, evidence } of acceptance ?? []) {
+      if (result === 'pass' && acceptanceIds.includes(id) && !evidence?.trim()) {
+        errors.push(`acceptance: ${id} 给了 pass，但没写在哪核对到的证据（evidence）。`);
+      }
+    }
     for (const id of acceptanceIds.filter((criterion) => !given.includes(criterion))) {
       errors.push(`acceptance: 漏了 ${id} 的结论（每条不是人验的验收都要给 pass、fail 或 no_evidence）。`);
     }
@@ -170,9 +175,10 @@ export function parseReviewReport(markdown, blockingSeverities = getBlockingRevi
 
   const blocking = new Set(blockingSeverities);
   const blockingIndex = findings.findIndex(({ severity }) => blocking.has(severity));
-  if (verdict === 'FAIL' && blockingIndex === -1) {
+  const acceptanceBlocks = (acceptance ?? []).some(({ result }) => result && result !== 'pass');
+  if (verdict === 'FAIL' && blockingIndex === -1 && !acceptanceBlocks) {
     const blockingLabels = [...blocking].join(', ') || 'none';
-    errors.push(`${location}, findings: FAIL requires at least one configured blocking finding (blocking severities: ${blockingLabels}).`);
+    errors.push(`${location}, findings: FAIL requires at least one configured blocking finding or a criterion that did not pass (blocking severities: ${blockingLabels}).`);
   }
   if (verdict === 'PASS' && blockingIndex !== -1) {
     errors.push(`${location}, finding ${blockingIndex + 1}, severity: PASS cannot include ${findings[blockingIndex].severity} when it is configured to block.`);

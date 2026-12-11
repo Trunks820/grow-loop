@@ -272,7 +272,10 @@ export function generateEvidencePack(ctx, outputPath) {
     acceptancePacks += 1;
     const note = finalImplementations.get(id)?.completion_note;
     const executorEvidence = acceptanceEvidenceFromNote(note?.verification, acceptance.map(({ id: criterion }) => criterion));
-    const review = events.findLast((event) => event.type === 'review_recorded' && event.pack_id === id && Array.isArray(event.acceptance));
+    // Only a review of the last implementation judges the evidence beside it.
+    const implementedAt = events.lastIndexOf(finalImplementations.get(id));
+    const review = events.findLast((event, index) => index > implementedAt && event.type === 'review_recorded'
+      && event.pack_id === id && Array.isArray(event.acceptance));
     const results = new Map((review?.acceptance ?? []).map((item) => [item.id, item]));
     lines.push(`#### ${esc(id)} · ${esc(state.packs[id].title)}`, '');
     lines.push('| 验收 | 谁来验 | 执行者给的证据 | 审查员结论 | 你确认 |');
@@ -280,7 +283,7 @@ export function generateEvidencePack(ctx, outputPath) {
     for (const { id: criterion, text, checker } of acceptance) {
       const result = results.get(criterion);
       const reviewer = checker === 'human' ? '人验'
-        : result ? `${resultLabels[result.result] ?? result.result}${result.evidence || result.note ? `：${result.evidence || result.note}` : ''}` : '还没审';
+        : result ? `${resultLabels[result.result] ?? result.result}${result.evidence || result.note ? `：${result.evidence || result.note}` : ''}` : '这一版还没审';
       const given = executorEvidence.get(criterion) ?? (checker === 'human' ? '人验' : '没写');
       lines.push(`| ${esc(`${criterion} · ${text}`)} | ${checker === 'human' ? '你' : '执行者交、审查员核对'} | ${esc(given)} | ${esc(reviewer)} |  |`);
     }

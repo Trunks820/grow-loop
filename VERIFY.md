@@ -60,7 +60,7 @@ node scripts/practice.mjs events --out <目录> [--last 6] [--types implement_co
 
 ```sh
 node bin/grow-loop.mjs review withdraw --finding 2 --missing-locator --reason "文件不存在" --repo <目录>   # 会被拒
-echo 第 1 次开发 > <别处>/quote.txt
+node -e "require('fs').writeFileSync(process.argv[1], '第 1 次开发')" <别处>/quote.txt
 node bin/grow-loop.mjs review withdraw --finding 2 --diff-quote <别处>/quote.txt --reason "第一行已经写了" --repo <目录>
 node bin/grow-loop.mjs review withdraw --finding 1 --missing-locator --reason "文件不存在" --repo <目录>
 node bin/grow-loop.mjs report --repo <目录>
