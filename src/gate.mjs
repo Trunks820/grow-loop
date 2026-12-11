@@ -15,6 +15,7 @@ export const ALLOWED_GATE_REASONS = Object.freeze({
   INFRA_BLOCKED: 'INFRA_BLOCKED',       // Quota exhausted (429), auth expired, missing CLI
   EXECUTOR_BLOCKED: 'EXECUTOR_BLOCKED', // Executor reported that the package goal is unfinished
   OUT_OF_SCOPE_CHANGE: 'OUT_OF_SCOPE_CHANGE', // Worktree changes outside the approved package scope
+  REVIEWER_INVALID: 'REVIEWER_INVALID', // Reviewer is the coordinator, an implementer, or has no registered model
   RELEASE: 'RELEASE'                    // Push, merge to main branch, deploy
 });
 

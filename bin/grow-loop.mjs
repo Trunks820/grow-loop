@@ -32,6 +32,7 @@ import {
   getPackDef,
   getRepairRounds,
   getTierReviews,
+  pauseForReviewer,
   recordCommitOutcome,
   recordExternalCompletion,
   recordInfraFailure,
@@ -42,6 +43,7 @@ import {
   requirePackFields,
   resolveTierInstance,
   resumeFromGate,
+  reviewerProblem,
   startOrAdvanceActivePack
 } from '../src/router.mjs';
 import { describeToolFailure, EXECUTABLE_NOT_FOUND, reportsToolProblem, SOFT_INFRA_ERRORS, TOOL_REPORTED_ERROR, TOOL_SILENT_EXIT } from '../src/adapters/base.mjs';
@@ -575,6 +577,9 @@ function cmdLesson(sub, flags) {
 function recordReviewReport(ctx, { packId, reportPath, reviewer, reviewerModel, reviewRound, runId, executor, dispatch }) {
   let markdown;
   let report;
+  const pack = ctx.state.packs[packId || ctx.state.active_pack_id];
+  const problem = pack && reviewerProblem(ctx, pack, reviewer);
+  if (problem) report = { errors: [problem] };
   try {
     markdown = fs.readFileSync(reportPath, 'utf8');
   } catch (error) {
@@ -703,6 +708,14 @@ async function cmdDispatch(flags) {
   const gitCheck = checkPackGit(ctx, pack, packDef, readOnly);
   if (gitCheck.action === 'PAUSE_FOR_HUMAN') {
     outJson(gitCheck);
+    return;
+  }
+  const reviewer = readOnly ? reviewerProblem(ctx, pack, instanceId) : null;
+  if (reviewer && flags.instance) throw new Error(reviewer);
+  if (reviewer) {
+    // A configured reviewer that does not qualify stops before anything runs; nothing is charged.
+    const paused = pauseForReviewer(ctx, pack, instanceId, reviewer);
+    outJson({ ...buildNextDirective(ctx, pack, packDef), transition: paused });
     return;
   }
   const inflight = pack.inflight_run;

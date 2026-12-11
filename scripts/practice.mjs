@@ -45,8 +45,7 @@ const SCENARIOS = {
     implement: ['silent', 'write']
   },
   'self-review': {
-    summary: '审查员配成了总控自己（self），由总控交审查报告',
-    reviewer: 'self'
+    summary: '总控没派审查员，自己交了一份审查报告'
   },
   'reviewer-no-model': {
     summary: '审查员没在配置里登记模型',

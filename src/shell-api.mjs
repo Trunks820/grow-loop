@@ -4,7 +4,7 @@ import { packNeeds } from './handoff.mjs';
 import { loadLessons } from './lessons.mjs';
 import { buildRedactor } from './redact.mjs';
 import { EXECUTABLE_NOT_FOUND, infraErrorLabel, TOOL_SILENT_EXIT } from './adapters/base.mjs';
-import { getBudgets, getPackDef, getTierReviews, resumeFromGate, TIER_LABELS, tierKey } from './router.mjs';
+import { getBudgets, getPackDef, getTierReviews, resumeFromGate, reviewerProblem, TIER_LABELS, tierKey } from './router.mjs';
 import { parseBlockedParts } from './task-builder.mjs';
 import { checkDependencies, explainBlock, selectActivePack } from './schedule.mjs';
 import { readJsonSafe, readManifest, syncManifestIntoState, writeManifestWithReason } from './state.mjs';
@@ -70,6 +70,11 @@ const GATE_COPY = {
     revert: ['我已撤掉这些改动，继续', null, 'loop 复查确实撤掉了，再从暂停前的阶段继续。'],
     ignore: ['这些不是本包改的，放行', '请填写确认这些改动不属于本包的原话。', '记下这些改动不属于本包，放行后继续。'],
     recommend: [null, '本包确实需要改这些文件就扩范围；是误改就撤掉后选「我已撤掉」；是你自己在别处改的就放行。']
+  },
+  REVIEWER_INVALID: {
+    title: '审查员对不上，派不了审查',
+    retry: ['改好配置后重新检查', null, '重新读配置，审查员对得上就派审查，不占审查次数。'],
+    recommend: ['retry', '照上面说的改配置后重新检查；或者换一个对得上的审查员。']
   },
   RELEASE: {
     title: '发布相关操作需要你批准',
@@ -243,6 +248,13 @@ function gateFacts(ctx, pack) {
         state: ['外部提交：', bullets((gate.external_commits ?? []).map(({ sha, files }) => `${sha}（${files.join('、')}）`)),
           '冲突文件：', bullets(gate.conflicting_files ?? [])]
       };
+    case 'REVIEWER_INVALID':
+      return {
+        why: gate.problem ?? gate.summary,
+        state: [`要审的是${TIER_LABELS[tierKey(pack.current_tier)]}改完的这一版，测试已经过了。`,
+          '审查员要满足三条：不是总控自己，没写过这个包的代码，在配置里登记了模型。',
+          '只有一个 AI 时，可以在配置里把 review.mode 设成 none，提交记录会写明没审。']
+      };
     case 'OUT_OF_SCOPE_CHANGE': {
       const state = [bullets(gate.out_of_scope_files.map(({ path, status }) => `${path}（${gitStatusLabel(status)}）`))];
       if (gate.worktree_notice) {
@@ -275,11 +287,16 @@ function gateQuestion(ctx, pack) {
   const effects = [];
   const options = (gate.allowed_resume_actions ?? []).flatMap((action) => {
     if (action === 'switch_instance') {
-      const currentInstance = gate.reason === 'INFRA_BLOCKED' && gate.resume_status === 'REVIEW'
+      const currentInstance = gate.resume_status === 'REVIEW' && ['INFRA_BLOCKED', 'REVIEWER_INVALID'].includes(gate.reason)
         ? pack.review_instance : pack.active_instance;
+      // Offer only reviewers that would pass the check.
       const switches = Object.keys(ctx.config?.executors ?? {}).filter((id) => id !== currentInstance)
+        .filter((id) => gate.reason !== 'REVIEWER_INVALID' || !reviewerProblem(ctx, pack, id))
         .map((id) => option(switchOptionId(id), `改用 ${redactor.redactString(id)} 并重新执行`));
-      if (switches.length) effects.push('- 「改用 … 并重新执行」：换成选中的执行工具从头执行，不扣修复次数。');
+      if (switches.length) {
+        effects.push(gate.resume_status === 'REVIEW' ? '- 「改用 … 并重新执行」：换成选中的审查员来审，不占审查次数。'
+          : '- 「改用 … 并重新执行」：换成选中的执行工具从头执行，不扣修复次数。');
+      }
       return switches;
     }
     const entry = copy[action] ?? [];

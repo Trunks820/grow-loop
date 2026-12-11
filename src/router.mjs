@@ -1,6 +1,6 @@
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { appendEvent, expandPackScope, invalidateSession, readJsonSafe, readVerificationBaseline, rememberSession, saveState, writeJsonAtomic, writeManifestWithReason } from './state.mjs';
+import { appendEvent, expandPackScope, invalidateSession, readEvents, readJsonSafe, readVerificationBaseline, rememberSession, saveState, writeJsonAtomic, writeManifestWithReason } from './state.mjs';
 import { buildRedactor } from './redact.mjs';
 import { packFillSteps, packNeeds } from './handoff.mjs';
 import { parseBlockedParts, taskBriefWarnings } from './task-builder.mjs';
@@ -38,6 +38,42 @@ export function resolveTierInstance(config, tier, pack) {
     return routing.tier2 || routing.tier1 || 'self';
   }
   return routing.tier1 || 'self';
+}
+
+// Who may review: not the coordinator, not one of this package's implementers, and with a model in the
+// config, so the record says who reviewed with what. Returns the problem in words, or null.
+export function reviewerProblem(ctx, pack, reviewer) {
+  const cfg = ctx.config?.executors?.[reviewer];
+  if (reviewer === 'self' || cfg?.kind === 'self') return `审查员不能是总控自己（「${reviewer}」）。`;
+  if (pack && packImplementers(ctx, pack).has(reviewer)) return `审查员「${reviewer}」写过这个包的代码，不能审自己写的。`;
+  if (!cfg) return `审查员「${reviewer}」不在配置的 executors 里。`;
+  if (typeof cfg.model !== 'string' || !cfg.model.trim()) {
+    return `审查员「${reviewer}」没在配置里登记模型：在 ${ctx.paths?.configPath ?? 'config.json'} 的 executors.${reviewer} 里写上 "model"。`;
+  }
+  return null;
+}
+
+function packImplementers(ctx, pack) {
+  const instances = new Set([pack.active_instance].filter(Boolean));
+  const events = ctx.paths?.eventsPath ? readEvents(ctx.paths.eventsPath) : [];
+  for (const { type, pack_id: packId, stage, instance } of events) {
+    if (packId !== pack.id || !instance) continue;
+    if (['implement_completed', 'implement_blocked'].includes(type) || (type === 'dispatch_started' && stage === 'implement')) {
+      instances.add(instance);
+    }
+  }
+  return instances;
+}
+
+export function pauseForReviewer(ctx, pack, reviewer, problem) {
+  const gate = createGate(ALLOWED_GATE_REASONS.REVIEWER_INVALID, `${pack.id} 派不了审查：${problem}`, {
+    recommended_action: 'retry',
+    allowed_resume_actions: ['retry', 'switch_instance', 'abort']
+  });
+  Object.assign(gate, { resume_status: 'REVIEW', instance: reviewer, problem });
+  pack.review_instance = reviewer;
+  pauseForHuman(ctx, pack, gate);
+  return { outcome: 'paused_reviewer_invalid', gate: pack.gate, question: buildQuestion(ctx, pack) };
 }
 
 export function getPackDef(manifest, packId) {
@@ -336,6 +372,11 @@ export function buildNextDirective(ctx, pack, packDef) {
   if (pack.status === 'REVIEW') {
     const nextRound = pack.review_rounds + 1;
     const reviewerInstance = resolveTierInstance(config, 'reviewer', pack);
+    const problem = reviewerProblem(ctx, pack, reviewerInstance);
+    if (problem) {
+      pauseForReviewer(ctx, pack, reviewerInstance, problem);
+      return buildNextDirective(ctx, pack, packDef);
+    }
     return {
       action: 'REVIEW',
       ...packInfo,
@@ -944,7 +985,9 @@ export function recordReviewOutcome(ctx, payload) {
   const { blockingSeverities } = budgets;
   const selfReviewer = pack.inflight_run?.kind === 'self' && pack.inflight_run.stage === 'review'
     ? pack.inflight_run.instance : null;
-  const reviewer = payload.reviewer || selfReviewer || resolveTierInstance(config, 'reviewer');
+  const reviewer = payload.reviewer || selfReviewer || resolveTierInstance(config, 'reviewer', pack);
+  const problem = reviewerProblem(ctx, pack, reviewer);
+  if (problem) throw new Error(`审查结果没记：${problem}`);
   const { executor, selfRunId } = completeSelfRun(ctx, pack, 'review', payload, 'completed', selfReviewer || reviewer);
   const reviewerModel = payload.reviewerModel === undefined ? executor.executor_model : payload.reviewerModel;
   const summary = redactor.redactString(payload.summary || '');
@@ -1341,7 +1384,8 @@ export function resumeFromGate(ctx, { packId, action, decision, instance }) {
   } else if (act === 'continue') {
     throw new Error('Use --action continue for an EXECUTOR_BLOCKED gate.');
   }
-  const retryReview = gateReason === ALLOWED_GATE_REASONS.INFRA_BLOCKED && prevGate.resume_status === 'REVIEW';
+  const retryReview = prevGate?.resume_status === 'REVIEW'
+    && [ALLOWED_GATE_REASONS.INFRA_BLOCKED, ALLOWED_GATE_REASONS.REVIEWER_INVALID].includes(gateReason);
   if (prevGate?.infra_error === EXECUTABLE_NOT_FOUND) {
     if (!prevGate.allowed_resume_actions.includes(act)) {
       throw new Error('Use --action retry, switch_instance or abort for an INFRA_BLOCKED gate.');
@@ -1403,6 +1447,7 @@ export function resumeFromGate(ctx, { packId, action, decision, instance }) {
 
   if (retryReview && (act === 'retry' || act === 'switch_instance')) {
     if (act === 'switch_instance') pack.review_instance = instance;
+    else if (gateReason === ALLOWED_GATE_REASONS.REVIEWER_INVALID) delete pack.review_instance;
     pack.gate = null;
     pack.status = 'REVIEW';
     saveState(stateDir, state);

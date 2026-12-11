@@ -92,6 +92,7 @@
 | `EXECUTOR_BLOCKED` | 正文显示执行者没做完的原因（固定两行：卡在哪、需要人做什么；没写第二行时正文会提示）。`continue` 在扩范围或补好条件后让执行者接着写（原话必填，不扣修复次数），`retry` 用当前实例从头重新执行，`approve` 确认代码已写完并接受现有改动进入验证，`switch_instance:<标识>` 换一个已配置的实例重新实现，`abort` 终止。 |
 | `EXTERNAL_COMMIT` | 正文列出外部提交及其文件、冲突文件。`approve` 以当前 Git HEAD 为基线并回到原阶段（必填），`abort` 终止。 |
 | `OUT_OF_SCOPE_CHANGE` | 正文用中文显示范围外文件的 Git 状态。`expand` 将列出的文件加入包范围（必填），`revert` 确认改动已撤掉，`ignore` 将非本包改动的当前内容记入开工快照（必填，登记提交时仍按范围外文件检查），`abort` 终止。越界复查通过后回到验证或准备提交阶段。 |
+| `REVIEWER_INVALID` | 正文写明审查员哪一条对不上：是总控自己、写过这个包的代码，或没在配置里登记模型。`retry` 改好配置后重新检查，`switch_instance:<标识>` 换成一个对得上的审查员（只列对得上的），`abort` 终止。都不占审查次数。 |
 | `RELEASE` | `approve` 记录批准并回到执行阶段，`abort` 终止。 |
 | `MANIFEST_CHANGED` | `confirm` 确认这份清单改动并登记原因（必填）。 |
 | `NEEDS_FILL` | `options` 为空。按正文补齐工作区的 `manifest.json`，确认改动后再运行 `next`。 |

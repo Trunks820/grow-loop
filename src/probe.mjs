@@ -51,8 +51,17 @@ export async function probeAllInstances(ctx, options = {}) {
     probeIntel()
   ]);
 
+  // The configured reviewer is checked the way a review dispatch checks it, before any package runs.
+  const reviewer = config?.routing?.reviewer || config?.routing?.tier2 || config?.routing?.tier1 || 'self';
+  const reviewerCfg = executors[reviewer];
+  const reviewerWarning = reviewer === 'self' || reviewerCfg?.kind === 'self'
+    ? `审查员「${reviewer}」是总控自己，派审查时会停下：在 routing.reviewer 指定另一个执行实例。`
+    : !reviewerCfg ? `审查员「${reviewer}」不在 executors 里。`
+      : !reviewerCfg.model ? `审查员「${reviewer}」没登记模型：在 executors.${reviewer} 里写上 "model"。` : null;
+
   const report = {
     probed_at: new Date().toISOString(),
+    ...(reviewerWarning && { review_warnings: [redactor.redactString(reviewerWarning)] }),
     zero_custody_notice: 'Probes inspect local CLI presence/status only. No credential files read; no paid LLM calls made. Probe OK does not guarantee server quota.',
     instances: results,
     code_intel: codeIntel

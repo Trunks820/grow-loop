@@ -52,7 +52,7 @@ grow-loop init --manifest delivery.json --profile standard-test   # or --handoff
 grow-loop import --handoff followup.json --reason "Append the approved follow-up packages"
 ```
 
-In the state directory's `config.json`, map `routing.tier1`, `routing.tier2`, and `routing.reviewer` to [executors](docs/ADAPTER-SPEC.md#1-executor-instances), with a reviewer model different from the implementer's. Set the [verification commands](docs/UPSTREAM-BRIDGE.md#verification-settings). If `verification.baseline` is configured, run `grow-loop verify --record-baseline` before the first package. Run `grow-loop probe`.
+In the state directory's `config.json`, map `routing.tier1`, `routing.tier2`, and `routing.reviewer` to [executors](docs/ADAPTER-SPEC.md#1-executor-instances), with a reviewer model different from the implementer's. The reviewer cannot be `self` or one of the package's implementers and needs a `model` in its executor entry; otherwise the review pauses at `REVIEWER_INVALID`. With only one AI, set `review.mode` to `none` and the commit record says no review ran. Set the [verification commands](docs/UPSTREAM-BRIDGE.md#verification-settings). If `verification.baseline` is configured, run `grow-loop verify --record-baseline` before the first package. Run `grow-loop probe`.
 
 ### Step 1 — Read the code and complete the package brief
 
@@ -91,7 +91,7 @@ Run `grow-loop verify` and read the logs before any repair. For an environment f
 
 ### Step 4 — Close the package with read-only review
 
-Run `grow-loop dispatch --stage review`. The report gives a result for each acceptance criterion; a report missing one is sent back. With `self`, write the report to the path in the task and run `grow-loop record review --report <report.md>`. Fix a rejected report and resubmit. On a pass, re-report unresolved in-round items under their original titles. [Report format](docs/ADAPTER-SPEC.md#closing-review-reports)
+Run `grow-loop dispatch --stage review`. The report gives a result for each acceptance criterion; a report missing one is sent back. Do not write the review yourself: a report recorded as `self` is refused. If an adapter returns no `final_md`, save the reviewer's report and run `grow-loop record review --report <report.md> --reviewer <instance>`. Fix a rejected report and resubmit. On a pass, re-report unresolved in-round items under their original titles. [Report format](docs/ADAPTER-SPEC.md#closing-review-reports)
 
 ### Step 5 — Confirm and scope lesson drafts
 

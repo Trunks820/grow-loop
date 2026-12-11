@@ -171,7 +171,7 @@ See the coordinator protocol for the [external commit gate](../SKILL.md#step-7--
 
 ### Closing review reports
 
-A completed review adapter can return the path to its final message as `final_md`. `grow-loop dispatch --stage review` reads that file, records the verdict and findings, and uses the dispatched instance and its configured `model` as the reviewer identity. For a self-review or an adapter without `final_md`, save the same report and run `grow-loop record review --report <report.md>`. Self-review uses the dispatched instance, or `self` for reviews submitted without dispatch. Use `--reviewer <instance>` to supply the reviewer identity.
+A completed review adapter can return the path to its final message as `final_md`. `grow-loop dispatch --stage review` reads that file, records the verdict and findings, and uses the dispatched instance and its configured `model` as the reviewer identity. For an adapter without `final_md`, save the same report and run `grow-loop record review --report <report.md> --reviewer <instance>`. A report without `--reviewer` is recorded as `self`. The reviewer must not be `self` (or any instance of kind `self`), must not be one of the package's implementers, and must have a `model` in its executor entry; otherwise the report is refused without using a review, and a review dispatch pauses at `REVIEWER_INVALID` before anything runs. `grow-loop probe` lists a configured reviewer that fails these checks under `review_warnings`.
 
 Write one standalone `VERDICT: PASS` or `VERDICT: FAIL` line. Surrounding whitespace and whole-line Markdown bold are allowed. Follow it with exactly one fenced `json` block.
 

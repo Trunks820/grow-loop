@@ -166,6 +166,15 @@ function startablePack(pack) {
   };
 }
 
+// A reviewer must not be the coordinator and needs a model, so the fixture reviewer is an external CLI.
+const FIXTURE_REVIEWER = { kind: 'custom-cmd', label: 'Reviewer Mock', executable: process.execPath, model: 'reviewer-mock-model' };
+
+function useFixtureReviewer(cfg) {
+  cfg.executors = { ...cfg.executors, 'fixture-reviewer': FIXTURE_REVIEWER };
+  cfg.routing = { ...cfg.routing, reviewer: 'fixture-reviewer' };
+  return cfg;
+}
+
 function setupCtx(packs, configOverrides = {}) {
   const repoDir = makeTempDir('grow-loop-repo-');
   const stateDir = resolveStateDir(repoDir);
@@ -184,7 +193,7 @@ function setupCtx(packs, configOverrides = {}) {
       'tier1-cli': { kind: 'self', label: 'Tier1 Mock', fallback_instance: 'tier1-backup' },
       'tier1-backup': { kind: 'self', label: 'Tier1 Fallback' },
       'tier2-cli': { kind: 'self', label: 'Tier2 Mock' },
-      'reviewer-cli': { kind: 'self', label: 'Reviewer Mock' },
+      'reviewer-cli': FIXTURE_REVIEWER,
       ...(configOverrides.executors || {})
     }
   };
@@ -741,7 +750,7 @@ test('package selection follows dependencies, keeps started packages, and explai
     pack.status = status;
     if (status === 'PAUSED_FOR_HUMAN') pack.gate = { reason: ALLOWED_GATE_REASONS.AMBIGUITY, allowed_resume_actions: ['approve'] };
     state.active_pack_id = active;
-    return buildNextDirective({ stateDir, config: {}, state, manifest }, pack, manifest.packs[1]);
+    return buildNextDirective({ stateDir, config: useFixtureReviewer({}), state, manifest }, pack, manifest.packs[1]);
   };
   try {
     assert.equal(directive('IMPLEMENT', 'B').next_command, 'grow-loop dispatch --dry-run (then grow-loop dispatch)');
@@ -797,6 +806,8 @@ test('next runs a reverse-ordered plan through the full flow in dependency order
       { id: 'W4', title: 'Docs', scope_files: ['docs.txt'] }
     ].map(startablePack) });
     cli('init', '--manifest', planPath);
+    const planConfig = path.join(repoDir, '.loop', 'config.json');
+    writeJsonAtomic(planConfig, useFixtureReviewer(readJsonSafe(planConfig)));
     fixtureCommit(repoDir, 'fixture baseline', '.gitignore');
 
     const gate = cli('next');
@@ -1440,7 +1451,7 @@ test('running Codex dispatch keeps its task and route while final markdown produ
     assert.match(fs.readFileSync(path.join(preview.run_dir, 'task.md'), 'utf8'), /src\/b\.mjs/);
     const review = runCliFailure(['dispatch', '--stage', 'review', '--instance', 'tier1-cli'], repoDir);
     assert.equal(review.status, 1);
-    assert.equal(JSON.parse(review.stdout).transition.outcome, 'review_report_invalid');
+    assert.match(review.stderr, /审查员「tier1-cli」写过这个包的代码，不能审自己写的。/);
     assert.deepEqual(cli('status').open_todos, todos);
 
     cli('pack', 'tier', '--id', 'A', '--tier', 'tier1', '--reason', '一档再核对一次');
@@ -2002,10 +2013,11 @@ test('custom-cmd dispatch renders the model, captures full-log session IDs, and 
       session_id_pattern: 'Session ID: ([a-z$&-]+)',
       final_file: '{{run_dir}}/reply.md'
     };
+    ctx.config.executors['review-cmd'] = { ...ctx.config.executors['tier1-cli'] };
     writeJsonAtomic(ctx.paths.configPath, ctx.config);
     cli('next');
 
-    const review = cli('dispatch', '--dry-run', '--stage', 'review', '--instance', 'tier1-cli', '--resume', 'review-session');
+    const review = cli('dispatch', '--dry-run', '--stage', 'review', '--instance', 'review-cmd', '--resume', 'review-session');
     assert.deepEqual(review.dry_run.args.slice(3), ['--review-model=fixture-model', '--resume', 'review-session', '--resume-model=fixture-model']);
     const preview = cli('dispatch', '--dry-run');
     assert.equal(preview.dry_run.args[1], 'fixture-model');
@@ -2531,7 +2543,7 @@ test('a missing executable pauses implementation and review with a Chinese reaso
   try {
     ctx.config.routing.on_infra_failure = 'fallback';
     ctx.config.executors['tier1-cli'] = { kind: 'codex', executable, fallback_instance: 'tier1-backup' };
-    ctx.config.executors['reviewer-cli'] = { kind: 'claude', executable };
+    ctx.config.executors['reviewer-cli'] = { kind: 'claude', executable, model: 'fixture-review-model' };
     writeJsonAtomic(ctx.paths.configPath, ctx.config);
     cli('next');
     const probe = cli('probe').instances.find(({ instance_id }) => instance_id === 'tier1-cli');
@@ -2674,7 +2686,7 @@ test('grow-loop verify runs configured commands itself; self-reported passes nee
     const cfg = JSON.parse(fs.readFileSync(configPath, 'utf8'));
     fs.writeFileSync(path.join(repoDir, 'check.mjs'), "import fs from 'node:fs';\nif (!fs.existsSync('fixed.txt')) { console.error('assertion failed: fixed.txt missing'); process.exit(3); }\n", 'utf8');
     cfg.verification.commands = [`${shellQuote(process.execPath)} --version`, `${shellQuote(process.execPath)} check.mjs`];
-    writeJsonAtomic(configPath, cfg);
+    writeJsonAtomic(configPath, useFixtureReviewer(cfg));
 
     // Placeholders are not runnable commands
     assert.deepEqual(getVerificationCommands({ verification: { commands: ['# Replace me', '  '] } }), []);
@@ -3206,7 +3218,7 @@ test('review reports validate the conclusion, JSON fence and findings with locat
   }
 });
 
-test('dispatch records valid reviews, rejects invalid reports, and settles in-round tech debt after self-review', () => {
+test('dispatch records valid reviews, rejects invalid reports and self-reviews, and settles in-round tech debt', () => {
   const { repoDir, ctx } = setupCtx([{ id: 'W5', scope_files: ['src/retry.mjs'] }]);
   const cli = (...args) => runCli(args, repoDir);
   const fail = (...args) => runCliFailure(args, repoDir);
@@ -3299,11 +3311,15 @@ test('dispatch records valid reviews, rejects invalid reports, and settles in-ro
     assert.match(reviewTask, /## 顺手一起修（不阻断）\s+只核对下列条目。仍未修好的按原 `title` 再报一次，已修好的省略。\s+- .*Clarify retry log/);
 
     fs.writeFileSync(report, reviewMarkdown('pass', [findings[2]]));
-    assert.equal(cli('record', 'review', '--report', report).outcome, 'review_passed');
+    // The coordinator's own report is refused and uses no review.
+    const selfReview = fail('record', 'review', '--report', report);
+    assert.match(JSON.parse(selfReview.stdout).errors.join('\n'), /审查员不能是总控自己（「self」）/);
+    assert.equal(readPack().review_rounds, 1);
+    assert.equal(cli('record', 'review', '--report', report, '--reviewer', 'reviewer-cli').outcome, 'review_passed');
     assert.equal(readPack().status, 'READY_TO_COMMIT');
     assert.equal(readPack().review_rounds, 2);
-    assert.equal(readPack().last_review.reviewer, 'self');
-    assert.equal(readPack().last_review.reviewer_model, 'host-review-model');
+    assert.equal(readPack().last_review.reviewer, 'reviewer-cli');
+    assert.equal(readPack().last_review.reviewer_model, 'review-model');
     const debt = readJsonSafe(ctx.paths.techDebtJsonPath);
     assert.equal(debt.legacy_markdown, legacy);
     assert.deepEqual(debt.items.map(({ finding, status, fixed_in_pack }) => [finding.title, status, fixed_in_pack]), [
@@ -3315,7 +3331,7 @@ test('dispatch records valid reviews, rejects invalid reports, and settles in-ro
     assert.match(rendered, /\[MEDIUM\].*Forward elapsed time — 待办/);
     const outcomes = readEvents(ctx.paths.eventsPath).filter(({ type }) => type === 'review_recorded');
     assert.deepEqual(outcomes.map(({ reviewer: instance, reviewer_model: model, verdict }) => [instance, model, verdict]), [
-      ['reviewer-cli', 'review-model', 'FAIL'], ['self', 'host-review-model', 'PASS']
+      ['reviewer-cli', 'review-model', 'FAIL'], ['reviewer-cli', 'review-model', 'PASS']
     ]);
   } finally {
     fs.rmSync(repoDir, { recursive: true, force: true });
@@ -3447,12 +3463,12 @@ test('review report validation, routing and task briefs share configured blockin
     const task = fs.readFileSync(path.join(preview.run_dir, 'task.md'), 'utf8');
     assert.match(task, /Use `FAIL` if any finding is `MEDIUM`/);
     fs.writeFileSync(report, reviewMarkdown('pass', [medium]));
-    const invalid = runCliFailure(['record', 'review', '--report', report], repoDir);
+    const invalid = runCliFailure(['record', 'review', '--report', report, '--reviewer', 'reviewer-cli'], repoDir);
     assert.match(JSON.parse(invalid.stdout).errors.join('\n'), /PASS cannot include/);
     assert.equal(readJsonSafe(ctx.paths.statePath).packs.W.review_rounds, 0);
 
     fs.writeFileSync(report, reviewMarkdown('fail', [medium, high]));
-    assert.equal(cli('record', 'review', '--report', report).outcome, 'repair_tier1');
+    assert.equal(cli('record', 'review', '--report', report, '--reviewer', 'reviewer-cli').outcome, 'repair_tier1');
     const pack = readJsonSafe(ctx.paths.statePath).packs.W;
     assert.deepEqual(pack.pending_blocking_findings, [medium]);
     const [draft] = readJsonSafe(ctx.paths.lessonsJsonPath).items;
@@ -3460,7 +3476,7 @@ test('review report validation, routing and task briefs share configured blockin
     cli('record', 'implement', '--passed');
     cli('record', 'verify', '--passed');
     fs.writeFileSync(report, reviewMarkdown('pass', [high]));
-    assert.equal(cli('record', 'review', '--report', report).outcome, 'review_passed');
+    assert.equal(cli('record', 'review', '--report', report, '--reviewer', 'reviewer-cli').outcome, 'review_passed');
     assert.equal(readJsonSafe(ctx.paths.techDebtJsonPath).items[0].status, 'PENDING');
   } finally {
     fs.rmSync(repoDir, { recursive: true, force: true });
@@ -4021,7 +4037,7 @@ test('full CLI E2E flow: init -> probe -> next -> dispatch dry-run -> record -> 
     cfg.executors = { self: { kind: 'self', label: 'Host Harness' } };
     cfg.routing.tier1 = 'self';
     cfg.routing.tier2 = 'self';
-    cfg.routing.reviewer = 'self';
+    useFixtureReviewer(cfg);
     cfg.code_intel = { tool: 'none' };
     cfg.verification.commands = [`${shellQuote(process.execPath)} --check hello.js`];
     writeJsonAtomic(configPath, cfg);
@@ -4191,7 +4207,7 @@ test('Codex saves a split thread.started event before exit and resumes after int
   }
 });
 
-test('self dispatch records implementation and review time and commit checks flag a fixture screenshot', () => {
+test('self dispatch records implementation time, refuses a self review, and commit checks flag a fixture screenshot', () => {
   const root = makeTempDir('grow-loop-w7-artifacts-');
   const repoDir = path.join(root, 'repo');
   const stateDir = path.join(root, 'loop');
@@ -4252,32 +4268,40 @@ test('self dispatch records implementation and review time and commit checks fla
     assert.equal(saved().inflight_run, null);
     assert.equal(cli('verify').passed, true);
 
+    // The coordinator cannot review its own package: the review stops before anything runs.
+    const refused = cli('dispatch', '--stage', 'review');
+    assert.equal(refused.action, 'PAUSE_FOR_HUMAN');
+    assert.equal(refused.gate.reason, 'REVIEWER_INVALID');
+    assert.match(refused.question.body, /为什么停：审查员不能是总控自己（「self」）。/);
+    assert.equal(saved().review_rounds, 0);
+    const reviewerMock = path.join(root, 'reviewer.cjs');
+    fs.writeFileSync(reviewerMock, [
+      "if (process.argv.includes('--version')) { console.log('fixture-reviewer 1.0'); process.exit(0); }",
+      `process.stdout.write(${JSON.stringify(reviewMarkdown('pass', []))});`
+    ].join('\n'));
+    cfg.executors.reviewer = { kind: 'custom-cmd', executable: process.execPath, args: [reviewerMock], model: 'review-model', pass_stdin: false };
+    cfg.routing.reviewer = 'reviewer';
+    writeJsonAtomic(paths.configPath, cfg);
+    // The new reviewer adds a choice, so the question is read again before answering.
+    const refreshed = cli('status', '--format', 'shell').question;
+    assert.ok(refreshed.options.some(({ label }) => label === '改用 reviewer 并重新执行'));
+    cli('answer', '--question', refreshed.id, '--option', 'retry');
     const reviewPreview = cli('dispatch', '--stage', 'review', '--dry-run');
     manifest.packs[0].preserve_behaviors = ['保留原有输出'];
     writeJsonAtomic(paths.manifestPath, manifest);
     cli('manifest-ack', '--reason', '补录审查要核对的既有行为');
     const review = cli('dispatch', '--stage', 'review');
     assert.equal(review.run_id, reviewPreview.run_id);
-    const shellReview = cli('status', '--format', 'shell');
-    assert.equal(shellReview.now.waiting_for, 'coordinator');
-    assert.equal(shellReview.now.next_command, 'grow-loop record review --report <report.md>');
-    assert.equal(review.result.task_file, reviewPreview.dry_run.task_file);
-    assert.match(fs.readFileSync(review.result.task_file, 'utf8'), /保留原有输出/);
-    const reportPath = path.join(paths.artifactsDir, 'self-pack', 'review.md');
-    fs.writeFileSync(reportPath, reviewMarkdown('pass', []));
-    cli('record', 'review', '--report', reportPath, '--executor-tool', 'host-review',
-      '--executor-model', 'review-model', '--executor-effort', 'medium');
+    assert.equal(review.transition.outcome, 'review_passed');
+    assert.match(fs.readFileSync(path.join(review.run_dir, 'task.md'), 'utf8'), /保留原有输出/);
     const reviewResult = readJsonSafe(path.join(review.run_dir, 'result.json'));
     assert.ok(reviewResult.elapsed_seconds > 0);
-    assert.equal(reviewResult.executor_tool, 'host-review');
-    assert.equal(reviewResult.executor_model, 'review-model');
-    assert.equal(reviewResult.executor_effort, 'medium');
     assert.equal(saved().inflight_run, null);
     const events = readEvents(paths.eventsPath);
     assert.ok(events.some((event) => event.type === 'implement_completed' && event.executor_tool === 'host-codex' &&
       event.executor_model === 'fixture-model' && event.executor_effort === 'high' && event.run_id === impl.run_id));
-    assert.ok(events.some((event) => event.type === 'review_recorded' && event.executor_tool === 'host-review' &&
-      event.executor_model === 'review-model' && event.executor_effort === 'medium' && event.run_id === review.run_id));
+    assert.ok(events.some((event) => event.type === 'review_recorded' && event.reviewer === 'reviewer' &&
+      event.reviewer_model === 'review-model' && event.run_id === review.run_id));
     assert.equal(cli('next').action, 'COMMIT');
     fixtureCommit(repoDir, 'fixture self implementation', 'app.js');
     assert.equal(cli('record', 'commit', '--from-git').outcome, 'committed');
@@ -5278,6 +5302,17 @@ test('停下的问题三段齐全、没有整句英文', async (t) => {
       out_of_scope_files: [{ path: 'README.md', status: 'M' }], resume_status: 'VERIFY'
     }),
     RELEASE: () => pausedWith({ reason: 'RELEASE', summary: '要把分支推到远端', allowed_resume_actions: ['approve', 'abort'] }),
+    REVIEWER_INVALID: () => {
+      const setup = setupCtx([{ id: 'W' }], { routing: { tier1: 'tier1-cli', tier2: 'tier2-cli', reviewer: 'self' } });
+      startOrAdvanceActivePack(setup.ctx);
+      recordImplementOutcome(setup.ctx, { passed: true });
+      recordVerifyOutcome(setup.ctx, { passed: true });
+      const result = startOrAdvanceActivePack(setup.ctx);
+      assert.match(result.question.body, /为什么停：审查员不能是总控自己（「self」）。/);
+      assert.ok(result.question.options.some(({ label }) => label === '改用 reviewer-cli 并重新执行'));
+      assert.ok(!result.question.options.some(({ label }) => label.includes('tier1-cli')));
+      return { setup, result };
+    },
     NEEDS_FILL: () => ({ setup: setupCtx([{ id: 'W', goal: '' }]) }),
     BLOCKED_DEPENDENCY: () => ({ setup: setupCtx([{ id: 'A' }, { id: 'W', depends_on: ['A'] }]) })
   };
