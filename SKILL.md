@@ -91,7 +91,7 @@ Run `grow-loop verify` and read the logs before any repair. For an environment f
 
 ### Step 4 — Close the package with read-only review
 
-Run `grow-loop dispatch --stage review`. The report gives a result for each acceptance criterion; a report missing one is sent back. Do not write the review yourself: a report recorded as `self` is refused. If an adapter returns no `final_md`, save the reviewer's report and run `grow-loop record review --report <report.md> --reviewer <instance>`. Fix a rejected report and resubmit. On a pass, re-report unresolved in-round items under their original titles. [Report format](docs/ADAPTER-SPEC.md#closing-review-reports)
+Run `grow-loop dispatch --stage review`. The report gives a result for each acceptance criterion; a report missing one is sent back. Do not write the review yourself: a report recorded as `self` is refused. If an adapter returns no `final_md`, save the reviewer's report and run `grow-loop record review --report <report.md> --reviewer <instance>`. Fix a rejected report and resubmit. If a blocking finding is plainly wrong, withdraw it before dispatching the repair with `grow-loop review withdraw --finding <n> --reason "<why>" --missing-locator` (its file does not exist) or `--diff-quote <file>` (lines from this package's changes that answer it); the human sees every withdrawal in the report. On a pass, re-report unresolved in-round items under their original titles. [Report format](docs/ADAPTER-SPEC.md#closing-review-reports)
 
 ### Step 5 — Confirm and scope lesson drafts
 

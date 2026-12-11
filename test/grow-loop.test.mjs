@@ -92,7 +92,7 @@ test('documented grow-loop commands and options exist on the CLI', () => {
         const args = example.replace(invocation, '').trim();
         const [, command, subcommand] = args.match(/^([\w-]+)(?:\s+([\w-]+))?/) ?? [];
         if (!command) continue; // Bare CLI name or a placeholder such as <command>.
-        const key = ['pack', 'todo', 'lesson', 'record'].includes(command) ? `${command} ${subcommand ?? ''}`.trim() : command;
+        const key = ['pack', 'todo', 'lesson', 'record', 'review'].includes(command) ? `${command} ${subcommand ?? ''}`.trim() : command;
         const options = commands.get(command.startsWith('--') ? 'help' : key);
         if (!options) {
           problems.push(`${location} unknown command: grow-loop ${key}`);
@@ -5776,5 +5776,100 @@ test('the evidence pack has an acceptance table with the executor evidence, the 
     assert.match(section, /\| AC3 · 回执读起来像人写的 \| 你 \| 人验 \| 人验 \| {2}\|/);
   } finally {
     fs.rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
+test('a wrong review finding can be withdrawn only with evidence the CLI can check', () => {
+  const { repoDir, ctx } = setupCtx([{ id: 'W', scope_files: ['app.txt'] }]);
+  const cli = (...args) => runCli(args, repoDir);
+  const fail = (...args) => runCliFailure(args, repoDir);
+  const report = path.join(repoDir, 'review.md');
+  const quote = path.join(repoDir, 'quote.txt');
+  try {
+    fixtureGit(repoDir, 'init');
+    fs.writeFileSync(path.join(repoDir, 'app.txt'), 'v1\n');
+    fixtureCommit(repoDir, 'init', 'app.txt');
+    cli('next');
+    fs.writeFileSync(path.join(repoDir, 'app.txt'), 'v1\nchecks empty input\n');
+    cli('record', 'implement', '--passed');
+    cli('record', 'verify', '--passed', '--allow-self-report');
+    assert.match(fail('review', 'withdraw', '--finding', '1', '--missing-locator', '--reason', 'x').stderr, /只能在审查没过、还没派修复之前撤回/);
+    fs.writeFileSync(report, reviewMarkdown('fail', [
+      { severity: 'HIGH', title: 'Old API left in legacy.txt', locator: 'src/legacy.txt#oldApi' },
+      { severity: 'HIGH', title: 'No empty-input check', locator: 'app.txt' },
+      { severity: 'HIGH', title: 'Missing retry', locator: 'Retry.run' }
+    ]));
+    cli('record', 'review', '--report', report, '--reviewer', 'reviewer-cli');
+    assert.equal(readJsonSafe(ctx.paths.statePath).packs.W.tier1_repairs, 1);
+    assert.equal(readJsonSafe(ctx.paths.lessonsJsonPath).items.length, 3);
+
+    const withdraw = (...args) => ['review', 'withdraw', ...args, '--reason', '审错了'];
+    assert.match(fail(...withdraw('--finding', '2', '--missing-locator')).stderr, /这个文件存在，不能用这个理由撤：app\.txt/);
+    assert.match(fail(...withdraw('--finding', '3', '--missing-locator')).stderr, /不像文件路径/);
+    assert.match(fail(...withdraw('--finding', '9', '--missing-locator')).stderr, /没有第 9 条挡住的问题/);
+    assert.match(fail(...withdraw('--finding', '1', '--missing-locator', '--diff-quote', quote)).stderr, /exactly one of --missing-locator or --diff-quote/);
+    fs.writeFileSync(quote, 'a line nobody wrote\n');
+    assert.match(fail(...withdraw('--finding', '2', '--diff-quote', quote)).stderr, /贴的这几行不在本包的改动里：a line nobody wrote/);
+
+    // Partial: the repair stays, without the withdrawn finding and its lesson.
+    assert.equal(cli(...withdraw('--finding', '1', '--missing-locator')).remaining, 2);
+    let pack = readJsonSafe(ctx.paths.statePath).packs.W;
+    assert.deepEqual(pack.pending_blocking_findings.map(({ title }) => title), ['No empty-input check', 'Missing retry']);
+    assert.equal(readJsonSafe(ctx.paths.lessonsJsonPath).items.length, 2);
+    const repair = fs.readFileSync(path.join(cli('dispatch', '--dry-run').run_dir, 'task.md'), 'utf8');
+    assert.doesNotMatch(repair, /Old API left in legacy\.txt/);
+
+    fs.writeFileSync(quote, '+checks empty input\n');
+    cli(...withdraw('--finding', '1', '--diff-quote', quote));
+    assert.equal(readJsonSafe(ctx.paths.statePath).packs.W.status, 'IMPLEMENT');
+
+    // Withdrawing the last one undoes the review's repair charge and sends the package to commit.
+    fs.writeFileSync(quote, 'checks empty input\n');
+    const all = cli(...withdraw('--finding', '1', '--diff-quote', quote));
+    assert.deepEqual([all.outcome, all.withdrawn], ['review_passed', 3]);
+    pack = readJsonSafe(ctx.paths.statePath).packs.W;
+    assert.deepEqual([pack.status, pack.tier1_repairs, pack.repair_rounds ?? 0, pack.review_rounds], ['READY_TO_COMMIT', 0, 0, 1]);
+    assert.equal(readJsonSafe(ctx.paths.lessonsJsonPath).items.length, 0);
+    assert.match(runCliText(['report'], repoDir), /- W 撤回 3 条审查意见：「Old API left in legacy\.txt」（审错了）/);
+    fixtureCommit(repoDir, 'W', 'app.txt');
+    cli('record', 'commit', '--from-git');
+    assert.match(runCliText(['report'], repoDir), /审查通过（一档第 1 次，撤回 3 条审错的意见）/);
+  } finally {
+    fs.rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
+test('practice scenarios for batch 2 stop where VERIFY.md says', () => {
+  const root = makeTempDir('grow-loop-practice2-');
+  const practice = (...args) => execFileSync(process.execPath, [path.join(PKG_ROOT, 'scripts', 'practice.mjs'), ...args], { encoding: 'utf8' });
+  const out = (name) => path.join(root, name);
+  const brief = (result) => fs.readFileSync(path.join(result.run_dir, 'task.md'), 'utf8');
+  try {
+    practice('self-review', '--out', out('self'), '--run');
+    assert.match(practice('events', '--out', out('self'), '--types', 'review_report_invalid'), /审查报告无效|review_report_invalid/);
+    assert.match(runCliText(['report'], out('self')), /\| P1 \| 审查中 \| 0 \| 一档审 0 次，二档审 0 次 \|/);
+
+    assert.match(practice('reviewer-no-model', '--out', out('nomodel'), '--run'), /审查员「practice-reviewer」没在配置里登记模型/);
+
+    practice('acceptance-in-review', '--out', out('air'), '--run');
+    const review = brief(runCli(['dispatch', '--stage', 'review', '--dry-run', '--repo', out('air')]));
+    assert.match(review, /## 验收标准（逐条给结论）\n\n- 项目说明书：仓库根目录的 `VERIFY\.md`/);
+    assert.equal((review.match(/^ {2}- 要的证据：/gm) ?? []).length, 3);
+
+    assert.match(practice('review-missing-ac', '--out', out('miss'), '--run'), /漏了 AC3 的结论/);
+
+    practice('missing-evidence', '--out', out('me'), '--run');
+    assert.match(brief(runCli(['dispatch', '--dry-run', '--repo', out('me')])), /## 要修的问题\n- \*\*\[HIGH\]\*\* AC2 没交证据/);
+
+    practice('acceptance-in-review', '--out', out('end'), '--run', '--to-end');
+    runCli(['evidence', '--repo', out('end')]);
+    const table = fs.readFileSync(path.join(out('end'), '.loop', 'evidence.md'), 'utf8').split('### 8. 验收对照表')[1];
+    assert.equal((table.match(/^\| AC\d · .* \| {2}\|$/gm) ?? []).length, 3);
+
+    practice('withdraw-finding', '--out', out('wd'), '--run');
+    assert.match(runCliFailure(['review', 'withdraw', '--finding', '2', '--missing-locator', '--reason', '文件不存在', '--repo', out('wd')]).stderr,
+      /这个文件存在，不能用这个理由撤：src\/app\.txt/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
   }
 });

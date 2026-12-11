@@ -1,14 +1,16 @@
+import fs from 'node:fs';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { appendEvent, expandPackScope, invalidateSession, readEvents, readJsonSafe, readVerificationBaseline, rememberSession, saveState, writeJsonAtomic, writeManifestWithReason } from './state.mjs';
 import { buildRedactor } from './redact.mjs';
+import { repoRelativePath } from './scope-paths.mjs';
 import { packFillSteps, packNeeds } from './handoff.mjs';
 import { parseBlockedParts, taskBriefWarnings } from './task-builder.mjs';
 import { getVerificationCommands } from './verify.mjs';
 import { ALLOWED_GATE_REASONS, createGate, PREFLIGHT_GATE_REASONS } from './gate.mjs';
 import { addLesson, closeLessonsForPack, deferInRoundTechDebt, recordReviewTechDebt, removeLesson, selectLessonsForPack } from './lessons.mjs';
 import { getBlockingReviewSeverities } from './review-report.mjs';
-import { checkExternalCommits, differencesFromReviewed, readCommitFiles, readGitPosition, readWorktreeSnapshot, scanCommitScope, scanOutOfScopeChanges, snapshotReviewedTree } from './git-watch.mjs';
+import { checkExternalCommits, differencesFromReviewed, readCommitFiles, readGitPosition, readPackageAddedLines, readWorktreeSnapshot, scanCommitScope, scanOutOfScopeChanges, snapshotReviewedTree } from './git-watch.mjs';
 import { EXECUTABLE_NOT_FOUND, infraErrorLabel, writeRunResult } from './adapters/base.mjs';
 import { buildQuestion, dispatchStillRunning, NEXT_COMMANDS } from './shell-api.mjs';
 import { checkDependencies, explainBlock, selectActivePack } from './schedule.mjs';
@@ -765,6 +767,7 @@ export function recordImplementOutcome(ctx, payload) {
   const wasRepair = getRepairRounds(pack) > 0;
   delete pack.continue_pending;
   if (pack.last_verify) delete pack.last_verify.repair_undo;
+  if (pack.last_review) delete pack.last_review.repair_undo;
 
   if (payload.sessionId && canResume) rememberSession(pack, payload.sessionId, 'implement', runInstance);
   const runId = payload.runId || selfRunId || null;
@@ -1085,8 +1088,11 @@ export function recordReviewOutcome(ctx, payload) {
   }
 
   pack.pending_blocking_findings = blocking;
+  // What the failed review changes from here on, so withdrawing all its blocking findings can undo it.
+  const undoFields = Object.fromEntries(verifyRepairFields.map((field) => [field, pack[field]]));
+  pack.last_review.repair_undo = { fields: { ...undoFields, repair_rounds: getRepairRounds(pack) }, lesson_ids: [] };
   for (const bf of blocking) {
-    recordFailureLesson(ctx, pack, {
+    pack.last_review.repair_undo.lesson_ids.push(recordFailureLesson(ctx, pack, {
       stage: `REVIEW_R${pack.review_rounds}`,
       severity: bf.severity,
       summary: bf.title || bf.summary || '挡住的问题（没写标题）',
@@ -1094,7 +1100,7 @@ export function recordReviewOutcome(ctx, payload) {
       rule: bf.rule || '',
       locator: bf.locator || '',
       discovered_by: `review:${pack.last_review.reviewer}`
-    });
+    }).id);
   }
 
   // This tier used its reviews: escalate to tier2, which brings its own reviews, or ask the human.
@@ -1164,6 +1170,83 @@ function updateVerificationBaseline(ctx, pack) {
   const failures = baseline.failures.filter((name) => remaining.has(name));
   writeJsonAtomic(paths.baselinePath, { ...baseline, failures });
   appendEvent(stateDir, config, { type: 'baseline_updated', pack_id: pack.id, removed });
+}
+
+/**
+ * Withdraw a blocking review finding the coordinator can show is wrong, before the repair is dispatched.
+ * The evidence is checked here: the file the finding points to does not exist, or the quoted lines that
+ * answer it are lines this package added. Withdrawing every blocking finding undoes the failed review's
+ * repair charge and sends the package to commit; a partial withdrawal leaves the repair without them.
+ */
+export function withdrawFinding(ctx, { packId, index, reason, missingLocator, quoteFile }) {
+  const { stateDir, config, state } = ctx;
+  const pack = getWritablePack(ctx, packId);
+  const packDef = getPackDef(ctx.manifest, pack.id);
+  const undo = pack.last_review?.repair_undo;
+  const atCap = pack.status === 'PAUSED_FOR_HUMAN' && pack.gate?.reason === ALLOWED_GATE_REASONS.REVIEW_CAP_REACHED;
+  if (!undo || !(pack.status === 'IMPLEMENT' || atCap) || pack.inflight_run) {
+    throw new Error(`${pack.id} 现在没有可以撤回的审查意见：只能在审查没过、还没派修复之前撤回。`);
+  }
+  const findings = pack.pending_blocking_findings ?? [];
+  const finding = findings[index - 1];
+  if (!Number.isInteger(index) || !finding) throw new Error(`没有第 ${index} 条挡住的问题；现在一共 ${findings.length} 条。`);
+  const redactor = buildRedactor(config?.redaction?.extra_patterns || []);
+  let evidence;
+  if (missingLocator) {
+    const locator = String(finding.locator ?? '').trim();
+    if (!locator || locator.startsWith('acceptance:')) throw new Error('这条意见没写文件位置，不能用「文件不存在」撤回。');
+    const file = locator.split('#')[0].replace(/:\d+(?::\d+)?$/, '').trim();
+    const relative = repoRelativePath(file, state.repo_dir);
+    if (relative !== null && fs.existsSync(path.join(state.repo_dir, relative))) {
+      throw new Error(`这个文件存在，不能用这个理由撤：${redactor.redactString(relative)}`);
+    }
+    // A bare name could be a symbol, so only a path with a directory part counts as a missing file.
+    if (!/[\\/]/.test(file)) throw new Error(`「${redactor.redactString(locator)}」不像文件路径（要带目录，比如 src/a.js），不能用「文件不存在」撤回。`);
+    evidence = { kind: 'missing_locator', detail: `文件不存在：${file}` };
+  } else {
+    let quoted;
+    try {
+      quoted = fs.readFileSync(quoteFile, 'utf8').split(/\r?\n/).map((line) => line.replace(/^[+]/, '').trim()).filter(Boolean);
+    } catch {
+      throw new Error('--diff-quote 要指向一个能读的文件，里面贴本包改动里的几行。');
+    }
+    if (!quoted.length) throw new Error('--diff-quote 的文件是空的，贴上本包改动里反驳这条意见的几行。');
+    const added = readPackageAddedLines(ctx, pack, packDef);
+    if (added === null) throw new Error('Git 读不到本包的改动，没法核对贴的这几行。');
+    const missing = quoted.filter((line) => !added.has(line));
+    if (missing.length) throw new Error(`贴的这几行不在本包的改动里：${redactor.redactString(missing.slice(0, 3).join(' / '))}`);
+    evidence = { kind: 'diff_quote', detail: redactor.redactString(quoted.join('\n')) };
+  }
+
+  const withdrawn = {
+    finding: redactor.redactValue({ severity: finding.severity, title: finding.title, locator: finding.locator ?? null }),
+    reason: redactor.redactString(reason), evidence, review_round: pack.last_review.round, at: new Date().toISOString()
+  };
+  pack.withdrawn_findings = [...(pack.withdrawn_findings ?? []), withdrawn];
+  pack.pending_blocking_findings = findings.filter((_, position) => position !== index - 1);
+  // The lesson drafted for a wrong finding goes with it.
+  const [lessonId] = undo.lesson_ids?.splice(index - 1, 1) ?? [];
+  if (lessonId) removeLesson(stateDir, lessonId);
+  appendEvent(stateDir, config, { type: 'finding_withdrawn', pack_id: pack.id, ...withdrawn });
+
+  if (pack.pending_blocking_findings.length) {
+    saveState(stateDir, state);
+    return { outcome: 'finding_withdrawn', pack_id: pack.id, remaining: pack.pending_blocking_findings.length, withdrawn };
+  }
+  // Nothing blocks any more: the review passed once the wrong findings are set aside.
+  Object.assign(pack, undo.fields);
+  delete pack.last_review.repair_undo;
+  pack.gate = null;
+  pack.status = 'READY_TO_COMMIT';
+  const count = pack.withdrawn_findings.filter(({ review_round: round }) => round === pack.last_review.round).length;
+  pack.passed_by = {
+    kind: 'review', tier: pack.last_review.tier, tier_round: pack.last_review.tier_round, withdrawn: count,
+    review_run_id: pack.last_review.run_id ?? null, implement_run_id: pack.last_run_id ?? null
+  };
+  pack.reviewed_tree = snapshotReviewedTree(state.repo_dir, stateDir);
+  appendEvent(stateDir, config, { type: 'review_passed_after_withdrawal', pack_id: pack.id, round: pack.last_review.round, withdrawn: count });
+  saveState(stateDir, state);
+  return { outcome: 'review_passed', pack_id: pack.id, withdrawn: count };
 }
 
 export function recordCommitOutcome(ctx, payload) {

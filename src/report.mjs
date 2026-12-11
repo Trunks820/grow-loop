@@ -109,6 +109,8 @@ export function buildProgressReport(ctx) {
     `- 完成说明缺段：${notes.length ? notes.join('、') : '无'}`,
     `- 待办 ${shell.pending.open_todos} 条，没修的技术债 ${techDebt} 条（本轮一起修 ${shell.pending.in_round_tech_debt} 条），教训草稿 ${shell.pending.lesson_drafts} 条`,
     `- 丢弃的旧派单结果：${staleDrops ? `${staleDrops} 次（派单已被取代，结果没记）` : '无'}`,
+    ...packs.filter((pack) => pack.withdrawn_findings?.length).map((pack) =>
+      `- ${show(pack.id)} 撤回 ${pack.withdrawn_findings.length} 条审查意见：${pack.withdrawn_findings.map(({ finding, reason }) => `「${show(finding.title)}」（${show(reason)}）`).join('；')}`),
     '',
     '| 包 | 状态 | 返工 | 审查 | 等人 | 怎么过的 | 提交 |',
     '|---|---|---|---|---|---|---|',

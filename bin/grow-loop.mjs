@@ -44,7 +44,8 @@ import {
   resolveTierInstance,
   resumeFromGate,
   reviewerProblem,
-  startOrAdvanceActivePack
+  startOrAdvanceActivePack,
+  withdrawFinding
 } from '../src/router.mjs';
 import { describeToolFailure, EXECUTABLE_NOT_FOUND, reportsToolProblem, SOFT_INFRA_ERRORS, TOOL_REPORTED_ERROR, TOOL_SILENT_EXIT } from '../src/adapters/base.mjs';
 import { getAdapter } from '../src/adapters/index.mjs';
@@ -128,6 +129,7 @@ Usage:
   grow-loop record review --report <report.md> [--reviewer <instance>] [--executor-tool <tool>] [--executor-model <model>] [--executor-effort <effort>]
   grow-loop record external --pack <ID> --note "<what was completed outside the loop>"
   grow-loop record lesson --summary "<text>" [--pack <ID>] [--rule "<text>"] [--scope global|tags] [--tags a,b]
+  grow-loop review withdraw --finding <n> --reason "<text>" (--missing-locator | --diff-quote <file>) [--pack <ID>]
   grow-loop resume    [--decision "<text>"] [--action approve|repair|continue|retry|commit|switch_instance|expand|revert|ignore|abort] [--instance <id>]
   grow-loop evidence  [--repo <dir>] [--state-dir <dir>] [--out <path>]
   grow-loop report    [--repo <dir>] [--state-dir <dir>]
@@ -773,6 +775,7 @@ async function cmdDispatch(flags) {
   const dispatch = { tier: pack.inflight_run.tier, instance: instanceId };
   pack.prepared_run = null;
   if (stage === 'implement' && pack.last_verify?.repair_undo) delete pack.last_verify.repair_undo;
+  if (stage === 'implement' && pack.last_review?.repair_undo) delete pack.last_review.repair_undo;
   saveState(ctx.stateDir, ctx.state);
   let result;
   let startedSessionId;
@@ -1167,6 +1170,20 @@ function cmdResume(flags) {
   outJson(res);
 }
 
+function cmdReview(sub, flags) {
+  if (sub !== 'withdraw') throw new Error('Unknown review subcommand. Use: withdraw.');
+  const ctx = loadWorkspace(flags.repo, flags['state-dir']);
+  const evidence = chooseFlag(flags, 'missing-locator', 'diff-quote');
+  const index = Number(requireText(flags.finding, 'finding'));
+  outJson(withdrawFinding(ctx, {
+    packId: flags.pack || ctx.state.active_pack_id,
+    index,
+    reason: requireText(flags.reason, 'reason'),
+    missingLocator: evidence === 'missing-locator',
+    quoteFile: evidence === 'diff-quote' ? path.resolve(requireText(flags['diff-quote'], 'diff-quote')) : null
+  }));
+}
+
 function cmdReport(flags) {
   const ctx = loadWorkspace(flags.repo, flags['state-dir'], { allowPendingManifest: true });
   process.stdout.write(buildProgressReport(ctx));
@@ -1204,6 +1221,7 @@ async function main() {
     else if (cmd === 'verify') await cmdVerify(flags);
     else if (cmd === 'record') cmdRecord(positionals[1], flags);
     else if (cmd === 'resume') cmdResume(flags);
+    else if (cmd === 'review') cmdReview(positionals[1], flags);
     else if (cmd === 'evidence') cmdEvidence(flags);
     else if (cmd === 'report') cmdReport(flags);
     else throw new Error(`Unknown command "${cmd}". Run "grow-loop --help".`);

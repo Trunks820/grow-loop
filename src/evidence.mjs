@@ -118,6 +118,21 @@ export function generateEvidencePack(ctx, outputPath) {
   }
   lines.push('');
 
+  const withdrawals = events.filter((e) => e.type === 'finding_withdrawn');
+  lines.push('#### 撤回的审查意见');
+  lines.push('');
+  if (!withdrawals.length) {
+    lines.push('无');
+  } else {
+    lines.push('| 时间 | 包号 | 第几次审查 | 撤回的意见 | 理由 | 证据 |');
+    lines.push('|---|---|---|---|---|---|');
+    for (const e of withdrawals) {
+      const evidence = e.evidence?.kind === 'missing_locator' ? e.evidence.detail : `改动里的原文：${e.evidence?.detail ?? ''}`;
+      lines.push(`| ${esc(e.ts)} | ${esc(e.pack_id)} | ${e.review_round} | [${esc(e.finding?.severity)}] ${esc(e.finding?.title)} | ${esc(e.reason)} | ${esc(evidence)} |`);
+    }
+  }
+  lines.push('');
+
   // 3. Human-in-the-loop gate records
   lines.push('### 3. 人工授权与停等打断记录');
   lines.push('');

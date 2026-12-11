@@ -342,6 +342,26 @@ export function differencesFromReviewed(ctx, pack, packDef, sha, changedFiles) {
   return gitPaths(output).filter((file) => committed.has(file) || scope.has(file));
 }
 
+// The lines this package added: changed lines against its start commit, and new untracked files in scope.
+export function readPackageAddedLines(ctx, pack, packDef) {
+  const repoDir = ctx.state.repo_dir;
+  if (!pack.base_commit) return null;
+  const diff = git(repoDir, ['diff', '-U0', '--no-color', '--no-ext-diff', pack.base_commit, '--']);
+  const untracked = git(repoDir, ['ls-files', '--others', '--exclude-standard', '-z']);
+  if (diff === null || untracked === null) return null;
+  const lines = new Set(diff.split(/\r?\n/).filter((line) => line.startsWith('+') && !line.startsWith('+++'))
+    .map((line) => line.slice(1).trim()).filter(Boolean));
+  const scope = scopeFiles(repoDir, packDef, pack);
+  for (const file of gitPaths(untracked).filter((name) => scope.has(name))) {
+    try {
+      for (const line of readFileSync(path.join(repoDir, file), 'utf8').split(/\r?\n/)) if (line.trim()) lines.add(line.trim());
+    } catch {
+      // An unreadable file adds no lines.
+    }
+  }
+  return lines;
+}
+
 export function scanCommitScope(ctx, pack, packDef, changedFiles) {
   const scope = scopeFiles(ctx.state.repo_dir, packDef, pack);
   const stray = (changedFiles ?? []).filter((file) => !scope.has(file));
