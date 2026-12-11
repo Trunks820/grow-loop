@@ -8,7 +8,7 @@ import { getVerificationCommands } from './verify.mjs';
 import { ALLOWED_GATE_REASONS, createGate, PREFLIGHT_GATE_REASONS } from './gate.mjs';
 import { addLesson, closeLessonsForPack, deferInRoundTechDebt, recordReviewTechDebt, removeLesson, selectLessonsForPack } from './lessons.mjs';
 import { getBlockingReviewSeverities } from './review-report.mjs';
-import { checkExternalCommits, readCommitFiles, readGitPosition, readWorktreeSnapshot, scanCommitScope, scanOutOfScopeChanges } from './git-watch.mjs';
+import { checkExternalCommits, differencesFromReviewed, readCommitFiles, readGitPosition, readWorktreeSnapshot, scanCommitScope, scanOutOfScopeChanges, snapshotReviewedTree } from './git-watch.mjs';
 import { EXECUTABLE_NOT_FOUND, infraErrorLabel, writeRunResult } from './adapters/base.mjs';
 import { buildQuestion, dispatchStillRunning, NEXT_COMMANDS } from './shell-api.mjs';
 import { checkDependencies, explainBlock, selectActivePack } from './schedule.mjs';
@@ -308,9 +308,9 @@ export function buildNextDirective(ctx, pack, packDef) {
       instance: pack.active_instance,
       repair_budget: {
         tier1_used: pack.tier1_repairs,
-        tier1_max: budgets.tier1MaxRepairs,
+        tier1_max: tierRepairLimit(pack, 'tier1', budgets),
         tier2_used: pack.tier2_repairs,
-        tier2_max: budgets.tier2MaxRepairs
+        tier2_max: tierRepairLimit(pack, 'tier2', budgets)
       },
       new_tests_policy: config?.verification?.new_tests || 'optional',
       injected_lessons: injectedLessons(),
@@ -441,17 +441,23 @@ export function getTierReviews(pack, tier = pack.current_tier) {
   return key === 'tier1' && pack.initial_tier !== 'tier2' ? pack.review_rounds ?? 0 : 0;
 }
 
+export function tierRepairLimit(pack, tier, budgets) {
+  const key = tierKey(tier);
+  return pack[`${key}_repair_limit`] ?? budgets[`${key}MaxRepairs`];
+}
+
 // Review counts only go up; "再修一轮" raises this tier's limit instead.
 export function tierReviewLimit(pack, tier, budgets) {
   return Math.max(budgets.maxReviewRounds, pack[`${tierKey(tier)}_review_limit`] ?? 0);
 }
 
-// "再修一轮" grants exactly one more fix, verification and review on the current tier: the round
-// uses up the tier's repairs, so a failure afterwards comes back to the human instead of repairing again.
+// "再修一轮" grants exactly one more fix, verification and review on the current tier. It counts as this
+// tier's last repair, so a failure afterwards comes back to the human instead of repairing again.
 function grantRepairRound(pack, budgets) {
   const key = tierKey(pack.current_tier);
   countRepairRound(pack);
-  pack[`${key}_repairs`] = Math.max(pack[`${key}_repairs`] ?? 0, budgets[`${key}MaxRepairs`]);
+  pack[`${key}_repairs`] = (pack[`${key}_repairs`] ?? 0) + 1;
+  pack[`${key}_repair_limit`] = pack[`${key}_repairs`];
   pack[`${key}_review_limit`] = Math.max(tierReviewLimit(pack, key, budgets), getTierReviews(pack, key) + 1);
 }
 
@@ -461,7 +467,7 @@ export function passedByLabel(passedBy) {
   if (passedBy.kind === 'review') {
     const withdrawn = passedBy.withdrawn ? `，撤回 ${passedBy.withdrawn} 条审错的意见` : '';
     const changed = passedBy.changed_after_review?.length
-      ? `；审过之后提交前又改了 ${passedBy.changed_after_review.length} 个文件：${passedBy.changed_after_review.join('、')}` : '';
+      ? `；提交的内容和审查时看到的不一样，有 ${passedBy.changed_after_review.length} 个文件：${passedBy.changed_after_review.join('、')}` : '';
     return `审查通过（${TIER_LABELS[tierKey(passedBy.tier)]}第 ${passedBy.tier_round} 次${withdrawn}）${changed}`;
   }
   if (passedBy.kind === 'human') return `你拍板放行：${passedBy.decision || '没写原话'}`;
@@ -504,7 +510,7 @@ export function applyRepairLadder(ctx, pack, source, reasonSummary) {
   const { stateDir, config } = ctx;
   const budgets = getBudgets(config);
 
-  if (pack.current_tier === 'tier1' && pack.tier1_repairs < budgets.tier1MaxRepairs) {
+  if (pack.current_tier === 'tier1' && pack.tier1_repairs < tierRepairLimit(pack, 'tier1', budgets)) {
     countRepairRound(pack);
     pack.tier1_repairs += 1;
     pack.status = 'IMPLEMENT';
@@ -515,14 +521,14 @@ export function applyRepairLadder(ctx, pack, source, reasonSummary) {
       tier: 'tier1',
       instance: pack.active_instance,
       attempt: pack.tier1_repairs,
-      max_attempts: budgets.tier1MaxRepairs,
+      max_attempts: tierRepairLimit(pack, 'tier1', budgets),
       summary: reasonSummary
     });
     saveState(stateDir, stateFor(ctx));
     return { outcome: 'repair_tier1', tier: 'tier1', attempt: pack.tier1_repairs };
   }
 
-  if (pack.current_tier === 'tier1' && pack.tier2_repairs < budgets.tier2MaxRepairs) {
+  if (pack.current_tier === 'tier1' && pack.tier2_repairs < tierRepairLimit(pack, 'tier2', budgets)) {
     const prevInstance = pack.active_instance;
     const nextInstance = resolveTierInstance(config, 'tier2');
     pack.current_tier = 'tier2';
@@ -550,7 +556,7 @@ export function applyRepairLadder(ctx, pack, source, reasonSummary) {
   }
 
   // Currently on Tier 2
-  if (pack.current_tier !== 'tier1' && pack.tier2_repairs < budgets.tier2MaxRepairs) {
+  if (pack.current_tier !== 'tier1' && pack.tier2_repairs < tierRepairLimit(pack, 'tier2', budgets)) {
     countRepairRound(pack);
     pack.tier2_repairs += 1;
     pack.status = 'IMPLEMENT';
@@ -561,7 +567,7 @@ export function applyRepairLadder(ctx, pack, source, reasonSummary) {
       tier: 'tier2',
       instance: pack.active_instance,
       attempt: pack.tier2_repairs,
-      max_attempts: budgets.tier2MaxRepairs,
+      max_attempts: tierRepairLimit(pack, 'tier2', budgets),
       summary: reasonSummary
     });
     saveState(stateDir, stateFor(ctx));
@@ -571,7 +577,7 @@ export function applyRepairLadder(ctx, pack, source, reasonSummary) {
   // Tier 2 exhausted -> hard brake to human
   const gate = createGate(
     ALLOWED_GATE_REASONS.BUDGET_EXCEEDED,
-    `${pack.id} 的修复机会用完了（一档 ${pack.tier1_repairs}/${budgets.tier1MaxRepairs}，二档 ${pack.tier2_repairs}/${budgets.tier2MaxRepairs}）。最后一次没过（${failureSourceLabel(source)}）：${reasonSummary}`,
+    `${pack.id} 的修复机会用完了（一档 ${pack.tier1_repairs}/${tierRepairLimit(pack, 'tier1', budgets)}，二档 ${pack.tier2_repairs}/${tierRepairLimit(pack, 'tier2', budgets)}）。最后一次没过（${failureSourceLabel(source)}）：${reasonSummary}`,
     {
       recommended_action: 'repair',
       allowed_resume_actions: ['repair', 'commit', 'abort']
@@ -1015,7 +1021,7 @@ export function recordReviewOutcome(ctx, payload) {
     pack.status = 'READY_TO_COMMIT';
     pack.passed_by = { kind: 'review', tier, tier_round: tierRound, review_run_id: reviewRunId, implement_run_id: pack.last_run_id ?? null };
     // What the reviewer saw, so a commit that differs from it is not reported as simply reviewed.
-    pack.reviewed_worktree = readWorktreeSnapshot(state.repo_dir);
+    pack.reviewed_tree = snapshotReviewedTree(state.repo_dir, stateDir);
     saveState(stateDir, state);
     return {
       outcome: 'review_passed',
@@ -1039,7 +1045,7 @@ export function recordReviewOutcome(ctx, payload) {
 
   // This tier used its reviews: escalate to tier2, which brings its own reviews, or ask the human.
   if (tierRound >= tierReviewLimit(pack, tier, budgets)) {
-    if (tier === 'tier1' && pack.tier2_repairs < budgets.tier2MaxRepairs) {
+    if (tier === 'tier1' && pack.tier2_repairs < tierRepairLimit(pack, 'tier2', budgets)) {
       const prev = pack.active_instance;
       const next = resolveTierInstance(config, 'tier2');
       pack.current_tier = 'tier2';
@@ -1123,13 +1129,11 @@ export function recordCommitOutcome(ctx, payload) {
   if (gitWatch?.status === 'blocked') return buildNextDirective(ctx, pack, packDef);
 
   updateVerificationBaseline(ctx, pack);
-  if (pack.passed_by?.kind === 'review' && pack.reviewed_worktree && changedFiles) {
-    const current = readWorktreeSnapshot(state.repo_dir, changedFiles);
-    const changed = current && changedFiles.filter((file) =>
-      !Object.hasOwn(pack.reviewed_worktree, file) || pack.reviewed_worktree[file] !== current[file]);
+  if (pack.passed_by?.kind === 'review' && pack.reviewed_tree && changedFiles) {
+    const changed = differencesFromReviewed(ctx, pack, packDef, payload.sha, changedFiles);
     if (changed?.length) pack.passed_by.changed_after_review = changed;
   }
-  delete pack.reviewed_worktree;
+  delete pack.reviewed_tree;
   pack.commit = {
     sha: payload.sha,
     message: payload.message || '',

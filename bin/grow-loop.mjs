@@ -44,7 +44,7 @@ import {
   resumeFromGate,
   startOrAdvanceActivePack
 } from '../src/router.mjs';
-import { describeToolFailure, EXECUTABLE_NOT_FOUND, reportsPermissionError, SOFT_INFRA_ERRORS, TOOL_REPORTED_ERROR, TOOL_SILENT_EXIT } from '../src/adapters/base.mjs';
+import { describeToolFailure, EXECUTABLE_NOT_FOUND, reportsToolProblem, SOFT_INFRA_ERRORS, TOOL_REPORTED_ERROR, TOOL_SILENT_EXIT } from '../src/adapters/base.mjs';
 import { getAdapter } from '../src/adapters/index.mjs';
 import { probeAllInstances, probeDispatchVersion } from '../src/probe.mjs';
 import { buildTaskPrompt, completionSections, isScopeDirectory, parseCompletionNote, parseImplementBlockedReason, parseOutOfScopeItems, TASK_BRIEF_FORMAT, taskBriefWarnings } from '../src/task-builder.mjs';
@@ -611,6 +611,7 @@ function taskFingerprint(ctx, pack, stage) {
     tier1_reviews: pack.tier1_reviews,
     tier2_reviews: pack.tier2_reviews,
     review_limits: [pack.tier1_review_limit, pack.tier2_review_limit],
+    repair_limits: [pack.tier1_repair_limit, pack.tier2_repair_limit],
     current_tier: pack.current_tier,
     active_instance: pack.active_instance,
     last_verify: pack.last_verify,
@@ -839,7 +840,7 @@ async function cmdDispatch(flags) {
           transition = recordImplementOutcome(ctx, {
             packId, passed: passed && !blockedReason, blockedReason, completionNote, infraError,
             sessionId: startedSessionId || result.session_id || resumeSessionId, runId, dispatch, executor,
-            summary: result.summary ?? (infraError
+            summary: result.summary ?? redactor.redactString(infraError
               ? toolFailureSummary(runDir, result, infraError) : failedRunSummary(runDir, result, instanceId, markdown))
           });
           recordOutOfScopeReport(ctx, packId, runId, markdown, warnings);
@@ -878,16 +879,16 @@ async function cmdDispatch(flags) {
 }
 
 // The tool's environment problem counts only when it handed back no completion note or blocked section.
-// A failed run that printed nothing at all, and a run whose tool printed a permission error on stderr,
-// are treated the same way.
+// Then a problem the tool reported itself, or a failed run that printed nothing at all, charges no repair.
 function implementInfraError(result, markdown, runDir) {
   const handedBack = markdown !== null && (parseImplementBlockedReason(markdown) !== null
     || parseCompletionNote(markdown).missing.length < Object.keys(completionSections).length);
   if (SOFT_INFRA_ERRORS.has(result.infra_error)) return handedBack ? null : result.infra_error;
   if (result.infra_error || handedBack) return result.infra_error || null;
+  const stdout = readLogTail(path.join(runDir, 'stdout.log'));
   const stderr = readLogTail(path.join(runDir, 'stderr.log'));
+  if (reportsToolProblem(stdout, stderr)) return TOOL_REPORTED_ERROR;
   if (result.status === 'failed' && !String(markdown ?? '').trim() && !stderr.trim()) return TOOL_SILENT_EXIT;
-  if (result.status === 'completed' && reportsPermissionError(stderr)) return TOOL_REPORTED_ERROR;
   return null;
 }
 

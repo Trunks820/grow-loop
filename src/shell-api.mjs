@@ -173,6 +173,8 @@ function lastFailureLines(pack, gate) {
   const source = gate.last_failure?.source ?? '';
   if (source === 'VERIFY' && pack.last_verify && !pack.last_verify.passed) {
     const failure = pack.last_verify.failure;
+    // A failure recorded by hand carries only its command and the words written for it.
+    if (!failure) return [`最后一次没过的是测试：${pack.last_verify.command ?? '没写命令'}，${pack.last_verify.summary || '没写原因'}`];
     const errors = failure?.assertion_lines?.length ? failure.assertion_lines
       : String(failure?.excerpt ?? '').split('\n').map((line) => line.trim()).filter(Boolean).slice(-3);
     return [`最后一次没过的是测试：${failure?.command ?? pack.last_verify.command ?? '配置的测试命令'}，退出码 ${failure?.exit_code ?? '无'}`,

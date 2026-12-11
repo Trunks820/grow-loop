@@ -68,19 +68,24 @@ function toolStatusReports(stdoutText) {
  * Quote what the tool itself said about the failure, so a human sees its own words.
  */
 export function describeToolFailure(stdoutText, stderrText, exitCode) {
-  const report = toolStatusReports(stdoutText).at(-1);
+  const report = [...toolStatusReports(stdoutText), ...toolStatusReports(stderrText)].at(-1);
   if (report) {
     return [report.status && `status: ${report.status}`, report.errors.length && `provider_errors: ${report.errors.join(', ')}`, ...report.details]
       .filter(Boolean).join('；');
   }
+  // A permission error is quoted even when a stack trace follows it.
+  const permission = String(stderrText || '').split(/\r?\n/).map((line) => line.trim()).filter((line) => PERMISSION_ERROR_RE.test(line));
+  if (permission.length) return permission.slice(0, 3).join(' / ').slice(0, 600);
   const lines = `${extractCliErrorText(stdoutText)}\n${stderrText || ''}`.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
   if (lines.length) return lines.slice(-3).join(' / ').slice(0, 600);
   return `工具没交回任何说明，退出码 ${exitCode ?? '无'}`;
 }
 
-// A permission error the tool printed on stderr, even when it exited 0.
-export function reportsPermissionError(stderrText) {
-  return PERMISSION_ERROR_RE.test(String(stderrText || ''));
+// The tool reported a problem itself: a structured error event or status line on either stream, or a
+// permission error on stderr. Callers use it only when the run handed back no completion note.
+export function reportsToolProblem(stdoutText, stderrText) {
+  return Boolean(extractJsonCliErrorEvents(stdoutText)) || toolStatusReports(stdoutText).length > 0
+    || toolStatusReports(stderrText).length > 0 || PERMISSION_ERROR_RE.test(String(stderrText || ''));
 }
 
 export function classifyInfraError(exitCode, stdoutText, stderrText, timedOut) {

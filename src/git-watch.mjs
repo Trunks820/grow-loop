@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { closeSync, lstatSync, openSync, readFileSync, readSync, readlinkSync } from 'node:fs';
+import { closeSync, lstatSync, openSync, readFileSync, readSync, readlinkSync, rmSync } from 'node:fs';
 import path from 'node:path';
 import { ALLOWED_GATE_REASONS, createGate } from './gate.mjs';
 import { buildRedactor } from './redact.mjs';
@@ -19,6 +19,33 @@ function git(cwd, args, input) {
 }
 
 const gitPaths = (output) => [...new Set(output.split('\0').filter(Boolean))];
+
+function gitWithIndex(cwd, args, indexFile) {
+  try {
+    return execFileSync('git', args, {
+      cwd, encoding: 'utf8', timeout: 30000, maxBuffer: 8 * 1024 * 1024,
+      stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, env: { ...process.env, GIT_INDEX_FILE: indexFile }
+    });
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The worktree as a commit would store it, written to a tree object through a scratch index so the
+ * real index and the worktree stay untouched. Line endings and filters apply exactly as in a commit.
+ */
+export function snapshotReviewedTree(repoDir, scratchDir) {
+  if (!git(repoDir, ['rev-parse', '--verify', 'HEAD'])) return null;
+  const indexFile = path.join(scratchDir, `review-index-${process.pid}-${Date.now()}`);
+  try {
+    if (gitWithIndex(repoDir, ['read-tree', 'HEAD'], indexFile) === null) return null;
+    if (gitWithIndex(repoDir, ['add', '-A', '--', '.'], indexFile) === null) return null;
+    return gitWithIndex(repoDir, ['write-tree'], indexFile)?.trim() || null;
+  } finally {
+    rmSync(indexFile, { force: true });
+  }
+}
 
 function readWorktreeChanges(repoDir) {
   const output = git(repoDir, ['--no-optional-locks', 'status', '--porcelain=v1', '-z', '--untracked-files=all', '--no-renames']);
@@ -302,6 +329,17 @@ export function scanOutOfScopeChanges(ctx, pack, packDef) {
       ...(artifacts.length && describeStrayArtifacts(ctx, pack, artifacts, false))
     }
   };
+}
+
+// Files in the commit or in the package's scope whose committed content is not what the reviewer saw:
+// changed after the review, or reviewed but left out of the commit.
+export function differencesFromReviewed(ctx, pack, packDef, sha, changedFiles) {
+  const repoDir = ctx.state.repo_dir;
+  const output = git(repoDir, ['diff', '--name-only', '-z', '--no-renames', sha, pack.reviewed_tree, '--']);
+  if (output === null) return null;
+  const scope = scopeFiles(repoDir, packDef, pack);
+  const committed = new Set(changedFiles);
+  return gitPaths(output).filter((file) => committed.has(file) || scope.has(file));
 }
 
 export function scanCommitScope(ctx, pack, packDef, changedFiles) {
