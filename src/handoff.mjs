@@ -5,6 +5,31 @@ import { isScopeDirectory, repoRelativePath } from './scope-paths.mjs';
 import { validateDecisions, validateManifest } from './state.mjs';
 
 const REPORT_FIELDS = ['valid', 'errors', 'requirements', 'criteria', 'work_entries', 'revision', 'limits'];
+
+/**
+ * The plan's core ideas (grow-me 0.3.3): the few things that matter most, kept for the whole project.
+ * Returns null when the plan has none. `version` starts at 1 and goes up with each `grow-loop ideas`.
+ */
+export function readCoreIdeas(raw, redactor = defaultRedactor) {
+  if (raw == null) return null;
+  if (typeof raw !== 'object' || !Array.isArray(raw.items)) throw new Error('core_ideas must be an object with an items array.');
+  const items = raw.items.map((item, index) => {
+    const text = typeof item?.text === 'string' ? item.text.trim() : '';
+    if (!text) throw new Error(`core_ideas item ${index + 1} needs a text.`);
+    return { id: typeof item.id === 'string' ? item.id : `I${index + 1}`, text: redactor.redactString(text) };
+  });
+  if (!items.length) return null;
+  const changes = (Array.isArray(raw.changes) ? raw.changes : [])
+    .filter((change) => change && typeof change === 'object')
+    .map(({ from = '', to = '', why = '', at = null }) => redactor.redactValue({ from, to, why, at }));
+  return { version: Number.isInteger(raw.version) && raw.version > 0 ? raw.version : 1, confirmed: raw.confirmed !== false, items, changes };
+}
+
+// Two sets of core ideas say the same when their lines and whether they were seen are the same.
+export function sameCoreIdeas(left, right) {
+  const lines = (ideas) => JSON.stringify(ideas ? [ideas.confirmed, ideas.items.map(({ text }) => text)] : null);
+  return lines(left) === lines(right);
+}
 const PACK_ARRAYS = ['depends_on', 'acceptance_criteria', 'open_questions', 'external_effects', 'scope_files', 'tags'];
 
 export function readHandoff(filePath, existingIds = [], redactor = defaultRedactor) {
@@ -72,7 +97,8 @@ export function readHandoff(filePath, existingIds = [], redactor = defaultRedact
     pack.handoff.needs = packNeeds(pack);
     return pack;
   });
-  const manifest = { project, upstream_source, packs };
+  const coreIdeas = readCoreIdeas(input.core_ideas, redactor);
+  const manifest = { project, upstream_source, ...(coreIdeas && { core_ideas: coreIdeas }), packs };
   validateManifest(manifest);
   return manifest;
 }

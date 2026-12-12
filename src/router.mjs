@@ -1326,6 +1326,8 @@ export function recordCommitOutcome(ctx, payload) {
   pack.status = 'COMMITTED';
   pack.completed_at = new Date().toISOString();
   pack.gate = null;
+  // Which version of the core ideas the package was finished under, for the report after a change.
+  if (ctx.manifest.core_ideas) pack.core_ideas_version = ctx.manifest.core_ideas.version ?? 1;
 
   deferInRoundTechDebt(stateDir, pack.id);
 
@@ -1375,6 +1377,7 @@ export function recordExternalCompletion(ctx, { packId, note }) {
   pack.passed_by = { kind: 'external', note: pack.completed_externally.note };
   pack.status = 'COMMITTED';
   pack.completed_at = at;
+  if (ctx.manifest.core_ideas) pack.core_ideas_version = ctx.manifest.core_ideas.version ?? 1;
   pack.commit = null;
   pack.gate = null;
   pack.inflight_run = null;

@@ -21,7 +21,7 @@ const briefFields = {
 const emptyReport = /^(?:无|没有|暂无)[。.!！]?$/;
 export const completionSections = { reason: '原因', solution: '怎么解决的', verification: '怎么验证的' };
 // Bump when the brief format changes, so a brief prepared by an older version is rebuilt.
-export const TASK_BRIEF_FORMAT = 5;
+export const TASK_BRIEF_FORMAT = 6;
 
 function textItems(value) {
   return Array.isArray(value) ? value.filter((item) => typeof item === 'string' && item.trim()) : [];
@@ -315,6 +315,16 @@ function addLessonCards(lines, cards) {
   }
 }
 
+// The plan's core ideas go into every brief verbatim; a reviewer reports a change that goes against one.
+function addCoreIdeas(lines, ctx, stage) {
+  const ideas = ctx.manifest?.core_ideas;
+  if (!ideas?.items?.length) return;
+  lines.push('## 核心想法（别做反）', `这是用户定的，这件事最要紧的几条${ideas.confirmed === false ? '（AI 归纳，用户还没看过）' : ''}。`, '');
+  lines.push(...ideas.items.map(({ text }, index) => `${index + 1}. ${text}`));
+  if (stage === 'review') lines.push('', '改动跟哪条对着干，就当普通问题报，在 `detail` 里写明违背第几条；没有对着干就不用提。');
+  lines.push('');
+}
+
 function addRuleGuidance(lines, ctx, packDef) {
   const related = relatedProjectCards(ctx, packDef);
   lines.push('', '`rule` 是「下次怎么做」，写了就会变成这个项目的错题卡片，以后对得上的包都会带着。只给挡住的问题写，而且只在以后别的包也可能再犯时写：写成「下次……」开头的一句话，说清下次该怎么做，`detail` 里写为什么。一次性的 bug 不写，留空。');
@@ -365,6 +375,7 @@ export function buildTaskPrompt(ctx, { pack, packDef, stage, runDir, instance })
       lines.push(`- Authorized scope: ${packDef.scope_files.map((f) => `\`${f}\``).join(', ')}`);
     }
     lines.push('');
+    addCoreIdeas(lines, ctx, 'review');
     addReviewAcceptance(lines, packDef, state?.repo_dir);
 
     addBriefField(lines, packDef, 'preserve_behaviors', isRound2Closure
@@ -441,6 +452,7 @@ export function buildTaskPrompt(ctx, { pack, packDef, stage, runDir, instance })
     }
     lines.push('');
 
+    addCoreIdeas(lines, ctx, 'implement');
     lines.push('## Package Specification');
     if (packDef.goal) lines.push(`- **Goal**: ${packDef.goal}`);
     if (packDef.upstream_ref) lines.push(`- **Upstream Spec Anchor**: ${packDef.upstream_ref}`);

@@ -400,6 +400,18 @@ function currentStop(ctx, pack, question) {
   return { phase, waiting_for: 'coordinator', reason: null, next_command: commands[phase] ?? NEXT_COMMANDS.next };
 }
 
+function coreIdeasStatus(manifest, state) {
+  const ideas = manifest.core_ideas;
+  if (!ideas?.items?.length) return null;
+  const version = ideas.version ?? 1;
+  return {
+    version,
+    confirmed: ideas.confirmed !== false,
+    stale_packs: state.pack_order.filter((id) => state.packs[id].status === 'COMMITTED'
+      && (state.packs[id].core_ideas_version ?? version) < version)
+  };
+}
+
 export function buildShellStatus(ctx) {
   const { state, config, manifest, paths } = ctx;
   const activeId = state.active_pack_id ?? selectActivePack(state, manifest);
@@ -449,6 +461,7 @@ export function buildShellStatus(ctx) {
       added: lessons.added.length,
       pending_share: lessons.pendingShare.length
     },
+    core_ideas: coreIdeasStatus(manifest, state),
     question
   };
 }

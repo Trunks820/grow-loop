@@ -99,7 +99,7 @@ Lessons are Chinese cards, one rule each. Project cards live in `loop-lessons/` 
 
 ### Step 6 — Apply approved changes during the loop
 
-After the human approves, use `grow-loop pack insert`, `grow-loop pack tier`, or `grow-loop pack scope`. Send a finding to a later package with `grow-loop forward`, and track out-of-scope work with `grow-loop todo add`. [Examples](README.md#中途改动)
+When the human changes the core ideas, have grow-me update the plan and export it again, then run `grow-loop ideas --handoff <task.manifest.json> --reason "<their words>"`; the report lists packages finished under the old version. After the human approves, use `grow-loop pack insert`, `grow-loop pack tier`, or `grow-loop pack scope`. Send a finding to a later package with `grow-loop forward`, and track out-of-scope work with `grow-loop todo add`. [Examples](README.md#中途改动)
 
 ### Step 7 — Check external commits before local closure
 

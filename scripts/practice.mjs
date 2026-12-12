@@ -112,6 +112,11 @@ const SCENARIOS = {
     summary: '共用文件夹指到 vault/错题本；不带原话的共用被拒绝，带了才搬过去',
     share: true
   },
+  'core-ideas': {
+    summary: '方案带着 4 条核心想法，开发和审查任务书开头都有；停在派审查之前',
+    coreIdeas: ['错题本只记「下次怎么做」。', '宁少勿滥：对不上的规矩比没有还糟。', '放在人看得见、改得了的地方。', '不自动销账：规矩一直有效，直到有人停用。'],
+    stop: 'review'
+  },
   'prior-verdict-missing': {
     summary: '第二次审查只给了挡住那条的结论，漏了本轮一起修那条，报告被退回',
     review: [
@@ -220,6 +225,9 @@ function setup(name, out) {
 
   const manifest = {
     project: `practice-${name}`,
+    ...(scenario.coreIdeas && {
+      core_ideas: { version: 1, confirmed: true, items: scenario.coreIdeas.map((text, index) => ({ id: `I${index + 1}`, text })), changes: [] }
+    }),
     packs: [{
       id: 'P1', title: scenario.summary, goal: '在 src/app.txt 加一行', scope_files: ['src/app.txt'],
       acceptance_criteria: ACCEPTANCE,

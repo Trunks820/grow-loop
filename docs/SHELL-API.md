@@ -71,6 +71,16 @@
 | `added` | 整数 | 这个状态目录里新加、现在还在的卡片数。 |
 | `pending_share` | 整数 | 标了「建议共用」、在等人点头的项目卡片数。 |
 
+### `core_ideas`
+
+方案没有核心想法时为 `null`。
+
+| 字段 | 类型 | 含义 |
+| --- | --- | --- |
+| `version` | 整数 | 现在用的是第几版，从 1 起，每跑一次 `grow-loop ideas` 换了新的就加 1。 |
+| `confirmed` | 布尔 | `false` 表示这几条是 AI 归纳、人还没看过。 |
+| `stale_packs` | 字符串数组 | 按旧版做完的包号。 |
+
 `manifest_change.changes` 含新增、移除的包号数组 `added_packs`、`removed_packs`，顺序变化标记 `order_changed`，以及 `changed_packs` 和 `manifest_fields`。顺序改变时带包号数组 `old_order` 和 `new_order`。`changed_packs` 的每项含 `id` 和 `fields`。`fields` 与 `manifest_fields` 的每项含字段名 `field`、变动前后的值 `old_value` 和 `new_value`。某侧原本没有该字段时，其值为 `null`，并附 `old_missing: true` 或 `new_missing: true`。值沿用清单差异的脱敏规则。
 
 ## 中文问题

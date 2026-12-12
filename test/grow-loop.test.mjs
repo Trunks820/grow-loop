@@ -23,7 +23,7 @@ import {
   writeManifestWithReason
 } from '../src/state.mjs';
 import { dependencyGraph, describeBlockedPacks, selectActivePack, validateDependencies } from '../src/schedule.mjs';
-import { packNeeds } from '../src/handoff.mjs';
+import { packNeeds, readHandoff } from '../src/handoff.mjs';
 import {
   buildNextDirective,
   recordCommitOutcome,
@@ -3891,6 +3891,64 @@ test('resume saves nonempty decisions for repair, retry, commit and switch_insta
   }
 });
 
+test('core ideas from the plan go into every dev and review brief and change only with the human\'s words', () => {
+  const { repoDir, ctx } = setupCtx([{ id: 'W1', scope_files: ['a.txt'] }, { id: 'W2', scope_files: ['b.txt'] }], { verification: { commands: [] } });
+  const cli = (...args) => runCli(args, repoDir);
+  const brief = (result) => fs.readFileSync(path.join(result.run_dir, 'task.md'), 'utf8');
+  let planCount = 0;
+  const plan = (lines, { confirmed = true, packs = ['W1', 'W2'] } = {}) => {
+    const file = path.join(repoDir, `plan-${++planCount}.json`);
+    writeJsonAtomic(file, {
+      project: 'unit-test-proj', upstream_source: 'grow-me session fixture / revision 1',
+      core_ideas: { confirmed, items: lines.map((text, index) => ({ id: `I${index + 1}`, text, sources: ['decided-a'] })), changes: [] },
+      packs: packs.map((id) => ({ id, title: id, goal: id, scope_files: [`${id}.txt`], acceptance_criteria: ['AC1 · 看得到'], tags: ['t'], risk: 'low' }))
+    });
+    return file;
+  };
+  const four = ['错题本只记下次怎么做。', '宁少勿滥。', '放在看得见的地方。', '不自动销账。'];
+  try {
+    const firstPlan = plan(four);
+    assert.deepEqual(readHandoff(firstPlan).core_ideas, {
+      version: 1, confirmed: true, items: four.map((text, index) => ({ id: `I${index + 1}`, text })), changes: []
+    });
+    assert.match(runCliFailure(['ideas', '--handoff', firstPlan], repoDir).stderr, /--reason/);
+    const adopted = cli('ideas', '--handoff', firstPlan, '--reason', '照方案用');
+    assert.deepEqual([adopted.changed, adopted.version, adopted.confirmed], [true, 1, true]);
+    assert.equal(cli('ideas', '--handoff', firstPlan, '--reason', '再跑一次').changed, false);
+
+    cli('next');
+    assert.match(brief(cli('dispatch', '--dry-run')),
+      /## 核心想法（别做反）\n这是用户定的，这件事最要紧的几条。\n\n1\. 错题本只记下次怎么做。\n2\. 宁少勿滥。\n3\. 放在看得见的地方。\n4\. 不自动销账。\n\n## Package Specification/);
+    cli('record', 'implement', '--passed');
+    cli('record', 'verify', '--passed');
+    const review = brief(cli('dispatch', '--stage', 'review', '--dry-run'));
+    assert.match(review, /## Scope & Goal[\s\S]*## 核心想法（别做反）[\s\S]*4\. 不自动销账。\n\n改动跟哪条对着干，就当普通问题报，在 `detail` 里写明违背第几条；没有对着干就不用提。/);
+    cli(...reviewArgs('pass'));
+    cli('record', 'commit', '--sha', '111111111111');
+    assert.equal(readJsonSafe(ctx.paths.statePath).packs.W1.core_ideas_version, 1);
+
+    // New packs keep the current core ideas, and the output says the plan's are different.
+    const imported = cli('import', '--handoff', plan(['别的想法一。', '别的想法二。', '别的想法三。'], { packs: ['W3'] }), '--reason', '加一个包');
+    assert.match(imported.warnings[0], /核心想法跟现在用的不一样，这次没有换/);
+    assert.equal(cli('status', '--format', 'shell').core_ideas.version, 1);
+
+    // A change takes the human's words; later briefs use the new lines, and the report lists W1 as done under version 1.
+    const changed = cli('ideas', '--handoff', plan(four.slice(0, 3), { confirmed: false }), '--reason', '「不自动销账」挪到错题本的规矩里');
+    assert.deepEqual([changed.changed, changed.version, changed.confirmed], [true, 2, false]);
+    const event = readEvents(ctx.paths.eventsPath).filter(({ type }) => type === 'core_ideas_changed').at(-1);
+    assert.deepEqual([event.from_version, event.to_version, event.reason], [1, 2, '「不自动销账」挪到错题本的规矩里']);
+    cli('next');
+    const next = brief(cli('dispatch', '--dry-run'));
+    assert.match(next, /这是用户定的，这件事最要紧的几条（AI 归纳，用户还没看过）。\n\n1\. 错题本只记下次怎么做。\n2\. 宁少勿滥。\n3\. 放在看得见的地方。\n\n/);
+    assert.doesNotMatch(next, /不自动销账/);
+    assert.deepEqual(cli('status', '--format', 'shell').core_ideas, { version: 2, confirmed: false, stale_packs: ['W1'] });
+    assert.match(runCliText(['report'], repoDir),
+      /### 核心想法\n\n- 现在用第 2 版，共 3 条（AI 归纳，你还没看过）\n- 最近一次改：\d{4}-\d\d-\d\d，「不自动销账」挪到错题本的规矩里\n- 按旧版做完的包：W1（第 1 版），要不要返工由你定\n/);
+  } finally {
+    fs.rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
 test('lesson cards are Chinese Markdown files that every command reads again', () => {
   const { repoDir, ctx } = setupCtx([{ id: 'W1', scope_files: ['src/a.mjs'] }]);
   const cli = (...args) => runCli(args, repoDir);
@@ -5658,7 +5716,7 @@ test('practice scenarios for batch 1 stop or commit where VERIFY.md says', () =>
   const root = makeTempDir('grow-loop-practice-');
   const practice = (...args) => execFileSync(process.execPath, [path.join(PKG_ROOT, 'scripts', 'practice.mjs'), ...args], { encoding: 'utf8' });
   try {
-    assert.equal(practice('list').trim().split(/\r?\n/).length, 16);
+    assert.equal(practice('list').trim().split(/\r?\n/).length, 17);
 
     const t1 = path.join(root, 't1');
     assert.match(practice('tier1-review-cap', '--out', t1, '--run'), /派审查（二档第 1 次）：通过，可以提交[\s\S]*全部完成/);
@@ -6087,7 +6145,16 @@ test('practice scenarios for batch 3 write, pick and share lesson cards where VE
     practice('tool-cards', '--out', out('tools'), '--run');
     const runs = path.join(out('tools'), '.loop', 'runs', 'P1');
     const [implementRun] = fs.readdirSync(runs).filter((name) => name.includes('implement'));
-    assert.deepEqual(cardsIn(fs.readFileSync(path.join(runs, implementRun, 'task.md'), 'utf8')), ['P001']);
+    const toolsBrief = fs.readFileSync(path.join(runs, implementRun, 'task.md'), 'utf8');
+    assert.deepEqual(cardsIn(toolsBrief), ['P001']);
+    // A plan without core ideas gives a brief without that section.
+    assert.doesNotMatch(toolsBrief, /核心想法/);
+
+    practice('core-ideas', '--out', out('ideas'), '--run');
+    const ideaRuns = path.join(out('ideas'), '.loop', 'runs', 'P1');
+    const [ideaRun] = fs.readdirSync(ideaRuns).filter((name) => name.includes('implement'));
+    assert.match(fs.readFileSync(path.join(ideaRuns, ideaRun, 'task.md'), 'utf8'), /## 核心想法（别做反）\n这是用户定的，这件事最要紧的几条。\n\n1\. 错题本只记「下次怎么做」。\n[\s\S]*4\. 不自动销账：规矩一直有效，直到有人停用。\n\n## Package Specification/);
+    assert.match(brief(runCli(['dispatch', '--stage', 'review', '--dry-run', '--repo', out('ideas')])), /4\. 不自动销账：规矩一直有效，直到有人停用。\n\n改动跟哪条对着干，就当普通问题报/);
     assert.deepEqual(cardsIn(brief(runCli(['dispatch', '--stage', 'review', '--dry-run', '--repo', out('tools')]))), ['P002']);
     assert.match(practice('events', '--out', out('tools'), '--types', 'dispatch_started'), /用了卡片 P001/);
 

@@ -119,9 +119,27 @@ export function buildProgressReport(ctx) {
     '',
     ...lessonLines(ctx, events, show),
     '',
+    ...coreIdeaLines(manifest, packs, show),
     `以上数字由 \`grow-loop report\` 从 state.json、events.jsonl、manifest.snapshot.json、${show(shell.lessons.project_dir)}/ 里的卡片和 tech-debt.json 算出。`
   ];
   return lines.join('\n') + '\n';
+}
+
+// After a change of the core ideas, the packages finished under an earlier version are listed for the human.
+function coreIdeaLines(manifest, packs, show) {
+  const ideas = manifest.core_ideas;
+  if (!ideas?.items?.length) return [];
+  const version = ideas.version ?? 1;
+  const stale = packs.filter((pack) => pack.status === 'COMMITTED' && (pack.core_ideas_version ?? version) < version)
+    .map((pack) => `${show(pack.id)}（第 ${pack.core_ideas_version} 版）`);
+  return [
+    '### 核心想法',
+    '',
+    `- 现在用第 ${version} 版，共 ${ideas.items.length} 条${ideas.confirmed === false ? '（AI 归纳，你还没看过）' : ''}`,
+    `- 最近一次改：${ideas.changed_at ? `${show(ideas.changed_at.slice(0, 10))}，${show(ideas.reason)}` : '还没改过'}`,
+    `- 按旧版做完的包：${stale.length ? `${stale.join('、')}，要不要返工由你定` : '无'}`,
+    ''
+  ];
 }
 
 function lessonLines(ctx, events, show) {

@@ -49,6 +49,7 @@ node /path/to/grow-loop/bin/grow-loop.mjs next
 | 用途 | 命令 | 说明 |
 | --- | --- | --- |
 | 准备工作区 | `grow-loop init`、`grow-loop import`、`grow-loop manifest-ack` | [清单与交接](docs/UPSTREAM-BRIDGE.md) |
+| 核心想法 | `grow-loop ideas` | 方案开头那几条「最要紧的是什么」，每份任务书都带；人改主意时换新的。[清单与交接](docs/UPSTREAM-BRIDGE.md#conversion) |
 | 查看和推进 | `grow-loop probe`、`grow-loop status`、`grow-loop next`、`grow-loop dispatch`、`grow-loop verify` | [运行工作包](SKILL.md#coordinator-execution-protocol-mode-a) |
 | 登记结果 | `grow-loop record implement`、`grow-loop record verify`、`grow-loop record review`、`grow-loop record commit` | [总控执行协议](SKILL.md#coordinator-execution-protocol-mode-a) |
 | 外部收口 | `grow-loop record external --pack <ID> --note "<在外面做了什么>"` | 登记已在 loop 外完成的包，解锁依赖它的后续包。 |

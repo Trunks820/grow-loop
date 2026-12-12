@@ -118,6 +118,7 @@ Run commands from the target repository or keep using the same `--repo` and `--s
 - Packages keep their exported order. Each keeps `id`, `title`, `goal`, `depends_on`, `acceptance_criteria`, `open_questions`, and `external_effects`. Supplied `decisions` keep their question and verbatim text; a missing `at` becomes `null`. Dependencies must refer to another package in the handoff or to an existing workspace package when appending. They may point to a later package, and a dependency cycle is rejected.
 - The import keeps supplied `scope_files` and `tags`; absent values become empty arrays. Fill in `risk` in the workspace. Set `estimated_files` or `cross_module` there when needed for routing.
 - `upstream_ref` records the source and package ID. `handoff.needs` records the required fields missing at import.
+- `core_ideas` (grow-me 0.3.3) is kept for the whole project, not per package: `confirmed`, `items` (each `id` and `text`), `changes`, and a `version` that starts at 1. Every implementation and review brief carries the lines verbatim. `init --handoff` takes them; `import` keeps the workspace's and warns when the handoff's differ; `grow-loop ideas --handoff <file> --reason "<人的原话>"` replaces them, raises the version, and logs `core_ideas_changed`. Each package records `core_ideas_version` when it is committed.
 
 ### Fill the required fields
 

@@ -60,7 +60,7 @@ import { parseReviewReport } from '../src/review-report.mjs';
 import { reviewedAcceptance } from '../src/acceptance.mjs';
 import { ALLOWED_GATE_REASONS } from '../src/gate.mjs';
 import { checkExternalCommits, readGitHeadCommit } from '../src/git-watch.mjs';
-import { packFillSteps, packNeeds, readHandoff } from '../src/handoff.mjs';
+import { packFillSteps, packNeeds, readHandoff, sameCoreIdeas } from '../src/handoff.mjs';
 import { packDependencies, validateDependencies } from '../src/schedule.mjs';
 import { acknowledgeManifest, answerQuestion, buildQuestion, buildShellStatus, dispatchStillRunning } from '../src/shell-api.mjs';
 
@@ -107,6 +107,7 @@ function printHelp() {
 Usage:
   grow-loop init      [--repo <dir>] [--state-dir <dir>] [--profile standard-test|live-smoke] [--manifest <file> | --handoff <file>] [--project <name>] [--no-gitignore] [--force]
   grow-loop import    --handoff <file> --reason "<text>" [--repo <dir>] [--state-dir <dir>]
+  grow-loop ideas     --handoff <file> --reason "<人的原话>" [--repo <dir>] [--state-dir <dir>]
   grow-loop probe     [--repo <dir>] [--state-dir <dir>] [--timeout <ms>]
   grow-loop status    [--format shell] [--repo <dir>] [--state-dir <dir>]
   grow-loop answer    --question <id> --option <id> [--text "<text>"] [--repo <dir>] [--state-dir <dir>]
@@ -277,7 +278,35 @@ function cmdImport(flags) {
   }
   const manifest = { ...ctx.manifest, packs: [...ctx.manifest.packs, ...imported.packs] };
   writeManifestWithReason(ctx, manifest, reason, 'handoff_import');
-  outJson({ ok: true, ...summary, next_steps: [...summary.next_steps, 'Run: grow-loop next'] });
+  // New packs keep the workspace's core ideas; changing them takes the human's words.
+  const ideasDiffer = imported.core_ideas && !sameCoreIdeas(ctx.manifest.core_ideas, imported.core_ideas);
+  outJson({
+    ok: true, ...summary, next_steps: [...summary.next_steps, 'Run: grow-loop next'],
+    ...(ideasDiffer && { warnings: ['这份清单里的核心想法跟现在用的不一样，这次没有换。要换就跑 grow-loop ideas --handoff <清单> --reason "<人的原话>"。'] })
+  });
+}
+
+// Replace the core ideas from a re-exported plan, with the human's words; later briefs use the new ones.
+function cmdIdeas(flags) {
+  const file = requireText(flags.handoff, 'handoff');
+  const reason = requireText(flags.reason, 'reason');
+  const ctx = loadWorkspace(flags.repo, flags['state-dir']);
+  const redactor = buildRedactor(ctx.config?.redaction?.extra_patterns || []);
+  const incoming = readHandoff(path.resolve(file), Object.keys(ctx.state.packs), redactor).core_ideas;
+  if (!incoming) throw new Error('这份清单里没有核心想法（core_ideas）。先在 grow-me 方案里写好再导出。');
+  const current = ctx.manifest.core_ideas ?? null;
+  if (sameCoreIdeas(current, incoming)) {
+    outJson({ ok: true, changed: false, version: current.version ?? 1, message: '核心想法跟现在用的一样，没有换。' });
+    return;
+  }
+  const next = {
+    ...incoming, version: (current?.version ?? 0) + 1, changed_at: new Date().toISOString(), reason: redactor.redactString(reason)
+  };
+  writeManifestWithReason(ctx, { ...ctx.manifest, core_ideas: next }, reason, 'core_ideas_change');
+  appendEvent(ctx.stateDir, ctx.config, {
+    type: 'core_ideas_changed', from_version: current?.version ?? null, to_version: next.version, reason: next.reason
+  });
+  outJson({ ok: true, changed: true, version: next.version, confirmed: next.confirmed, items: next.items.map(({ text }) => text) });
 }
 
 async function cmdProbe(flags) {
@@ -1236,6 +1265,7 @@ async function main() {
     else if (cmd === 'forward') cmdForward(flags);
     else if (cmd === 'todo') cmdTodo(positionals[1], flags);
     else if (cmd === 'lesson') cmdLesson(positionals[1], flags);
+    else if (cmd === 'ideas') cmdIdeas(flags);
     else if (cmd === 'next') cmdNext(flags);
     else if (cmd === 'dispatch') await cmdDispatch(flags);
     else if (cmd === 'verify') await cmdVerify(flags);
