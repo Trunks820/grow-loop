@@ -15,6 +15,14 @@ const FINDING_NOTIFY = { severity: 'HIGH', title: '保存失败时没有提示',
 const FINDING_MISSING_FILE = { severity: 'HIGH', title: 'src/legacy.txt 里的旧接口没删', locator: 'src/legacy.txt#oldApi', detail: '旧接口还在。' };
 const FINDING_EXISTING_FILE = { severity: 'HIGH', title: 'src/app.txt 没写第一行', locator: 'src/app.txt', detail: '文件是空的。' };
 const FINDING_WITH_RULE = { ...FINDING_SAVE, rule: '下次保存前先检查输入是不是空的' };
+// A trade-off in the shape of the town W09 one: both ways make sense, and only the human knows which is wanted.
+const CHOICE_DONE = {
+  title: '删掉开工方案后，有放弃包的房子算不算完工',
+  detail: '现在算完工。也可以要求先把放弃的包处理掉才算。两种都说得通，要看你想要哪种。',
+  options: [{ id: 'a', label: '算完工：放弃的包不再做了' }, { id: 'b', label: '不算完工：要先把放弃的包处理掉' }],
+  current: 'a',
+  recommended: 'a'
+};
 const FINDING_IN_ROUND = { severity: 'LOW', title: '日志里没写第几次开发', locator: 'src/app.txt#log', detail: '出问题时对不上是哪一次。' };
 // Cards put in the practice repository before it starts: [title, properties].
 const card = (id, title, props) => [id, title, { 给谁: '[开发, 审查]', 出处: '练习场预先放的', ...props }];
@@ -116,6 +124,10 @@ const SCENARIOS = {
     summary: '方案带着 4 条核心想法，开发和审查任务书开头都有；停在派审查之前',
     coreIdeas: ['错题本只记「下次怎么做」。', '宁少勿滥：对不上的规矩比没有还糟。', '放在人看得见、改得了的地方。', '不自动销账：规矩一直有效，直到有人停用。'],
     stop: 'review'
+  },
+  'choice-needed': {
+    summary: '审查员认为「删掉开工方案后算不算完工」要你定，停下问你；你选另一个做法后照着改一版再审',
+    review: [pass({ choices: [CHOICE_DONE] }), pass()]
   },
   'prior-verdict-missing': {
     summary: '第二次审查只给了挡住那条的结论，漏了本轮一起修那条，报告被退回',
@@ -288,6 +300,8 @@ const OUTCOMES = {
   paused_budget_exceeded: '修复机会用完，停下',
   paused_review_cap_reached: '审查次数用完，停下',
   paused_executor_blocked: '执行者没做完，停下',
+  paused_choice_needed: '审查员提了要你定的取舍，停下',
+  choice_answered: '记下你的选择',
   committed: '已登记',
   IMPLEMENT: '开工'
 };

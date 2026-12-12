@@ -35,7 +35,8 @@ if (role === 'review') {
     .map(({ title }) => ({ title, result: reported.has(title) ? 'open' : 'fixed' }));
   const report = {
     verdict: step.verdict, summary: step.summary ?? `剧本第 ${index + 1} 次审查`, findings, acceptance,
-    ...(prior.length && { prior })
+    ...(prior.length && { prior }),
+    ...(step.choices && { choices: step.choices })
   };
   console.log(`VERDICT: ${step.verdict.toUpperCase()}\n\n\`\`\`json\n${JSON.stringify(report, null, 2)}\n\`\`\``);
   process.exit(0);

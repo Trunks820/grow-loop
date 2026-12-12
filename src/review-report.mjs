@@ -175,6 +175,37 @@ export function parseReviewReport(markdown, blockingSeverities = getBlockingRevi
     }
   }
 
+  // Trade-offs for the human: two ways that both make sense, where only the human knows which is wanted.
+  let choices = null;
+  if (data.choices !== undefined) {
+    if (!Array.isArray(data.choices)) errors.push(`${location}, choices: expected an array.`);
+    else {
+      choices = data.choices.map((item, index) => {
+        const fieldLocation = `${location}, choice ${index + 1}`;
+        const title = typeof item?.title === 'string' ? item.title.trim() : '';
+        const detail = typeof item?.detail === 'string' ? item.detail.trim() : '';
+        if (!title) errors.push(`${fieldLocation}, title: 要写这条取舍是什么。`);
+        if (!detail) errors.push(`${fieldLocation}, detail: 要写为什么这件事要人定。`);
+        const options = Array.isArray(item?.options) ? item.options.map((choice) => ({
+          id: typeof choice?.id === 'string' ? choice.id.trim() : '',
+          label: typeof choice?.label === 'string' ? choice.label.trim() : ''
+        })) : [];
+        const ids = options.map(({ id }) => id);
+        if (options.length < 2 || options.length > 3) errors.push(`${fieldLocation}, options: 要 2–3 个选项，现在是 ${options.length} 个。`);
+        if (options.some(({ id, label }) => !id || !label)) errors.push(`${fieldLocation}, options: 每个选项都要有 id 和 label。`);
+        if (new Set(ids).size !== ids.length || ids.includes('other')) errors.push(`${fieldLocation}, options: 选项 id 不能重复，也不能叫 other。`);
+        const normalized = { title, detail, options };
+        for (const field of ['current', 'recommended']) {
+          if (item?.[field] === undefined || item[field] === null) continue;
+          if (typeof item[field] !== 'string' || !ids.includes(item[field])) {
+            errors.push(`${fieldLocation}, ${field}: 「${item[field]}」不在选项里。`);
+          } else normalized[field] = item[field];
+        }
+        return normalized;
+      });
+    }
+  }
+
   let prior = null;
   if (data.prior !== undefined) {
     if (!Array.isArray(data.prior)) errors.push(`${location}, prior: expected an array.`);
@@ -215,5 +246,8 @@ export function parseReviewReport(markdown, blockingSeverities = getBlockingRevi
   if (verdict === 'PASS' && blockingIndex !== -1) {
     errors.push(`${location}, finding ${blockingIndex + 1}, severity: PASS cannot include ${findings[blockingIndex].severity} when it is configured to block.`);
   }
-  return errors.length ? { errors } : { verdict, summary: data.summary ?? '', findings, ...(acceptance && { acceptance }), ...(prior && { prior }) };
+  return errors.length ? { errors } : {
+    verdict, summary: data.summary ?? '', findings, ...(acceptance && { acceptance }), ...(prior && { prior }),
+    ...(choices?.length && { choices })
+  };
 }

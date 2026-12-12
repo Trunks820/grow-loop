@@ -16,6 +16,7 @@ export const ALLOWED_GATE_REASONS = Object.freeze({
   EXECUTOR_BLOCKED: 'EXECUTOR_BLOCKED', // Executor reported that the package goal is unfinished
   OUT_OF_SCOPE_CHANGE: 'OUT_OF_SCOPE_CHANGE', // Worktree changes outside the approved package scope
   REVIEWER_INVALID: 'REVIEWER_INVALID', // Reviewer is the coordinator, an implementer, or has no registered model
+  CHOICE_NEEDED: 'CHOICE_NEEDED',       // The reviewer found a trade-off for the human to decide
   RELEASE: 'RELEASE'                    // Push, merge to main branch, deploy
 });
 

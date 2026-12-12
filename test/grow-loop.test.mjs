@@ -3421,6 +3421,104 @@ test('「已修」要审查员明说: only a fixed verdict settles an earlier pr
   assert.match(fs.readFileSync(ctx.paths.techDebtMdPath, 'utf8'), /Old comment — 待办（审查没再提，不算已修）/);
 });
 
+test('要你定: a reviewer\'s choices must be complete, or the report is sent back', () => {
+  const choice = (fields) => ({ title: '算不算完工', detail: '两种都说得通。', options: [{ id: 'a', label: '算' }, { id: 'b', label: '不算' }], ...fields });
+  const parse = (choices) => parseReviewReport(`VERDICT: PASS\n\n\`\`\`json\n${JSON.stringify({
+    verdict: 'pass', summary: 's', findings: [], choices
+  })}\n\`\`\`\n`);
+  assert.deepEqual(parse([choice({ current: 'a', recommended: 'b' })]).choices, [choice({ current: 'a', recommended: 'b' })]);
+  assert.deepEqual(parse([choice({ options: [{ id: 'a', label: '算' }] })]).errors, ['JSON block at line 3, choice 1, options: 要 2–3 个选项，现在是 1 个。']);
+  assert.deepEqual(parse([choice({ recommended: 'c' })]).errors, ['JSON block at line 3, choice 1, recommended: 「c」不在选项里。']);
+  assert.deepEqual(parse([choice({ detail: ' ' })]).errors, ['JSON block at line 3, choice 1, detail: 要写为什么这件事要人定。']);
+  assert.deepEqual(parse([choice({ options: [{ id: 'other', label: '别的' }, { id: 'b', label: '不算' }] })]).errors,
+    ['JSON block at line 3, choice 1, options: 选项 id 不能重复，也不能叫 other。']);
+});
+
+test('要你定: the loop stops for each choice, an answer is not a repair, and the briefs carry it', () => {
+  const { repoDir, ctx } = setupCtx([{ id: 'W', scope_files: ['src/a.mjs'] }], { verification: { commands: [] } });
+  const cli = (...args) => runCli(args, repoDir);
+  const brief = (result) => fs.readFileSync(path.join(result.run_dir, 'task.md'), 'utf8');
+  const pack = () => readJsonSafe(ctx.paths.statePath).packs.W;
+  const done = { title: '删掉方案后算不算完工', detail: '现在算完工，也可以要求先处理放弃的包。', options: [{ id: 'a', label: '算完工' }, { id: 'b', label: '不算完工' }], current: 'a', recommended: 'a' };
+  const pass = { title: '取消最后一栋后能不能放行', detail: '两种都说得通。', options: [{ id: 'keep', label: '还能放行' }, { id: 'stop', label: '不能放行' }] };
+  const report = (verdict, findings, choices) => {
+    const file = path.join(REVIEW_REPORTS, `choice-${++reviewReportCount}.md`);
+    fs.writeFileSync(file, `VERDICT: ${verdict.toUpperCase()}\n\n\`\`\`json\n${JSON.stringify({
+      verdict, summary: 's', findings, acceptance: [{ id: 'AC1', result: 'pass', evidence: 'fixture' }], choices
+    }, null, 2)}\n\`\`\`\n`);
+    return ['record', 'review', '--report', file, '--reviewer', 'reviewer-cli'];
+  };
+  try {
+    cli('next');
+    cli('record', 'implement', '--passed');
+    cli('record', 'verify', '--passed');
+    const stopped = cli(...report('pass', [], [done, pass]));
+    assert.equal(stopped.outcome, 'paused_choice_needed');
+    const question = cli('status', '--format', 'shell').question;
+    assert.equal(question.kind, 'CHOICE_NEEDED');
+    assert.equal(question.title, '要你定：删掉方案后算不算完工');
+    assert.match(question.body, /为什么停：审查员认为这是做法上的取舍，不是代码写错了，要你拿主意。\n现在什么情况：\n现在算完工，也可以要求先处理放弃的包。\n现在的做法是「算完工」。\n这次审查一共有 2 条要你定，这是第 1 条。\n怎么选：\n- 「算完工」：现在就是这样，选它不用再改。\n- 「不算完工」：执行者照这个改一版，再审。\n- 「另一种」：写你想要的做法，执行者照你的话改一版，再审。\n这一版不算修复次数，这一档多给一次审查。\n建议：「算完工」（审查员建议）。$/);
+    assert.deepEqual(question.options.map(({ id, needs_text: text }) => [id, text]), [['a', false], ['b', false], ['other', true]]);
+    assert.equal(question.recommended, 'a');
+    // Without an answer the loop keeps asking the same question.
+    assert.equal(cli('next').question.id, question.id);
+    assert.equal(cli('next').question.id, question.id);
+    assert.match(runCliFailure(['answer', '--question', question.id, '--option', 'other'], repoDir).stderr, /--text/);
+
+    // The first answer brings the second choice; the last one sends the package back to be built.
+    assert.equal(cli('answer', '--question', question.id, '--option', 'b', '--text', '放弃的包也得有个交代').outcome, 'choice_answered');
+    const second = cli('status', '--format', 'shell').question;
+    assert.equal(second.title, '要你定：取消最后一栋后能不能放行');
+    assert.equal(second.recommended, null);
+    assert.equal(cli('answer', '--question', second.id, '--option', 'other', '--text', '弹窗问一次再放行').outcome, 'resumed_implement');
+    assert.deepEqual([pack().status, pack().tier1_repairs, pack().tier1_reviews, pack().tier1_review_limit], ['IMPLEMENT', 0, 1, 3]);
+    assert.equal(pack().passed_by, undefined);
+    const dev = brief(cli('dispatch', '--dry-run'));
+    assert.match(dev, /## 你定的\n用户对审查员提的取舍做了决定，照着改。\n\n- 删掉方案后算不算完工\n  你选：不算完工\n  你的原话：放弃的包也得有个交代\n- 取消最后一栋后能不能放行\n  你选：另一种：弹窗问一次再放行\n\n## Package Specification/);
+    cli('record', 'implement', '--passed');
+    cli('record', 'verify', '--passed');
+    assert.match(brief(cli('dispatch', '--stage', 'review', '--dry-run')), /## 你定的\n用户对审查员提的取舍做了决定。核对改动跟下面一致，不一致就当挡住的问题报。/);
+    assert.equal(cli(...reviewArgs('pass')).outcome, 'review_passed');
+    assert.ok(readEvents(ctx.paths.eventsPath).filter(({ type }) => type === 'choice_answered').length === 2);
+    assert.match(runCliText(['report'], repoDir), /- W 问过你 2 条取舍：「删掉方案后算不算完工」你选「不算完工」；「取消最后一栋后能不能放行」你选「另一种：弹窗问一次再放行」/);
+  } finally {
+    fs.rmSync(repoDir, { recursive: true, force: true });
+  }
+
+  // Keeping the current way after a pass goes straight to commit; after a failure the repair is charged as usual.
+  const kept = setupCtx([{ id: 'W', scope_files: ['src/a.mjs'] }], { verification: { commands: [] } });
+  try {
+    const keep = (...args) => runCli(args, kept.repoDir);
+    keep('next');
+    keep('record', 'implement', '--passed');
+    keep('record', 'verify', '--passed');
+    keep(...report('pass', [], [done]));
+    const asked = keep('status', '--format', 'shell').question;
+    assert.deepEqual(keep('answer', '--question', asked.id, '--option', 'a').outcome, 'ready_to_commit');
+    assert.equal(readJsonSafe(kept.ctx.paths.statePath).packs.W.passed_by.kind, 'review');
+
+    const failed = setupCtx([{ id: 'W', scope_files: ['src/a.mjs'] }], { verification: { commands: [] } });
+    try {
+      const run = (...args) => runCli(args, failed.repoDir);
+      run('next');
+      run('record', 'implement', '--passed');
+      run('record', 'verify', '--passed');
+      run(...report('fail', [{ severity: 'HIGH', title: '保存丢数据', locator: 'src/a.mjs' }], [done]));
+      const repairAsk = run('status', '--format', 'shell').question;
+      assert.match(repairAsk.body, /这次审查还有挡住的问题，这一版跟要修的问题一起改，修复次数照常算。/);
+      assert.equal(run('answer', '--question', repairAsk.id, '--option', 'b').outcome, 'resumed_implement');
+      const state = readJsonSafe(failed.ctx.paths.statePath).packs.W;
+      assert.deepEqual([state.status, state.tier1_repairs], ['IMPLEMENT', 1]);
+      const repair = brief(run('dispatch', '--dry-run'));
+      assert.match(repair, /## 你定的[\s\S]*你选：不算完工[\s\S]*## 要修的问题\n- .*保存丢数据/);
+    } finally {
+      fs.rmSync(failed.repoDir, { recursive: true, force: true });
+    }
+  } finally {
+    fs.rmSync(kept.repoDir, { recursive: true, force: true });
+  }
+});
+
 test('review severity floor overrides fail on MEDIUM/LOW only, and 2-round review cap stops adversarial loops', () => {
   // Case A: MEDIUM/LOW only -> overrides fail -> PASS + tech-debt.md
   const a = setupCtx([{ id: 'W01', title: 'Severity floor', risk: 'low', estimated_files: 5 }]);
@@ -5716,7 +5814,7 @@ test('practice scenarios for batch 1 stop or commit where VERIFY.md says', () =>
   const root = makeTempDir('grow-loop-practice-');
   const practice = (...args) => execFileSync(process.execPath, [path.join(PKG_ROOT, 'scripts', 'practice.mjs'), ...args], { encoding: 'utf8' });
   try {
-    assert.equal(practice('list').trim().split(/\r?\n/).length, 17);
+    assert.equal(practice('list').trim().split(/\r?\n/).length, 18);
 
     const t1 = path.join(root, 't1');
     assert.match(practice('tier1-review-cap', '--out', t1, '--run'), /派审查（二档第 1 次）：通过，可以提交[\s\S]*全部完成/);
@@ -6165,6 +6263,22 @@ test('practice scenarios for batch 3 write, pick and share lesson cards where VE
     assert.deepEqual(fs.readdirSync(path.join(out('share'), 'vault', '错题本')), ['S001-练习执行者不能跑命令.md']);
     assert.match(fs.readFileSync(path.join(out('share'), 'vault', '错题本', 'S001-练习执行者不能跑命令.md'), 'utf8'), /你的原话: 同意 P001 共用/);
     assert.equal(fs.existsSync(path.join(out('share'), 'home', 'lessons')), false);
+
+    // A trade-off stops the loop; another way is built and reviewed again without a repair charge.
+    const choiceRun = practice('choice-needed', '--out', out('choice'), '--run');
+    assert.match(choiceRun, /派审查（一档第 1 次）：审查员提了要你定的取舍，停下[\s\S]*—— 停下了：要你定：删掉开工方案后，有放弃包的房子算不算完工/);
+    const choiceRuns = path.join(out('choice'), '.loop', 'runs', 'P1');
+    const [firstReview] = fs.readdirSync(choiceRuns).filter((name) => name.includes('review')).sort();
+    assert.match(fs.readFileSync(path.join(choiceRuns, firstReview, 'task.md'), 'utf8'), /是取舍，不是毛病：不要写进 `findings`，写进 `choices`/);
+    const asked = runCli(['status', '--format', 'shell', '--repo', out('choice')]).question;
+    assert.deepEqual([asked.kind, asked.options.map(({ id }) => id), asked.recommended], ['CHOICE_NEEDED', ['a', 'b', 'other'], 'a']);
+    runCli(['answer', '--question', asked.id, '--option', 'b', '--text', '放弃的包也得有个交代', '--repo', out('choice')]);
+    assert.match(practice('continue', '--out', out('choice')), /派审查（一档第 2 次）：通过，可以提交[\s\S]*全部完成/);
+    const choiceReport = runCliText(['report'], out('choice'));
+    assert.match(choiceReport, /- P1 问过你 1 条取舍：「删掉开工方案后，有放弃包的房子算不算完工」你选「不算完工：要先把放弃的包处理掉」/);
+    assert.match(choiceReport, /\| P1 \| 已提交 \| 0 \| 一档审 2 次，二档审 0 次 \|/);
+    runCli(['evidence', '--repo', out('choice')]);
+    assert.match(fs.readFileSync(path.join(out('choice'), '.loop', 'evidence.md'), 'utf8'), /\| P1 \| 第 1 次 \| 删掉开工方案后，有放弃包的房子算不算完工 \| 不算完工：要先把放弃的包处理掉 \| 放弃的包也得有个交代 \|/);
 
     assert.match(practice('prior-verdict-missing', '--out', out('prior'), '--run'),
       /审查报告无效，没记：prior: 漏了「日志里没写第几次开发」的结论/);

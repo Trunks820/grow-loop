@@ -295,6 +295,20 @@ export function generateEvidencePack(ctx, outputPath) {
   }
   if (!acceptancePacks) lines.push('_清单里没有验收标准。_', '');
 
+  // 9. Trade-offs the reviewers left to the human, with the answer and the human's words.
+  lines.push('### 9. 要你定的取舍', '');
+  const answered = state.pack_order.flatMap((id) => (state.packs[id].choice_answers ?? []).map((answer) => ({ id, ...answer })));
+  if (!answered.length) {
+    lines.push('_审查员没有提要你定的取舍。_', '');
+  } else {
+    lines.push('| 包号 | 第几次审查提的 | 要定的是什么 | 你选的 | 你的原话 |');
+    lines.push('|---|---|---|---|---|');
+    for (const { id, review_round: round, title, label, decision } of answered) {
+      lines.push(`| ${esc(id)} | 第 ${esc(round)} 次 | ${esc(title)} | ${esc(label)} | ${esc(decision || '没写')} |`);
+    }
+    lines.push('');
+  }
+
   const finalText = redactor.redactString(lines.join('\n'));
   const target = outputPath || paths.evidenceMdPath;
   fs.writeFileSync(target, finalText, 'utf8');

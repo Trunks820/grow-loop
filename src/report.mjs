@@ -112,6 +112,8 @@ export function buildProgressReport(ctx) {
     `- 丢弃的旧派单结果：${staleDrops ? `${staleDrops} 次（派单已被取代，结果没记）` : '无'}`,
     ...packs.filter((pack) => pack.withdrawn_findings?.length).map((pack) =>
       `- ${show(pack.id)} 撤回 ${pack.withdrawn_findings.length} 条审查意见：${pack.withdrawn_findings.map(({ finding, reason }) => `「${show(finding.title)}」（${show(reason)}）`).join('；')}`),
+    ...packs.filter((pack) => pack.choice_answers?.length).map((pack) =>
+      `- ${show(pack.id)} 问过你 ${pack.choice_answers.length} 条取舍：${pack.choice_answers.map(({ title, label }) => `「${show(title)}」你选「${show(label)}」`).join('；')}`),
     '',
     '| 包 | 状态 | 返工 | 审查 | 等人 | 怎么过的 | 提交 |',
     '|---|---|---|---|---|---|---|',

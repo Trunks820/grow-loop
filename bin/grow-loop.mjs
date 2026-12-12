@@ -682,6 +682,7 @@ function taskFingerprint(ctx, pack, packDef, stage, instanceId) {
     continue_pending: stage === 'implement' ? pack.continue_pending : undefined,
     gates: pack.resolved_gates,
     completion_note: stage === 'review' ? pack.completion_note : undefined,
+    choice_answers: pack.choice_answers,
     brief_format: TASK_BRIEF_FORMAT,
     config: ctx.config
   };

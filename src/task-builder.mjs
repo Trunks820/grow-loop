@@ -325,6 +325,21 @@ function addCoreIdeas(lines, ctx, stage) {
   lines.push('');
 }
 
+// The human's answers to the reviewer's trade-offs: the implementation follows them and the review checks them.
+function addChoiceAnswers(lines, pack, stage) {
+  const answers = pack.choice_answers ?? [];
+  if (!answers.length) return;
+  lines.push('## 你定的', stage === 'review'
+    ? '用户对审查员提的取舍做了决定。核对改动跟下面一致，不一致就当挡住的问题报。'
+    : '用户对审查员提的取舍做了决定，照着改。', '');
+  for (const { title, label, decision } of answers) {
+    lines.push(`- ${title}`, `  你选：${label}`);
+    // An answer of another way already carries the human's words in its label.
+    if (decision && !label.includes(decision)) lines.push(`  你的原话：${String(decision).replace(/\s*\n\s*/g, ' ')}`);
+  }
+  lines.push('');
+}
+
 function addRuleGuidance(lines, ctx, packDef) {
   const related = relatedProjectCards(ctx, packDef);
   lines.push('', '`rule` 是「下次怎么做」，写了就会变成这个项目的错题卡片，以后对得上的包都会带着。只给挡住的问题写，而且只在以后别的包也可能再犯时写：写成「下次……」开头的一句话，说清下次该怎么做，`detail` 里写为什么。一次性的 bug 不写，留空。');
@@ -376,6 +391,7 @@ export function buildTaskPrompt(ctx, { pack, packDef, stage, runDir, instance })
     }
     lines.push('');
     addCoreIdeas(lines, ctx, 'review');
+    addChoiceAnswers(lines, pack, 'review');
     addReviewAcceptance(lines, packDef, state?.repo_dir);
 
     addBriefField(lines, packDef, 'preserve_behaviors', isRound2Closure
@@ -417,6 +433,7 @@ export function buildTaskPrompt(ctx, { pack, packDef, stage, runDir, instance })
       lines.push('', '`acceptance` 要包含「验收标准」里每一条不是人验的验收，漏一条报告会被退回。`fail` 和 `no_evidence` 会自动算成挡住的问题，不用再写进 `findings`。');
     }
     addRuleGuidance(lines, ctx, packDef);
+    lines.push('', '两种做法都说得通、要看用户想要哪种的地方，是取舍，不是毛病：不要写进 `findings`，写进 `choices`，loop 会停下来问用户。每条写 `title`（要定的是什么）、`detail`（为什么要用户定）、`options`（2–3 个，每个 `{ "id": "a", "label": "..." }`）、`current`（现在的代码是哪个选项，可以不写）和 `recommended`（你建议哪个，可以不写）。');
   } else {
     const continuation = pack.continue_pending;
     const isRepair = getRepairRounds(pack) > 0;
@@ -453,6 +470,7 @@ export function buildTaskPrompt(ctx, { pack, packDef, stage, runDir, instance })
     lines.push('');
 
     addCoreIdeas(lines, ctx, 'implement');
+    addChoiceAnswers(lines, pack, 'implement');
     lines.push('## Package Specification');
     if (packDef.goal) lines.push(`- **Goal**: ${packDef.goal}`);
     if (packDef.upstream_ref) lines.push(`- **Upstream Spec Anchor**: ${packDef.upstream_ref}`);

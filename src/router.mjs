@@ -986,7 +986,93 @@ export function recordVerifyOutcome(ctx, payload) {
   };
 }
 
+/**
+ * Record a closing review. Trade-offs the reviewer leaves to the human (`choices`) are asked one by one
+ * before anything more is built: after a pass, an answer that keeps the current way goes to commit and any
+ * other answer brings one more version and review on this tier without a repair charge; after a failure,
+ * the answers go into the repair brief.
+ */
 export function recordReviewOutcome(ctx, payload) {
+  const packId = payload.packId || ctx.state.active_pack_id;
+  const before = ctx.state.packs[packId]?.review_rounds;
+  const result = recordReviewResult(ctx, payload);
+  const pack = ctx.state.packs[packId];
+  const choices = Array.isArray(payload.choices) ? payload.choices : [];
+  if (!choices.length || !pack || pack.review_rounds === before) return result;
+  const redactor = buildRedactor(ctx.config?.redaction?.extra_patterns || []);
+  pack.pending_choices = redactor.redactValue(choices).map((choice) => ({ ...choice, review_round: pack.review_rounds }));
+  pack.last_review.choices = pack.pending_choices.map(({ title }) => title);
+  appendEvent(ctx.stateDir, ctx.config, {
+    type: 'choices_raised', pack_id: pack.id, review_round: pack.review_rounds, titles: pack.last_review.choices
+  });
+  saveState(ctx.stateDir, ctx.state);
+  return { ...result, ...(askChoice(ctx, pack, pack.status) ?? {}) };
+}
+
+// Stop at the next unanswered trade-off while the package would go on to be built or committed.
+function askChoice(ctx, pack, resumeStatus) {
+  const index = (pack.pending_choices ?? []).findIndex((choice) => !choice.answer);
+  if (index === -1 || !['IMPLEMENT', 'READY_TO_COMMIT'].includes(resumeStatus)) return null;
+  const choice = pack.pending_choices[index];
+  const gate = createGate(ALLOWED_GATE_REASONS.CHOICE_NEEDED, `审查员认为「${choice.title}」是取舍，要你定`, {
+    recommended_action: choice.recommended ?? null,
+    allowed_resume_actions: [...choice.options.map(({ id }) => id), 'other']
+  });
+  Object.assign(gate, { resume_status: resumeStatus, choice_index: index });
+  pauseForHuman(ctx, pack, gate);
+  return { outcome: 'paused_choice_needed', gate: pack.gate, question: buildQuestion(ctx, pack) };
+}
+
+function answerChoice(ctx, pack, act, decision) {
+  const { gate } = pack;
+  const choice = pack.pending_choices?.[gate.choice_index];
+  if (!choice) throw new Error('这条「要你定」已经答过了。请重新运行 grow-loop status --format shell。');
+  const picked = choice.options.find(({ id }) => id === act);
+  const words = typeof decision === 'string' ? decision.trim() : '';
+  if (!picked && act !== 'other') throw new Error(`请从这些选项里选：${[...choice.options.map(({ id }) => id), 'other'].join('、')}。`);
+  if (!picked && !words) throw new Error('选「另一种」要写你想要的做法（--text）。');
+  const redactor = buildRedactor(ctx.config?.redaction?.extra_patterns || []);
+  const at = new Date().toISOString();
+  const label = picked?.label ?? `另一种：${redactor.redactString(words)}`;
+  recordGateResume(ctx, pack, act, decision, null);
+  choice.answer = { id: act, at };
+  (pack.choice_answers ??= []).push({
+    title: choice.title, label, decision: words ? redactor.redactString(words) : null,
+    review_round: choice.review_round, keeps_current: Boolean(picked && picked.id === choice.current), at
+  });
+  // The answer also stands among the package's decisions, verbatim, for every later brief.
+  (pack.decisions ??= []).push({
+    gate_reason: ALLOWED_GATE_REASONS.CHOICE_NEEDED, action: act,
+    decision: `你选：${label}${words && picked ? `\n你的原话：${redactor.redactString(words)}` : ''}`, at, questions: [choice.title]
+  });
+  appendEvent(ctx.stateDir, ctx.config, {
+    type: 'choice_answered', pack_id: pack.id, title: choice.title, picked: act, label, decision: words ? redactor.redactString(words) : null
+  });
+  const resumeStatus = gate.resume_status;
+  pack.gate = null;
+  const next = askChoice(ctx, pack, resumeStatus);
+  if (next) return { ...next, outcome: 'choice_answered', pack_id: pack.id };
+
+  const answers = pack.choice_answers.filter(({ review_round: round }) => round === choice.review_round);
+  delete pack.pending_choices;
+  if (resumeStatus === 'READY_TO_COMMIT' && answers.every(({ keeps_current: kept }) => kept)) {
+    pack.status = 'READY_TO_COMMIT';
+    saveState(ctx.stateDir, ctx.state);
+    return { outcome: 'ready_to_commit', pack_id: pack.id, kept_current: true };
+  }
+  if (resumeStatus === 'READY_TO_COMMIT') {
+    // Another way was chosen after a pass: one more version and review on this tier, not a repair.
+    const key = tierKey(pack.current_tier);
+    pack[`${key}_review_limit`] = tierReviewLimit(pack, key, getBudgets(ctx.config)) + 1;
+    delete pack.passed_by;
+    delete pack.reviewed_tree;
+  }
+  pack.status = 'IMPLEMENT';
+  saveState(ctx.stateDir, ctx.state);
+  return { outcome: 'resumed_implement', pack_id: pack.id, active_instance: pack.active_instance };
+}
+
+function recordReviewResult(ctx, payload) {
   const { stateDir, config, state } = ctx;
   const pack = getWritablePack(ctx, payload.packId);
   if (pack.gate?.reason === ALLOWED_GATE_REASONS.EXTERNAL_COMMIT) {
@@ -1479,6 +1565,7 @@ export function resumeFromGate(ctx, { packId, action, decision, instance }) {
   const packDef = getPackDef(manifest, pack.id);
   const act = String(action || 'approve').toLowerCase();
   const gateReason = prevGate?.reason || 'UNKNOWN';
+  if (gateReason === ALLOWED_GATE_REASONS.CHOICE_NEEDED && act !== 'abort') return answerChoice(ctx, pack, act, decision);
   const redactor = buildRedactor(config?.redaction?.extra_patterns || []);
   const at = new Date().toISOString();
   const questions = prevGate?.questions?.length ? { questions: redactor.redactValue(prevGate.questions) } : {};
@@ -1560,6 +1647,8 @@ export function resumeFromGate(ctx, { packId, action, decision, instance }) {
 
   if (act === 'commit') {
     pack.gate = null;
+    // The human ships it as it is, so open trade-offs are not asked any more.
+    delete pack.pending_choices;
     pack.status = 'READY_TO_COMMIT';
     pack.passed_by = {
       kind: 'human', gate_reason: gateReason, decision: redactor.redactString(decision || ''),
@@ -1615,6 +1704,9 @@ export function resumeFromGate(ctx, { packId, action, decision, instance }) {
     if (act === 'repair') grantRepairRound(pack, getBudgets(config));
     pack.status = 'IMPLEMENT';
     saveState(stateDir, state);
+    // Trade-offs raised by the review that stopped here are asked before the repair is built.
+    const asked = askChoice(ctx, pack, 'IMPLEMENT');
+    if (asked) return { ...asked, pack_id: pack.id };
     return { outcome: 'resumed_implement', pack_id: pack.id, active_instance: pack.active_instance };
   }
 

@@ -315,9 +315,37 @@ function gateQuestion(ctx, pack) {
   return { ...result, recommended: recommendedOption?.id ?? null };
 }
 
+// A trade-off the reviewer left to the human: the reviewer's options, the current way, and room for another.
+function choiceQuestion(ctx, pack) {
+  const { gate } = pack;
+  const redactor = buildRedactor(ctx.config?.redaction?.extra_patterns || []);
+  const choices = pack.pending_choices ?? [];
+  const choice = choices[gate.choice_index];
+  if (!choice) return null;
+  const afterPass = gate.resume_status === 'READY_TO_COMMIT';
+  const current = choice.options.find(({ id }) => id === choice.current);
+  const effects = choice.options.map(({ id, label }) => id === choice.current
+    ? `- 「${label}」：现在就是这样${afterPass ? '，选它不用再改' : ''}。`
+    : `- 「${label}」：执行者照这个改一版，再审。`);
+  effects.push('- 「另一种」：写你想要的做法，执行者照你的话改一版，再审。');
+  effects.push(afterPass ? '这一版不算修复次数，这一档多给一次审查。' : '这次审查还有挡住的问题，这一版跟要修的问题一起改，修复次数照常算。');
+  const state = [
+    choice.detail,
+    ...(current ? [`现在的做法是「${current.label}」。`] : []),
+    ...(choices.length > 1 ? [`这次审查一共有 ${choices.length} 条要你定，这是第 ${gate.choice_index + 1} 条。`] : [])
+  ];
+  const recommended = choice.options.find(({ id }) => id === choice.recommended);
+  const body = stopBody(pack.id, { why: '审查员认为这是做法上的取舍，不是代码写错了，要你拿主意。', state },
+    ['怎么选：', ...effects], recommended ? `「${recommended.label}」（审查员建议）。` : null);
+  const options = [...choice.options.map(({ id, label }) => option(id, label)), option('other', '另一种（写你的话）', '请写你想要的做法。')];
+  const result = question(ctx, gate.reason, [pack.id, gate, choice.title], `要你定：${choice.title}`, redactor.redactString(body), options);
+  return { ...result, recommended: recommended?.id ?? null };
+}
+
 export function buildQuestion(ctx, pack) {
   if (ctx.manifestChange) return manifestQuestion(ctx);
   if (!pack || ['ABORTED', 'COMPLETED'].includes(ctx.state.loop_status)) return null;
+  if (pack.status === 'PAUSED_FOR_HUMAN' && pack.gate?.reason === 'CHOICE_NEEDED') return choiceQuestion(ctx, pack);
   if (pack.status === 'PAUSED_FOR_HUMAN' && pack.gate && Object.hasOwn(GATE_COPY, pack.gate.reason)) {
     return gateQuestion(ctx, pack);
   }
