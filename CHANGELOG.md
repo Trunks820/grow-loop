@@ -12,6 +12,7 @@
 - 错题本文件夹的改动不算越界，也不算「审完又改过的文件」。
 - 「已修」要审查员明说：第二次及以后的审查，报告多一项 `prior`，对上一轮留下的每个问题（挡住的，和本轮一起修的）按原标题给 `fixed` 或 `open`。漏一条、重复、写了不认识的标题，报告退回，不占审查次数。只有写了 `fixed` 的本轮一起修项才记成已修，技术债清单写明是哪一档第几次审查确认的；挡住的问题写了 `open` 会自动重新挡住。审查没提到的不再自动算已修，记成「待办（审查没再提，不算已修）」。
 - 战报加「错题本」一节：本子在哪、在用几条、这次新加了哪几条、每包用了哪几条、等你点头共用的、这次停用的；「教训草稿 N 条」那句去掉了。证据包第 1 节换成卡片表。壳接口的 `pending.lesson_drafts` 固定为 0，新加 `lessons`（`project_dir`、`active`、`added`、`pending_share`）。
+- 练习场新加 6 关：`review-writes-rule`、`verify-fail-no-card`、`lesson-cap`、`tool-cards`、`shared-needs-ok`、`prior-verdict-missing`，期望结果写在 `VERIFY.md`。练习场的共用错题本放在练习目录的 `home/` 里，不碰真正的用户目录；练习提交时把错题本文件夹一起提交。
 - 命令变化：新增 `lesson add`、`lesson share`；`lesson list` 改成列两边的卡片；`lesson confirm` 和 `record lesson` 去掉了，用的时候报错并指向 `lesson add`。`record implement` 和 `record verify` 不再收 `--rule`、`--root-cause`、`--locator`。
 - 升级提醒：旧的 `.loop/lessons.json` 不再读，也不会自动搬。里面还有规矩、`loop-lessons/` 又是空的时候，`next` 提醒一次。要搬的话，把有用的几条用 `grow-loop lesson add --title "<什么情况>" --do "<要怎么做>" --why "<为什么>" --files "<对得上的文件>" --human "<谁同意搬的>"` 逐条写成卡片，讲某个工具的加 `--tool <工具>`；旧文件可以留着备查。
 

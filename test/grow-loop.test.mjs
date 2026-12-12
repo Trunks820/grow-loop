@@ -5658,7 +5658,7 @@ test('practice scenarios for batch 1 stop or commit where VERIFY.md says', () =>
   const root = makeTempDir('grow-loop-practice-');
   const practice = (...args) => execFileSync(process.execPath, [path.join(PKG_ROOT, 'scripts', 'practice.mjs'), ...args], { encoding: 'utf8' });
   try {
-    assert.equal(practice('list').trim().split(/\r?\n/).length, 10);
+    assert.equal(practice('list').trim().split(/\r?\n/).length, 16);
 
     const t1 = path.join(root, 't1');
     assert.match(practice('tier1-review-cap', '--out', t1, '--run'), /派审查（二档第 1 次）：通过，可以提交[\s\S]*全部完成/);
@@ -6054,6 +6054,58 @@ test('a wrong review finding can be withdrawn only with evidence the CLI can che
     assert.match(runCliText(['report'], repoDir), /审查通过（一档第 1 次，撤回 3 条审错的意见）/);
   } finally {
     fs.rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
+test('practice scenarios for batch 3 write, pick and share lesson cards where VERIFY.md says', () => {
+  const root = makeTempDir('grow-loop-practice3-');
+  const practice = (...args) => execFileSync(process.execPath, [path.join(PKG_ROOT, 'scripts', 'practice.mjs'), ...args], { encoding: 'utf8' });
+  const out = (name) => path.join(root, name);
+  const brief = (result) => fs.readFileSync(path.join(result.run_dir, 'task.md'), 'utf8');
+  const cardsIn = (task) => (task.split('## 这个项目以前踩过的坑（照着做）')[1] ?? '').split(/\r?\n/)
+    .filter((line) => line.startsWith('- **')).map((line) => line.match(/^- \*\*(\w+)\*\*/)[1]);
+  try {
+    practice('review-writes-rule', '--out', out('rule'), '--run');
+    assert.deepEqual(fs.readdirSync(path.join(out('rule'), 'loop-lessons')), ['P001-保存前没有检查空输入.md']);
+    assert.match(fs.readFileSync(path.join(out('rule'), 'loop-lessons', 'P001-保存前没有检查空输入.md'), 'utf8'),
+      /\n出处: P1 一档第 1 次审查 · practice-reviewer（practice-model-reviewer） · \.loop\/runs\/P1\/[^\n]+\/final\.md\n/);
+    assert.match(practice('continue', '--out', out('rule'), '--to-end'), /全部完成/);
+    assert.match(fixtureGit(out('rule'), '-c', 'core.quotePath=false', 'show', '--name-only', '--format=', 'HEAD'), /^loop-lessons\/P001-保存前没有检查空输入\.md$/m);
+    const report = runCliText(['report'], out('rule'));
+    assert.match(report, /- 这次新加：P001「保存前没有检查空输入」（P1 · practice-reviewer 审查写的）/);
+    assert.match(report, /- 每包用了哪几条：P1 用了 P001/);
+    runCli(['evidence', '--repo', out('rule')]);
+    assert.doesNotMatch(fs.readFileSync(path.join(out('rule'), '.loop', 'evidence.md'), 'utf8'), /审完又改过/);
+
+    practice('verify-fail-no-card', '--out', out('verify'), '--run');
+    assert.match(practice('events', '--out', out('verify'), '--types', 'verify_recorded'), /测试 没过[\s\S]*测试 通过/);
+    assert.equal(runCli(['lesson', 'list', '--repo', out('verify')]).project_notice, '本项目还没有卡片');
+
+    practice('lesson-cap', '--out', out('cap'), '--run');
+    assert.deepEqual(cardsIn(brief(runCli(['dispatch', '--dry-run', '--repo', out('cap')]))), ['P001', 'P004', 'P003', 'P002', 'P007']);
+
+    practice('tool-cards', '--out', out('tools'), '--run');
+    const runs = path.join(out('tools'), '.loop', 'runs', 'P1');
+    const [implementRun] = fs.readdirSync(runs).filter((name) => name.includes('implement'));
+    assert.deepEqual(cardsIn(fs.readFileSync(path.join(runs, implementRun, 'task.md'), 'utf8')), ['P001']);
+    assert.deepEqual(cardsIn(brief(runCli(['dispatch', '--stage', 'review', '--dry-run', '--repo', out('tools')]))), ['P002']);
+    assert.match(practice('events', '--out', out('tools'), '--types', 'dispatch_started'), /用了卡片 P001/);
+
+    const share = practice('shared-needs-ok', '--out', out('share'), '--run');
+    assert.match(share, /不带原话就共用：被拒绝（[^\n]*要附上人的原话/);
+    assert.match(share, /带上原话再共用：成功，换成 S001/);
+    assert.match(share, /loop-lessons\/ 里还剩 0 张卡片/);
+    assert.deepEqual(fs.readdirSync(path.join(out('share'), 'vault', '错题本')), ['S001-练习执行者不能跑命令.md']);
+    assert.match(fs.readFileSync(path.join(out('share'), 'vault', '错题本', 'S001-练习执行者不能跑命令.md'), 'utf8'), /你的原话: 同意 P001 共用/);
+    assert.equal(fs.existsSync(path.join(out('share'), 'home', 'lessons')), false);
+
+    assert.match(practice('prior-verdict-missing', '--out', out('prior'), '--run'),
+      /审查报告无效，没记：prior: 漏了「日志里没写第几次开发」的结论/);
+    assert.match(runCliText(['report'], out('prior')), /\| P1 \| 审查中 \| 1 \| 一档审 1 次，二档审 0 次 \|/);
+    assert.match(practice('continue', '--out', out('prior')), /全部完成/);
+    assert.match(fs.readFileSync(path.join(out('prior'), '.loop', 'tech-debt.md'), 'utf8'), /日志里没写第几次开发.*已修（P1 一档第 2 次审查确认）/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
   }
 });
 

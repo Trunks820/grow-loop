@@ -39,7 +39,7 @@ node scripts/practice.mjs events --out <目录> [--last 6] [--types implement_co
 - 看战报：`node bin/grow-loop.mjs report --repo <目录>`；看证据包：`node bin/grow-loop.mjs evidence --repo <目录>`，生成的文件在 `<目录>/.loop/evidence.md`。
 - `events` 默认不列派单开始和任务书预览这类细节，用 `--types` 点名就能看到。
 
-练习目录里：`src/app.txt` 是唯一能改的文件，`check.mjs` 是测试命令（`node check.mjs`），`.practice/` 放剧本和假执行者的计数，`.loop/` 是 grow-loop 的状态目录。
+练习目录里：`src/app.txt` 是唯一能改的文件，`check.mjs` 是测试命令（`node check.mjs`，`src/app.txt` 最后一行是「坏了」时不过），`.practice/` 放剧本和假执行者的计数，`.loop/` 是 grow-loop 的状态目录，`loop-lessons/` 是项目错题本。共用错题本放在 `<目录>/home/lessons/`，不碰你真正的用户目录；自己跑 grow-loop 命令看共用卡片时，先把环境变量 `GROW_LOOP_HOME` 设成 `<目录>/home`。
 
 ## 每一关应该看到什么
 
@@ -55,6 +55,12 @@ node scripts/practice.mjs events --out <目录> [--last 6] [--types implement_co
 | `acceptance-in-review` | 包里有 3 条验收 | 停在派审查之前；审查任务书预览里有「验收标准（逐条给结论）」一节，开头写着说明书 `VERIFY.md`，3 条全文都在，每条后面写着要的证据。加 `--to-end` 跑完后证据包第 8 节「验收对照表」有 3 行，「你确认」一栏空着。 |
 | `review-missing-ac` | 审查员只给了 2 条验收的结论 | 报告被退回，提示「漏了 AC3 的结论」；战报里这个包还在「审查中」，审查次数是 0。 |
 | `missing-evidence` | 审查员把 AC2 标成「没证据」 | 进入修复，停在派修复之前；修复任务书「要修的问题」第一条是「AC2 没交证据」。 |
+| `review-writes-rule` | 审查员给挡住的问题写了「下次怎么做」 | 停在派修复之前。`loop-lessons/` 里多一张 `P001-保存前没有检查空输入.md`：状态「在用」，对得上文件 `src/**`，出处写着「P1 一档第 1 次审查 · practice-reviewer（practice-model-reviewer）」和报告路径，「要怎么做」是审查员写的那句。加 `--to-end` 跑完：提交里带着这张卡片，P001 仍是「在用」，证据包这个包「怎么过的」是审查通过、没有「审完又改过的文件」；战报「错题本」一节列出这次新加 P001。 |
+| `verify-fail-no-card` | 第一次开发后测试没过 | 不停下：测试没过一次，修好后审过并提交。`lesson list` 显示「本项目还没有卡片」。 |
+| `lesson-cap` | 预先放了 7 张都对得上的卡片 | 停在派开发之前。开发任务书「这个项目以前踩过的坑（照着做）」正好 5 条：工具卡 P001 排第一，接着是文件对得上的 P004、P003、P002，最后是标签对得上的 P007。每条写着编号、要怎么做、为什么和卡片路径。 |
+| `tool-cards` | 开发用 agy、审查用 codex | 停在派审查之前。开发任务书里只有 agy 那张 P001；审查任务书预览里只有 codex 那张 P002；文件对不上的 P003 两边都没有。`events --types dispatch_started` 每条派单都列出用了哪几张卡片。 |
+| `shared-needs-ok` | 共用要人点头 | 搭场时打印：设置文件把共用文件夹指到 `<目录>/vault/错题本`；不带原话的共用被拒绝，原因写着「要附上人的原话」；带了原话的那次成功，换成 S001；`loop-lessons/` 里剩 0 张。`vault/错题本/` 里有 `S001-…md`，上面写着「你的原话」；`home/lessons/` 里没有。 |
+| `prior-verdict-missing` | 第二次审查漏了上一轮一条问题的结论 | 第二次审查的报告被退回，原因写着漏了「日志里没写第几次开发」的结论；审查次数没增加。`continue` 接着跑：重交的报告两条都给了「已修」，审过并提交；`.loop/tech-debt.md` 里这一条标着「已修（P1 一档第 2 次审查确认）」。 |
 
 撤回审错的意见（`withdraw-finding` 关）：
 

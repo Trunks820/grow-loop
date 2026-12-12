@@ -49,7 +49,10 @@ if (step === 'env-error') {
 }
 if (step === 'silent') process.exit(3);
 
-fs.appendFileSync(path.join(process.cwd(), 'src', 'app.txt'), `第 ${index + 1} 次开发\n`);
+// write-broken leaves 坏了 as the last line, which fails check.mjs; the next write takes it out.
+const app = path.join(process.cwd(), 'src', 'app.txt');
+const kept = fs.readFileSync(app, 'utf8').split('\n').filter((line) => line && line !== '坏了');
+fs.writeFileSync(app, [...kept, `第 ${index + 1} 次开发`, ...(step === 'write-broken' ? ['坏了'] : []), ''].join('\n'));
 const evidence = (scenario.acceptance ?? [])
   .filter((_, number) => !(step === 'write-missing-evidence' && number === 1))
   .map((criterion) => `- ${criterion.split(' · ')[0]}：跑了 node check.mjs，输出为空、退出码 0；证据在 src/app.txt 第 ${index + 1} 行`);

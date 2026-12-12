@@ -14,6 +14,24 @@ const FINDING_SAVE = { severity: 'HIGH', title: '保存前没有检查空输入'
 const FINDING_NOTIFY = { severity: 'HIGH', title: '保存失败时没有提示', locator: 'src/app.txt#notify', detail: '失败后界面没有任何反馈。' };
 const FINDING_MISSING_FILE = { severity: 'HIGH', title: 'src/legacy.txt 里的旧接口没删', locator: 'src/legacy.txt#oldApi', detail: '旧接口还在。' };
 const FINDING_EXISTING_FILE = { severity: 'HIGH', title: 'src/app.txt 没写第一行', locator: 'src/app.txt', detail: '文件是空的。' };
+const FINDING_WITH_RULE = { ...FINDING_SAVE, rule: '下次保存前先检查输入是不是空的' };
+const FINDING_IN_ROUND = { severity: 'LOW', title: '日志里没写第几次开发', locator: 'src/app.txt#log', detail: '出问题时对不上是哪一次。' };
+// Cards put in the practice repository before it starts: [title, properties].
+const card = (id, title, props) => [id, title, { 给谁: '[开发, 审查]', 出处: '练习场预先放的', ...props }];
+const CAP_CARDS = [
+  card('P001', '练习执行者的老规矩', { 工具: 'practice' }),
+  card('P002', '改 src 先看整个目录', { 对得上文件: '[src/**]' }),
+  card('P003', '改 app.txt 别删旧行', { 对得上文件: '[src/app.txt]' }),
+  card('P004', 'src 下的文件都要以换行结尾', { 对得上文件: '[src/]' }),
+  card('P005', '练习包先读说明书', { 对得上标签: '[practice]' }),
+  card('P006', '练习包别改检查脚本', { 对得上标签: '[practice]' }),
+  card('P007', '练习包写清第几次', { 对得上标签: '[practice]' })
+];
+const TOOL_CARDS = [
+  card('P001', 'agy 不能跑命令', { 工具: 'agy' }),
+  card('P002', 'codex 审查只读', { 工具: 'codex' }),
+  card('P003', '改文档先看目录', { 对得上文件: '[docs/**]' })
+];
 const ACCEPTANCE = [
   'AC1 · 运行 node check.mjs，退出码 0',
   'AC2 · src/app.txt 多了一行"第 N 次开发"',
@@ -69,6 +87,38 @@ const SCENARIOS = {
     implement: ['write-missing-evidence', 'write'],
     review: [pass({ acceptance: acceptance(['pass', 'no_evidence', 'pass']) }), pass()],
     stop: 'repair'
+  },
+  'review-writes-rule': {
+    summary: '审查员给挡住的问题写了「下次怎么做」，变成一张卡片；停在派修复之前',
+    review: [fail(FINDING_WITH_RULE), pass()],
+    stop: 'repair'
+  },
+  'verify-fail-no-card': {
+    summary: '第一次开发后测试没过，修好再审过；错题本里不记',
+    implement: ['write-broken', 'write']
+  },
+  'lesson-cap': {
+    summary: '预先放了 7 张都对得上的卡片，任务书只带 5 张；停在派开发之前',
+    cards: CAP_CARDS,
+    stop: 'implement'
+  },
+  'tool-cards': {
+    summary: '开发用 agy、审查用 codex，工具卡只给对应的那个；停在派审查之前',
+    cards: TOOL_CARDS,
+    tools: { tier1: 'agy', tier2: 'agy', reviewer: 'codex' },
+    stop: 'review'
+  },
+  'shared-needs-ok': {
+    summary: '共用文件夹指到 vault/错题本；不带原话的共用被拒绝，带了才搬过去',
+    share: true
+  },
+  'prior-verdict-missing': {
+    summary: '第二次审查只给了挡住那条的结论，漏了本轮一起修那条，报告被退回',
+    review: [
+      fail(FINDING_SAVE, FINDING_IN_ROUND),
+      pass({ prior: [{ title: FINDING_SAVE.title, result: 'fixed' }] }),
+      pass({ prior: [{ title: FINDING_SAVE.title, result: 'fixed' }, { title: FINDING_IN_ROUND.title, result: 'fixed' }] })
+    ]
   }
 };
 
@@ -91,8 +141,15 @@ function say(line) {
   process.stdout.write(`${line}\n`);
 }
 
+// Shared lesson cards and settings of a practice run stay in its own home folder.
+function practiceHome(out) {
+  return path.join(out, 'home');
+}
+
 function cli(out, ...args) {
-  const result = spawnSync(process.execPath, [CLI, ...args, '--repo', out], { encoding: 'utf8', env: { ...process.env, GROW_LOOP_STATE_DIR: '' } });
+  const result = spawnSync(process.execPath, [CLI, ...args, '--repo', out], {
+    encoding: 'utf8', env: { ...process.env, GROW_LOOP_STATE_DIR: '', GROW_LOOP_HOME: practiceHome(out) }
+  });
   let json = null;
   try {
     json = JSON.parse(result.stdout);
@@ -118,9 +175,9 @@ function readScenario(out) {
   return JSON.parse(fs.readFileSync(file, 'utf8'));
 }
 
-function executor(out, model) {
+function executor(out, model, tool = 'practice') {
   return {
-    kind: 'custom-cmd', label: '练习用假执行者', executable: process.execPath,
+    kind: 'custom-cmd', tool, label: '练习用假执行者', executable: process.execPath,
     ...(model && { model }),
     args: [AGENT, '--state', practiceDir(out), '--task', '{{task_file}}', '--run-dir', '{{run_dir}}'],
     read_only_args: ['--review'],
@@ -144,7 +201,15 @@ function setup(name, out) {
   fs.writeFileSync(path.join(practiceDir(out), 'scenario.json'), JSON.stringify(script, null, 2));
   fs.writeFileSync(path.join(out, '.gitignore'), '.loop/\n.practice/\n');
   fs.writeFileSync(path.join(out, 'src', 'app.txt'), '');
-  fs.writeFileSync(path.join(out, 'check.mjs'), "import fs from 'node:fs';\nfs.accessSync('src/app.txt');\n");
+  // The check fails while the last line of src/app.txt says 坏了.
+  fs.writeFileSync(path.join(out, 'check.mjs'), "import fs from 'node:fs';\nif (fs.readFileSync('src/app.txt', 'utf8').trimEnd().endsWith('坏了')) {\n  console.error('src/app.txt 最后一行是「坏了」');\n  process.exitCode = 1;\n}\n");
+  if (scenario.cards) {
+    fs.mkdirSync(path.join(out, 'loop-lessons'));
+    for (const [id, title, props] of scenario.cards) {
+      const head = ['---', `编号: ${id}`, '状态: 在用', ...Object.entries(props).map(([key, value]) => `${key}: ${value}`), '---'];
+      fs.writeFileSync(path.join(out, 'loop-lessons', `${id}-${title}.md`), [...head, `# ${title}`, '', '## 要怎么做', `照「${title}」做。`, '', '## 为什么', '练习场预先放的卡片。', ''].join('\n'));
+    }
+  }
   fs.writeFileSync(path.join(out, 'VERIFY.md'), '# 怎么验证练习仓库\n\n- 测试：`node check.mjs`，退出码 0 算过。\n');
   git(out, 'init', '-q');
   git(out, 'config', 'user.name', 'grow-loop-practice');
@@ -168,17 +233,37 @@ function setup(name, out) {
   if (init.status !== 0) throw new Error(`grow-loop init 失败：${init.stderr}`);
   const configPath = init.json.files.config;
   const config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+  const tools = scenario.tools ?? {};
   config.executors = {
     self: { kind: 'self', label: '总控自己', model: 'practice-coordinator' },
-    'practice-tier1': executor(out, 'practice-model-tier1'),
-    'practice-tier2': executor(out, 'practice-model-tier2'),
-    'practice-reviewer': executor(out, scenario.reviewerModel === null ? null : 'practice-model-reviewer')
+    'practice-tier1': executor(out, 'practice-model-tier1', tools.tier1),
+    'practice-tier2': executor(out, 'practice-model-tier2', tools.tier2),
+    'practice-reviewer': executor(out, scenario.reviewerModel === null ? null : 'practice-model-reviewer', tools.reviewer)
   };
   config.routing = { ...config.routing, tier1: 'practice-tier1', tier2: 'practice-tier2', reviewer: scenario.reviewer ?? 'practice-reviewer' };
   config.verification = { ...config.verification, commands: ['node check.mjs'], retry_once: false };
   fs.writeFileSync(configPath, JSON.stringify(config, null, 2));
   say(`练习目录已搭好：${out}`);
   say(`关卡：${name} —— ${scenario.summary}`);
+  say(`共用错题本在 ${practiceHome(out)}；自己跑 grow-loop 命令时先设 GROW_LOOP_HOME=${practiceHome(out)}`);
+  if (scenario.share) shareScene(out);
+}
+
+// Point the shared folder somewhere else, then share a tool card first without and then with the human's words.
+function shareScene(out) {
+  const vault = path.join(out, 'vault', '错题本');
+  fs.mkdirSync(practiceHome(out), { recursive: true });
+  fs.writeFileSync(path.join(practiceHome(out), 'settings.json'), JSON.stringify({ shared_lessons_dir: vault }, null, 2));
+  say(`设置文件把共用文件夹指到：${vault}`);
+  const added = cli(out, 'lesson', 'add', '--title', '练习执行者不能跑命令', '--do', '只用读写文件的工具，命令留给 loop 跑',
+    '--why', '练习执行者一跑命令就会被中止', '--tool', 'practice', '--human', '记住这个');
+  say(`记一张带工具的卡片：${added.json?.card ? `${added.json.card.id}，建议共用` : added.stderr}`);
+  const refused = cli(out, 'lesson', 'share', '--id', 'P001');
+  say(`不带原话就共用：${refused.status === 0 ? '居然成功了' : `被拒绝（${refused.stderr.replace(/^Error:\s*/, '')}）`}`);
+  const shared = cli(out, 'lesson', 'share', '--id', 'P001', '--human', '同意 P001 共用');
+  say(`带上原话再共用：${shared.json?.card ? `成功，换成 ${shared.json.card.id}，放在 ${shared.json.card.path}` : shared.stderr}`);
+  const left = fs.existsSync(path.join(out, 'loop-lessons')) ? fs.readdirSync(path.join(out, 'loop-lessons')).length : 0;
+  say(`loop-lessons/ 里还剩 ${left} 张卡片`);
 }
 
 const OUTCOMES = {
@@ -253,6 +338,10 @@ function drive(out, { toEnd = false, honorStop = true } = {}) {
         say(`按剧本停在派修复之前。接着跑：node scripts/practice.mjs continue --out "${out}"`);
         return;
       }
+      if (stopAt === 'implement') {
+        say(`按剧本停在派开发之前。看开发任务书：node bin/grow-loop.mjs dispatch --dry-run --repo "${out}"`);
+        return;
+      }
       const result = cli(out, 'dispatch');
       say(`派开发（${tierLabel}）：${describe(result)}`);
     } else if (phase === 'VERIFY') {
@@ -272,7 +361,8 @@ function drive(out, { toEnd = false, honorStop = true } = {}) {
         return;
       }
     } else if (phase === 'COMMIT') {
-      git(out, 'add', 'src/app.txt');
+      // Lesson cards go into the package's commit with the code.
+      git(out, 'add', 'src/app.txt', ...(fs.existsSync(path.join(out, 'loop-lessons')) ? ['loop-lessons'] : []));
       git(out, 'commit', '-q', '-m', `practice: ${pack.id}`);
       const result = cli(out, 'record', 'commit', '--from-git');
       say(`提交：${git(out, 'rev-parse', '--short', 'HEAD')}（${describe(result)}）`);
@@ -289,7 +379,7 @@ const EVENT_LABELS = {
   implement_completed: '开发完成', implement_blocked: '执行者没做完', verify_recorded: '测试', review_recorded: '审查',
   review_report_invalid: '审查报告无效', repair_scheduled: '安排修复', escalated_to_tier2: '升到二档',
   gate_paused: '停下', gate_resumed: '你的回答', infra_failure: '环境问题', pack_committed: '提交',
-  stale_result_dropped: '丢弃旧结果', lesson_added: '记错题'
+  stale_result_dropped: '丢弃旧结果', lesson_added: '记错题', lesson_removed: '删错题', lesson_disabled: '停用错题', lesson_shared: '共用错题'
 };
 const ACTION_WORDS = { repair: '再修一轮', commit: '允许提交', retry: '重试', abort: '终止', approve: '确认', continue: '接着写' };
 
@@ -305,7 +395,8 @@ function eventLine(event) {
     gate_resumed: () => `你选了${ACTION_WORDS[event.action] ?? event.action}${event.decision ? `：${event.decision}` : ''}`,
     repair_scheduled: () => `${tier}第 ${event.attempt} 次`,
     stale_result_dropped: () => `派单号 ${event.run_id}`,
-    dispatch_started: () => `${event.stage === 'review' ? '审查' : '开发'} ${event.instance} 派单号 ${event.run_id}`
+    dispatch_started: () => `${event.stage === 'review' ? '审查' : '开发'} ${event.instance} 派单号 ${event.run_id} 用了卡片 ${(event.lessons_used ?? []).join('、') || '无'}`,
+    lesson_added: () => `${event.lesson_id} ${event.title ?? ''}`
   }[event.type];
   return `${(event.ts ?? '').slice(11, 19)} ${label}${details ? ' ' + details() : ''}`;
 }
