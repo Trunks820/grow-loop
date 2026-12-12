@@ -3307,7 +3307,8 @@ test('dispatch records valid reviews, rejects invalid reports and self-reviews, 
     const run = cli('dispatch', '--stage', 'review');
     assert.equal(run.transition.outcome, 'repair_tier1');
     assert.equal(readPack().status, 'IMPLEMENT');
-    assert.deepEqual(readPack().pending_blocking_findings, [findings[0]]);
+    // The finding carries the card written for its rule.
+    assert.deepEqual(readPack().pending_blocking_findings, [{ ...findings[0], lesson_id: 'P001' }]);
     assert.equal(readPack().last_review.reviewer, 'reviewer-cli');
     assert.equal(readPack().last_review.reviewer_model, 'review-model');
     assert.deepEqual(readJsonSafe(ctx.paths.techDebtJsonPath).items.map(({ status }) => status), ['IN_ROUND', 'IN_ROUND']);
@@ -3415,8 +3416,10 @@ test('「已修」要审查员明说: only a fixed verdict settles an earlier pr
   ] });
   assert.equal(reopened.outcome, 'escalated_tier2_on_review_cap');
   assert.deepEqual(pack().pending_blocking_findings.map(({ title, locator }) => [title, locator]), [['Lost write', 'src/a.mjs']]);
-  // Carrying a problem over as open writes no second card for its rule.
+  // Carrying a problem over as open writes no second card for its rule; a withdrawal would take that card away.
   assert.equal(loadCards(ctx).project.length, 1);
+  assert.equal(pack().pending_blocking_findings[0].lesson_id, 'P001');
+  assert.deepEqual(pack().last_review.repair_undo.lesson_ids, ['P001']);
   assert.deepEqual(debt(), [['Vague log', 'FIXED', false, 'W 一档第 2 次审查'], ['Old comment', 'IN_ROUND', false, null]]);
 
   // A review that gives no verdict (the old way) leaves an earlier item open: not raised is not fixed.
@@ -3442,7 +3445,7 @@ test('要你定: a reviewer\'s choices must be complete, or the report is sent b
   assert.deepEqual(parse([choice({ detail: ' ' })]).errors, ['JSON block at line 3, choice 1, detail: 要写为什么这件事要人定。']);
   for (const reserved of ['other', 'abort']) {
     assert.deepEqual(parse([choice({ options: [{ id: reserved, label: '别的' }, { id: 'b', label: '不算' }], recommended: 'b' })]).errors,
-      ['JSON block at line 3, choice 1, options: 选项 id 只用小写字母、数字、- 和 _，不能重复，也不能叫 other、abort。']);
+      ['JSON block at line 3, choice 1, options: 选项 id 只用小写字母、数字、- 和 _（开头是字母或数字），不能重复，也不能叫 other、abort。']);
   }
 });
 
@@ -3520,6 +3523,7 @@ test('要你定: the loop stops for each choice, an answer is not a repair, and 
       run('record', 'verify', '--passed');
       run(...report('fail', [{ severity: 'HIGH', title: '保存丢数据', locator: 'src/a.mjs' }], [done]));
       const repairAsk = run('status', '--format', 'shell').question;
+      assert.equal(readJsonSafe(failed.ctx.paths.statePath).packs.W.tier1_repairs, 1);
       assert.match(repairAsk.body, /这次审查还有挡住的问题，这一版跟要修的问题一起改，修复次数照常算。/);
       assert.equal(run('answer', '--question', repairAsk.id, '--option', 'b').outcome, 'resumed_implement');
       const state = readJsonSafe(failed.ctx.paths.statePath).packs.W;
@@ -3537,6 +3541,59 @@ test('要你定: the loop stops for each choice, an answer is not a repair, and 
   } finally {
     fs.rmSync(kept.repoDir, { recursive: true, force: true });
   }
+});
+
+test('要你定: a wrong finding can be withdrawn while its review\'s trade-off waits, and the choice is then asked as after a pass', () => {
+  const { repoDir, ctx } = setupCtx([{ id: 'W', scope_files: ['src/a.mjs'] }], { verification: { commands: [] } });
+  const cli = (...args) => runCli(args, repoDir);
+  const file = path.join(REVIEW_REPORTS, `choice-withdraw-${++reviewReportCount}.md`);
+  fs.writeFileSync(file, `VERDICT: FAIL\n\n\`\`\`json\n${JSON.stringify({
+    verdict: 'fail', summary: 's', findings: [{ severity: 'HIGH', title: '旧接口没删', locator: 'src/legacy.mjs' }],
+    acceptance: [{ id: 'AC1', result: 'pass', evidence: 'fixture' }],
+    choices: [{ title: '算不算完工', detail: '两种都说得通。', options: [{ id: 'a', label: '算' }, { id: 'b', label: '不算' }], current: 'a', recommended: 'a' }]
+  })}\n\`\`\`\n`);
+  try {
+    cli('next');
+    cli('record', 'implement', '--passed');
+    cli('record', 'verify', '--passed');
+    assert.equal(cli('record', 'review', '--report', file, '--reviewer', 'reviewer-cli').outcome, 'paused_choice_needed');
+    const withdrawn = cli('review', 'withdraw', '--finding', '1', '--missing-locator', '--reason', '文件不存在');
+    assert.equal(withdrawn.outcome, 'paused_choice_needed');
+    const pack = readJsonSafe(ctx.paths.statePath).packs.W;
+    assert.deepEqual([pack.tier1_repairs, pack.gate.resume_status], [0, 'READY_TO_COMMIT']);
+    const question = cli('status', '--format', 'shell').question;
+    assert.match(question.body, /这一版不算修复次数，这一档多给一次审查。/);
+    assert.equal(cli('answer', '--question', question.id, '--option', 'a').outcome, 'ready_to_commit');
+  } finally {
+    fs.rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
+test('problems with one title and one place are numbered, and in-round items with one title keep their own verdicts', () => {
+  const { ctx } = setupCtx([{ id: 'W', title: 'Same titles' }]);
+  startOrAdvanceActivePack(ctx);
+  recordImplementOutcome(ctx, { passed: true });
+  recordVerifyOutcome(ctx, { passed: true, summary: 'ok' });
+  recordReviewOutcome(ctx, { verdict: 'fail', findings: [
+    { severity: 'HIGH', title: '缺校验', locator: 'src/a.mjs' },
+    { severity: 'HIGH', title: '缺校验', locator: 'src/a.mjs' },
+    { severity: 'LOW', title: '日志', locator: 'src/x.mjs' },
+    { severity: 'LOW', title: '日志', locator: 'src/y.mjs' }
+  ] });
+  const items = priorReviewItems(ctx, ctx.state.packs.W);
+  assert.deepEqual(items.map(({ key }) => key),
+    ['缺校验（src/a.mjs）（第 1 条）', '缺校验（src/a.mjs）（第 2 条）', '日志（src/x.mjs）', '日志（src/y.mjs）']);
+  recordImplementOutcome(ctx, { passed: true });
+  recordVerifyOutcome(ctx, { passed: true, summary: 'ok' });
+  recordReviewOutcome(ctx, { verdict: 'pass', findings: [], prior: [
+    { title: '缺校验（src/a.mjs）（第 1 条）', result: 'fixed' }, { title: '缺校验（src/a.mjs）（第 2 条）', result: 'fixed' },
+    { title: '日志（src/x.mjs）', result: 'fixed' }, { title: '日志（src/y.mjs）', result: 'open' }
+  ] });
+  assert.deepEqual(readJsonSafe(ctx.paths.techDebtJsonPath).items.map(({ finding, status }) => [finding.locator, status]),
+    [['src/x.mjs', 'FIXED'], ['src/y.mjs', 'PENDING']]);
+  assert.match(parseReviewReport(`VERDICT: PASS\n\n\`\`\`json\n${JSON.stringify({ verdict: 'pass', findings: [], choices: [{
+    title: 't', detail: 'd', options: [{ id: '--dry-run', label: 'x' }, { id: 'b', label: 'y' }], recommended: 'b'
+  }] })}\n\`\`\`\n`).errors.join('\n'), /开头是字母或数字/);
 });
 
 test('a review after the first needs a report with prior verdicts, also without criteria for the reviewer', () => {
@@ -3692,7 +3749,7 @@ test('review report validation, routing and task briefs share configured blockin
     fs.writeFileSync(report, reviewMarkdown('fail', [medium, high]));
     assert.equal(cli('record', 'review', '--report', report, '--reviewer', 'reviewer-cli').outcome, 'repair_tier1');
     const pack = readJsonSafe(ctx.paths.statePath).packs.W;
-    assert.deepEqual(pack.pending_blocking_findings, [medium]);
+    assert.deepEqual(pack.pending_blocking_findings, [{ ...medium, lesson_id: 'P001' }]);
     // Without a locator the card matches the package's tags.
     const cards = loadCards(ctx).project;
     assert.deepEqual(cards.map(({ id, status, do: action, files, tags }) => [id, status, action, files, tags]),
@@ -4091,6 +4148,9 @@ test('core ideas from the plan go into every dev and review brief and change onl
     cli('record', 'commit', '--sha', '222222222222');
     assert.equal(readJsonSafe(ctx.paths.statePath).packs.W2.core_ideas_version, 2);
     assert.deepEqual(cli('status', '--format', 'shell').core_ideas.stale_packs, ['W1', 'W2']);
+    // Only the order changes: the report says so.
+    cli('ideas', '--handoff', plan(['再加一条。', '只留一条想法。', '第三条。']), '--reason', '换个顺序');
+    assert.match(runCliText(['report'], repoDir), /- 最近一次改：\d{4}-\d\d-\d\d，换个顺序；调整了顺序\n/);
   } finally {
     fs.rmSync(repoDir, { recursive: true, force: true });
   }

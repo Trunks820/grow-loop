@@ -197,8 +197,8 @@ export function parseReviewReport(markdown, blockingSeverities = getBlockingRevi
         const ids = options.map(({ id }) => id);
         if (options.length < 2 || options.length > 3) errors.push(`${fieldLocation}, options: 要 2–3 个选项，现在是 ${options.length} 个。`);
         if (options.some(({ id, label }) => !id || !label)) errors.push(`${fieldLocation}, options: 每个选项都要有 id 和 label。`);
-        if (new Set(ids).size !== ids.length || ids.some((id) => RESERVED_CHOICE_IDS.includes(id)) || ids.some((id) => id && !/^[a-z0-9_-]+$/.test(id))) {
-          errors.push(`${fieldLocation}, options: 选项 id 只用小写字母、数字、- 和 _，不能重复，也不能叫 ${RESERVED_CHOICE_IDS.join('、')}。`);
+        if (new Set(ids).size !== ids.length || ids.some((id) => RESERVED_CHOICE_IDS.includes(id)) || ids.some((id) => id && !/^[a-z0-9][a-z0-9_-]*$/.test(id))) {
+          errors.push(`${fieldLocation}, options: 选项 id 只用小写字母、数字、- 和 _（开头是字母或数字），不能重复，也不能叫 ${RESERVED_CHOICE_IDS.join('、')}。`);
         }
         const normalized = { title, detail, options };
         if (item?.recommended === undefined || item.recommended === null) errors.push(`${fieldLocation}, recommended: 要写你建议哪个选项。`);

@@ -29,8 +29,8 @@ function renderTechDebtMarkdown(filePath, store) {
 }
 
 /**
- * Record a review's non-blocking findings. `prior` maps the titles of the earlier in-round items to the
- * reviewer's verdict: only `fixed` marks one fixed, with `confirmedBy` naming the review that said so.
+ * Record a review's non-blocking findings. `prior` lists [title, locator, verdict] for the earlier in-round
+ * items: only `fixed` marks one fixed, with `confirmedBy` naming the review that said so.
  * An item the review does not mention stays open; a passing review moves it to the backlog as not raised.
  */
 export function recordReviewTechDebt(stateDir, config, packId, reviewRound, findings, passed, { prior = null, confirmedBy = null } = {}) {
@@ -63,7 +63,8 @@ export function recordReviewTechDebt(stateDir, config, packId, reviewRound, find
   }
   for (const item of previous) {
     if (item.status !== 'IN_ROUND') continue;
-    const verdict = prior?.get(item.finding.title);
+    const verdict = prior?.find(([title, locator]) => title === item.finding.title
+      && (locator == null || locator === (item.finding.locator ?? null)))?.[2];
     if (verdict === 'fixed') {
       Object.assign(item, { status: 'FIXED', fixed_in_pack: packId, last_reported_round: reviewRound });
       if (confirmedBy) item.confirmed_by = redactor.redactString(confirmedBy);

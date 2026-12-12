@@ -482,10 +482,18 @@ export function priorReviewItems(ctx, pack) {
     .map((finding) => ({ ...finding, blocking: true }));
   const inRound = inRoundTechDebt(ctx.stateDir, pack.id).map((finding) => ({ ...finding, blocking: false }));
   const items = [...blocking, ...inRound].filter(({ title }) => title);
-  const shared = new Set(items.map(({ title }) => title).filter((title, index, all) => all.indexOf(title) !== index));
-  const seen = new Set();
-  return items.map((item) => ({ ...item, key: shared.has(item.title) && item.locator ? `${item.title}（${item.locator}）` : item.title }))
-    .filter(({ key }) => !seen.has(key) && seen.add(key));
+  const repeated = (keys) => new Set(keys.filter((key, index) => keys.indexOf(key) !== index));
+  const sameTitle = repeated(items.map(({ title }) => title));
+  const placed = items.map((item) => sameTitle.has(item.title) && item.locator ? `${item.title}（${item.locator}）` : item.title);
+  // Still the same with the location: number them in the order the review gave them.
+  const samePlace = repeated(placed);
+  const count = new Map();
+  return items.map((item, index) => {
+    const key = placed[index];
+    if (!samePlace.has(key)) return { ...item, key };
+    count.set(key, (count.get(key) ?? 0) + 1);
+    return { ...item, key: `${key}（第 ${count.get(key)} 条）` };
+  });
 }
 
 // After the first review, later reviews (tier2's included) check only open and newly introduced issues.
@@ -1173,10 +1181,13 @@ function recordReviewResult(ctx, payload) {
   const reviewedTree = snapshotReviewedTree(state.repo_dir, stateDir);
   const verdictNormalized = effectivePass ? 'PASS' : 'FAIL';
   // Only the reviewer's own word marks an earlier item fixed, and the record says which review gave it.
-  const priorVerdicts = prior && prior.map(({ title, result }) => [priorByKey.get(title)?.title ?? title, result]);
+  const priorVerdicts = prior && prior.map(({ title, result }) => {
+    const item = priorByKey.get(title);
+    return [item?.title ?? title, item?.locator ?? null, result];
+  });
   const confirmedBy = `${pack.id} ${TIER_LABELS[tier] ?? tier}第 ${tierRound} 次审查`;
   const debtCount = recordReviewTechDebt(stateDir, config, pack.id, pack.review_rounds, nonBlocking, effectivePass,
-    { prior: priorVerdicts && new Map(priorVerdicts), confirmedBy });
+    { prior: priorVerdicts, confirmedBy });
 
   const reviewRunId = payload.runId || selfRunId || null;
   pack.last_review = {
@@ -1240,10 +1251,12 @@ function recordReviewResult(ctx, payload) {
     confirmed_by: confirmedBy
   };
   for (const bf of blocking) {
-    // A problem only carried over as still open already has its card from the review that found it.
-    pack.last_review.repair_undo.lesson_ids.push(reopened.includes(bf) ? null : recordReviewCard(ctx, pack, bf, {
+    // A problem only carried over as still open keeps the card of the review that found it.
+    const cardId = reopened.includes(bf) ? bf.lesson_id ?? null : recordReviewCard(ctx, pack, bf, {
       tier, tierRound, reviewer: pack.last_review.reviewer, reviewerModel: pack.last_review.reviewer_model, reportPath: payload.reportPath
-    }));
+    });
+    if (cardId) bf.lesson_id = cardId;
+    pack.last_review.repair_undo.lesson_ids.push(cardId);
   }
 
   // This tier used its reviews: escalate to tier2, which brings its own reviews, or ask the human.
@@ -1326,8 +1339,10 @@ export function withdrawFinding(ctx, { packId, index, reason, missingLocator, qu
   const pack = getWritablePack(ctx, packId);
   const packDef = getPackDef(ctx.manifest, pack.id);
   const undo = pack.last_review?.repair_undo;
+  // Also while the review's trade-offs wait for the human before the repair.
   const atCap = pack.status === 'PAUSED_FOR_HUMAN'
-    && [ALLOWED_GATE_REASONS.REVIEW_CAP_REACHED, ALLOWED_GATE_REASONS.BUDGET_EXCEEDED].includes(pack.gate?.reason);
+    && ([ALLOWED_GATE_REASONS.REVIEW_CAP_REACHED, ALLOWED_GATE_REASONS.BUDGET_EXCEEDED].includes(pack.gate?.reason)
+      || (pack.gate?.reason === ALLOWED_GATE_REASONS.CHOICE_NEEDED && pack.gate.resume_status === 'IMPLEMENT'));
   if (!undo || !(pack.status === 'IMPLEMENT' || atCap) || pack.inflight_run) {
     throw new Error(`${pack.id} 现在没有可以撤回的审查意见：只能在审查没过、还没派修复之前撤回。`);
   }
@@ -1395,7 +1410,7 @@ export function withdrawFinding(ctx, { packId, index, reason, missingLocator, qu
   };
   pack.reviewed_tree = undo.reviewed_tree ?? null;
   recordReviewTechDebt(stateDir, config, pack.id, pack.last_review.round, undo.non_blocking ?? [], true,
-    { prior: undo.prior ? new Map(undo.prior) : null, confirmedBy: undo.confirmed_by ?? null });
+    { prior: undo.prior ?? null, confirmedBy: undo.confirmed_by ?? null });
   appendEvent(stateDir, config, { type: 'review_passed_after_withdrawal', pack_id: pack.id, round: pack.last_review.round, withdrawn: count });
   // The review now counts as passed, so its trade-offs are settled the way a pass settles them.
   const settled = settleChoicesOnPass(ctx, pack, pack.last_review.round);

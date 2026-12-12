@@ -302,7 +302,7 @@ function cmdIdeas(flags) {
   const next = {
     ...incoming, version: (current?.version ?? 0) + 1, changed_at: new Date().toISOString(), reason: redactor.redactString(reason),
     // The lines before the change, so the report can say what went out and what came in.
-    ...(current && { previous_items: current.items.map(({ text }) => text) })
+    previous_items: current ? current.items.map(({ text }) => text) : []
   };
   writeManifestWithReason(ctx, { ...ctx.manifest, core_ideas: next }, reason, 'core_ideas_change');
   appendEvent(ctx.stateDir, ctx.config, {

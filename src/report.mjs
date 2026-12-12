@@ -135,7 +135,9 @@ function ideaChange(ideas, show) {
   const removed = ideas.previous_items.filter((text) => !now.includes(text));
   const added = now.filter((text) => !ideas.previous_items.includes(text));
   const quote = (lines) => lines.map((text) => `「${show(text)}」`).join('');
-  return [removed.length && `；去掉${quote(removed)}`, added.length && `；新加${quote(added)}`].filter(Boolean).join('');
+  const reordered = !removed.length && !added.length && now.join('\n') !== ideas.previous_items.join('\n');
+  return [removed.length && `；去掉${quote(removed)}`, added.length && `；新加${quote(added)}`, reordered && '；调整了顺序']
+    .filter(Boolean).join('');
 }
 
 // After a change of the core ideas, the packages finished under an earlier version are listed for the human.
