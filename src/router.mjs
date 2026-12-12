@@ -554,7 +554,7 @@ function recordReviewCard(ctx, pack, finding, { tier, tierRound, reviewer, revie
   return addProjectCard(ctx, {
     title: finding.title || '挡住的问题（没写标题）',
     do: rule,
-    why: finding.detail || '',
+    why: finding.detail || '审查员没写为什么，见出处里的审查报告。',
     files,
     tags,
     for: ['dev', 'review'],
@@ -1239,7 +1239,7 @@ export function withdrawFinding(ctx, { packId, index, reason, missingLocator, qu
   pack.pending_blocking_findings = findings.filter((_, position) => position !== index - 1);
   // The card written for a wrong finding goes with it.
   const [lessonId] = undo.lesson_ids?.splice(index - 1, 1) ?? [];
-  if (lessonId) deleteProjectCard(ctx, lessonId, { pack_id: pack.id, reason: 'finding_withdrawn' });
+  if (lessonId) deleteProjectCard(ctx, lessonId, finding.title, { pack_id: pack.id, reason: 'finding_withdrawn' });
   appendEvent(stateDir, config, { type: 'finding_withdrawn', pack_id: pack.id, ...withdrawn });
 
   if (pack.pending_blocking_findings.length) {

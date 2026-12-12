@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { ensureDir, getStatePaths, readVerificationBaseline } from './state.mjs';
 import { inRoundTechDebt } from './tech-debt.mjs';
-import { lessonDirs, loadCards, selectCards } from './lesson-cards.mjs';
+import { lessonDirs, relatedProjectCards, selectCards } from './lesson-cards.mjs';
 import { buildRedactor } from './redact.mjs';
 import { getBudgets, getRepairRounds, getTierReviews, isClosureReview, tierKey, tierReviewLimit } from './router.mjs';
 import { getVerificationPlan } from './verify.mjs';
@@ -315,15 +315,14 @@ function addLessonCards(lines, cards) {
   }
 }
 
-function addRuleGuidance(lines, ctx) {
-  const { project, projectRel } = loadCards(ctx);
-  const active = project.filter(({ status }) => status === 'active');
-  lines.push('', '`rule` 是「下次怎么做」，写了就会变成这个项目的错题卡片，以后对得上的包都会带着。只给挡住的问题写，而且只在以后别的包也可能再犯时写：写成「下次……」开头的一句话，说清下次该怎么做。一次性的 bug 不写，留空。');
-  if (active.length) {
-    lines.push(`这个项目已经有下面这些卡片（在 \`${projectRel}/\`），意思一样的不要再写：`);
-    lines.push(...active.map((card) => `- ${card.id} ${card.title}`));
+function addRuleGuidance(lines, ctx, packDef) {
+  const related = relatedProjectCards(ctx, packDef);
+  lines.push('', '`rule` 是「下次怎么做」，写了就会变成这个项目的错题卡片，以后对得上的包都会带着。只给挡住的问题写，而且只在以后别的包也可能再犯时写：写成「下次……」开头的一句话，说清下次该怎么做，`detail` 里写为什么。一次性的 bug 不写，留空。');
+  if (related.length) {
+    lines.push(`这个包的文件和标签已经有下面这些卡片（在 \`${lessonDirs(ctx).projectRel}/\`），意思一样的不要再写：`);
+    lines.push(...related.map((card) => `- ${card.id} ${card.title}`));
   } else {
-    lines.push('这个项目还没有卡片。');
+    lines.push('这个包的文件和标签还没有卡片。');
   }
 }
 
@@ -398,7 +397,7 @@ export function buildTaskPrompt(ctx, { pack, packDef, stage, runDir, instance })
     if (acceptance.length) {
       lines.push('', '`acceptance` 要包含「验收标准」里每一条不是人验的验收，漏一条报告会被退回。`fail` 和 `no_evidence` 会自动算成挡住的问题，不用再写进 `findings`。');
     }
-    addRuleGuidance(lines, ctx);
+    addRuleGuidance(lines, ctx, packDef);
   } else {
     const continuation = pack.continue_pending;
     const isRepair = getRepairRounds(pack) > 0;

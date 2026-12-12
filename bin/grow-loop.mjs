@@ -50,7 +50,7 @@ import { describeToolFailure, EXECUTABLE_NOT_FOUND, reportsToolProblem, SOFT_INF
 import { getAdapter } from '../src/adapters/index.mjs';
 import { probeAllInstances, probeDispatchVersion } from '../src/probe.mjs';
 import { buildTaskPrompt, completionSections, isScopeDirectory, parseCompletionNote, parseImplementBlockedReason, parseOutOfScopeItems, TASK_BRIEF_FORMAT, taskBriefWarnings } from '../src/task-builder.mjs';
-import { addProjectCard, describeCard, disableCard, legacyLessonNotice, loadCards, selectCards, shareCard } from '../src/lesson-cards.mjs';
+import { addProjectCard, describeCard, disableCard, legacyLessonNotice, loadCards, relatedProjectCards, selectCards, shareCard } from '../src/lesson-cards.mjs';
 import { generateEvidencePack } from '../src/evidence.mjs';
 import { buildProgressReport } from '../src/report.mjs';
 import { buildRedactor } from '../src/redact.mjs';
@@ -117,7 +117,7 @@ Usage:
   grow-loop todo add --pack <ID> --text "<text>" --reason "<text>"
   grow-loop todo list
   grow-loop todo dismiss --todo <ID> --reason "<text>"
-  grow-loop lesson add --title "<什么情况>" --do "<要怎么做>" [--why "<为什么>"] [--files a,b] [--tags a,b] [--tool <tool>] [--for dev,review] --human "<人的原话>"
+  grow-loop lesson add --title "<什么情况>" --do "<要怎么做>" --why "<为什么>" [--files a,b] [--tags a,b] [--tool <tool>] [--for dev,review] --human "<人的原话>"
   grow-loop lesson disable --id <ID> --reason "<text>"
   grow-loop lesson share --id <ID> --human "<人的原话>"
   grow-loop lesson list
@@ -572,7 +572,7 @@ function cmdLesson(sub, flags) {
     const card = addProjectCard(ctx, {
       title: requireText(flags.title, 'title'),
       do: requireText(flags.do, 'do'),
-      why: flags.why === undefined ? '' : requireText(flags.why, 'why'),
+      why: requireText(flags.why, 'why'),
       files: parseLessonList(flags.files, 'files'),
       tags: parseLessonList(flags.tags, 'tags'),
       tool: flags.tool === undefined ? null : requireText(flags.tool, 'tool').toLowerCase(),
@@ -585,7 +585,8 @@ function cmdLesson(sub, flags) {
     const card = disableCard(ctx, requireText(flags.id, 'id'), requireText(flags.reason, 'reason'));
     outJson({ ok: true, card: describeCard(card) });
   } else if (sub === 'share') {
-    const card = shareCard(ctx, requireText(flags.id, 'id'), flags.human === undefined ? '' : String(flags.human));
+    // A bare --human carries no words, so it is no consent.
+    const card = shareCard(ctx, requireText(flags.id, 'id'), typeof flags.human === 'string' ? flags.human : '');
     outJson({ ok: true, card: describeCard(card) });
   } else if (sub === 'confirm') {
     throw new Error('0.3.0 起没有草稿了：审查员写了「下次怎么做」就直接成卡片。要手动记一条用 grow-loop lesson add。');
@@ -651,10 +652,12 @@ function taskFingerprint(ctx, pack, packDef, stage, instanceId) {
     config: ctx.config
   };
   const hash = createHash('sha256').update(JSON.stringify(inputs));
-  // The cards picked for this brief: editing a card file changes the brief.
+  // The cards in this brief, and for a review the cards it must not repeat: editing a card changes the brief.
   const role = stage === 'review' ? 'review' : 'dev';
-  hash.update(JSON.stringify(selectCards(ctx, packDef, { role, instance: instanceId })
-    .map(({ id, title, do: action, why, path: file }) => [id, title, action, why, file])));
+  hash.update(JSON.stringify([
+    selectCards(ctx, packDef, { role, instance: instanceId }).map(({ id, title, do: action, why, path: file }) => [id, title, action, why, file]),
+    role === 'review' ? relatedProjectCards(ctx, packDef).map(({ id, title }) => [id, title]) : []
+  ]));
   const files = [paths.manifestSnapshotPath, paths.techDebtJsonPath];
   if (stage === 'implement' && ctx.config?.verification?.baseline) files.push(paths.baselinePath);
   for (const file of files) {

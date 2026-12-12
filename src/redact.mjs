@@ -4,6 +4,9 @@
  * lessons.md, and generated evidence packs.
  */
 
+// Names whose value is a secret, written as key: value or key=value.
+const SECRET_KEYS = 'api[_-]?key|app[_-]?secret|client[_-]?secret|access[_-]?token|refresh[_-]?token|auth[_-]?token|private[_-]?key|secret[_-]?key|token|secret|password|passwd|cookie|authorization';
+
 const BUILTIN_PATTERNS = [
   // JWT tokens
   { name: 'jwt', regex: /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g, replace: '[REDACTED:JWT]' },
@@ -11,10 +14,16 @@ const BUILTIN_PATTERNS = [
   { name: 'bearer', regex: /\b(Bearer\s+)(?!\[REDACTED:[A-Z0-9_]+\])[A-Za-z0-9._~+/=-]{12,}/gi, replace: '$1[REDACTED:TOKEN]' },
   // Common provider API key prefixes
   { name: 'provider_key', regex: /\b(?:sk-[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{20,}|gho_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35})\b/g, replace: '[REDACTED:API_KEY]' },
+  // Quoted key-value secrets: the whole quoted value, spaces included
+  {
+    name: 'kv_secret_quoted',
+    regex: new RegExp(`(["']?(?:${SECRET_KEYS})["']?\\s*[:=]\\s*)(["'])(?!\\[REDACTED:[A-Z0-9_]+\\])([^"'\\r\\n]{1,200})\\2`, 'gi'),
+    replace: '$1$2[REDACTED:SECRET]$2'
+  },
   // Key-value secrets in logs/URLs/headers (skip already-redacted placeholders)
   {
     name: 'kv_secret',
-    regex: /(["']?(?:api[_-]?key|app[_-]?secret|access[_-]?token|refresh[_-]?token|auth[_-]?token|password|passwd|secret[_-]?key|cookie|authorization)["']?\s*[:=]\s*["']?)(?!\[REDACTED:[A-Z0-9_]+\])([^\s"',;}{]{4,})(["']?)/gi,
+    regex: new RegExp(`(["']?(?:${SECRET_KEYS})["']?\\s*[:=]\\s*["']?)(?!\\[REDACTED:[A-Z0-9_]+\\])([^\\s"',;}{]{4,})(["']?)`, 'gi'),
     replace: '$1[REDACTED:SECRET]$3'
   },
   // Private / intranet IPv4 addresses (RFC1918)

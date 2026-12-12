@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 
 import {
+  appendEvent,
   createInitialState,
   ensureGitignoreEntry,
   getStatePaths,
@@ -35,7 +36,7 @@ import {
 import { ALLOWED_GATE_REASONS, checkApprovalEnvelope } from '../src/gate.mjs';
 import { buildQuestion } from '../src/shell-api.mjs';
 import { packAcceptance } from '../src/acceptance.mjs';
-import { addProjectCard, loadCards, patternsOverlap, selectCards } from '../src/lesson-cards.mjs';
+import { addProjectCard, deleteProjectCard, loadCards, parseCard, patternsOverlap, selectCards, summarizeLessons } from '../src/lesson-cards.mjs';
 import { buildTaskPrompt, parseBlockedParts, parseCompletionNote, parseImplementBlockedReason, taskBriefWarnings } from '../src/task-builder.mjs';
 import { buildRedactor } from '../src/redact.mjs';
 import { generateEvidencePack } from '../src/evidence.mjs';
@@ -3320,7 +3321,7 @@ test('dispatch records valid reviews, rejects invalid reports and self-reviews, 
     const [card] = loadCards(ctx).project;
     assert.deepEqual([card.id, card.status, card.do, card.files], ['P001', 'active', findings[0].rule, ['src/**']]);
     assert.match(card.source, /^W5 一档第 1 次审查 · reviewer-cli（review-model）/);
-    assert.match(repairTask, /## 这个项目以前踩过的坑（照着做）\r?\n- \*\*P001\*\* Retry skips verification。要怎么做：Verify after each retry（卡片：`loop-lessons\/P001-Retry-skips-verification\.md`）/);
+    assert.match(repairTask, /## 这个项目以前踩过的坑（照着做）\r?\n- \*\*P001\*\* Retry skips verification。要怎么做：Verify after each retry 为什么：审查员没写为什么，见出处里的审查报告。（卡片：`loop-lessons\/P001-Retry-skips-verification\.md`）/);
     assert.deepEqual(readEvents(ctx.paths.eventsPath).filter(({ type }) => type === 'dispatch_dry_run').at(-1).lessons_used, ['P001']);
 
     cli('record', 'implement', '--passed');
@@ -3837,9 +3838,10 @@ test('lesson cards are Chinese Markdown files that every command reads again', (
   try {
     cli('next');
     assert.equal(cli('lesson', 'list').project_notice, '本项目还没有卡片');
-    assert.match(runCliFailure(['lesson', 'add', '--title', '改 src 时先跑格式检查', '--do', '提交前先跑 npm run lint', '--files', 'src/**'], repoDir).stderr, /--human/);
-    assert.match(runCliFailure(['lesson', 'add', '--title', 't', '--do', 'd', '--human', '记住这个'], repoDir).stderr, /至少一项/);
-    assert.match(runCliFailure(['lesson', 'add', '--title', 't', '--do', 'd', '--tags', 'x', '--for', 'qa', '--human', '记住'], repoDir).stderr, /--for/);
+    assert.match(runCliFailure(['lesson', 'add', '--title', '改 src 时先跑格式检查', '--do', '提交前先跑 npm run lint', '--why', 'w', '--files', 'src/**'], repoDir).stderr, /--human/);
+    assert.match(runCliFailure(['lesson', 'add', '--title', 't', '--do', 'd', '--files', 'src/**', '--human', '记住这个'], repoDir).stderr, /--why/);
+    assert.match(runCliFailure(['lesson', 'add', '--title', 't', '--do', 'd', '--why', 'w', '--human', '记住这个'], repoDir).stderr, /至少一项/);
+    assert.match(runCliFailure(['lesson', 'add', '--title', 't', '--do', 'd', '--why', 'w', '--tags', 'x', '--for', 'qa', '--human', '记住'], repoDir).stderr, /--for/);
     assert.match(runCliFailure(['record', 'lesson', '--summary', 'old'], repoDir).stderr, /lesson add/);
     assert.match(runCliFailure(['lesson', 'confirm', '--id', 'L001'], repoDir).stderr, /lesson add/);
 
@@ -3867,7 +3869,7 @@ test('lesson cards are Chinese Markdown files that every command reads again', (
     for (const output of [cli('status'), cli('next'), cli('lesson', 'list')]) {
       assert.ok(output.warnings.some((warning) => /P009-坏\.md 格式不对，已跳过/.test(warning)), JSON.stringify(output.warnings));
     }
-    assert.equal(cli('lesson', 'add', '--title', '查标签', '--do', '照做', '--tags', 'core', '--for', 'review', '--human', '记住').card.id, 'P010');
+    assert.equal(cli('lesson', 'add', '--title', '查标签', '--do', '照做', '--why', '漏过一次', '--tags', 'core', '--for', 'review', '--human', '记住').card.id, 'P010');
     const disabled = cli('lesson', 'disable', '--id', 'P010', '--reason', '规矩过时');
     assert.equal(disabled.card.status, '停用（规矩过时）');
     assert.match(fs.readFileSync(path.join(lessonDir, 'P010-查标签.md'), 'utf8'), /状态: 停用\n停用原因: 规矩过时\n给谁: \[审查\]\n/);
@@ -3876,13 +3878,30 @@ test('lesson cards are Chinese Markdown files that every command reads again', (
     const events = readEvents(ctx.paths.eventsPath);
     assert.deepEqual(events.filter(({ type }) => type === 'lesson_added').map(({ lesson_id: id, by }) => [id, by]), [['P001', 'human'], ['P010', 'human']]);
     assert.ok(events.some(({ type, lesson_id: id, reason }) => type === 'lesson_disabled' && id === 'P010' && reason === '规矩过时'));
+
+    // A number deleted by hand is not handed out again.
+    fs.rmSync(path.join(lessonDir, 'P010-查标签.md'));
+    fs.rmSync(path.join(lessonDir, 'P009-坏.md'));
+    const secret = cli('lesson', 'add', '--title', '配置里别写死密钥', '--do', '从环境变量读', '--files', 'src/**', '--human', '记住',
+      '--why', '上次贴了 {"token": "abcd1234efgh"} 和 "password": "open sesame now"');
+    assert.equal(secret.card.id, 'P011');
+    const secretText = fs.readFileSync(path.join(repoDir, secret.card.path), 'utf8');
+    assert.doesNotMatch(secretText, /abcd1234efgh|sesame/);
+    assert.match(secretText, /\{"token": "\[REDACTED:SECRET\]"\} 和 "password": "\[REDACTED:SECRET\]"/);
+
+    // A heading inside a code block stays part of the text.
+    const fenced = parseCard('---\n编号: P020\n状态: 在用\n对得上文件: [src/**]\n出处: x\n---\n# 标题\n\n## 要怎么做\n照做\n\n## 为什么\n报错是这样：\n```md\n## 不是标题\n```\n后面还有一句。\n');
+    assert.equal(fenced.card.why, '报错是这样：\n```md\n## 不是标题\n```\n后面还有一句。');
+    // A card is deleted for a finding only while it is still that finding's card.
+    assert.equal(deleteProjectCard(ctx, 'P011', '另一条意见'), null);
+    assert.ok(fs.existsSync(path.join(repoDir, secret.card.path)));
   } finally {
     fs.rmSync(repoDir, { recursive: true, force: true });
   }
 });
 
 test('sharing a card needs the human\'s words and moves it to the shared folder named in the settings', () => {
-  const { repoDir } = setupCtx([{ id: 'W1' }]);
+  const { repoDir, ctx } = setupCtx([{ id: 'W1' }]);
   const cli = (...args) => runCli(args, repoDir);
   const home = process.env.GROW_LOOP_HOME;
   const vaultRoot = makeTempDir('grow-loop-vault-');
@@ -3890,11 +3909,13 @@ test('sharing a card needs the human\'s words and moves it to the shared folder 
   try {
     fs.writeFileSync(path.join(home, 'settings.json'), JSON.stringify({ shared_lessons_dir: vault }));
     cli('next');
-    const added = cli('lesson', 'add', '--title', 'agy 不能跑命令', '--do', '只用读写文件的工具', '--tool', 'AGY', '--human', '记住这个');
+    const added = cli('lesson', 'add', '--title', 'agy 不能跑命令', '--do', '只用读写文件的工具', '--why', '会话会被中止', '--tool', 'AGY', '--human', '记住这个');
+    appendEvent(ctx.stateDir, ctx.config, { type: 'dispatch_started', pack_id: 'W1', stage: 'implement', lessons_used: ['P001'] });
     assert.equal(added.card.suggest_share, true);
     assert.equal(cli('status', '--format', 'shell').lessons.pending_share, 1);
     assert.match(fs.readFileSync(path.join(repoDir, 'loop-lessons', 'P001-agy-不能跑命令.md'), 'utf8'), /工具: agy\n给谁: \[开发, 审查\]\n建议共用: 是\n/);
     assert.match(runCliFailure(['lesson', 'share', '--id', 'P001'], repoDir).stderr, /要附上人的原话/);
+    assert.match(runCliFailure(['lesson', 'share', '--id', 'P001', '--human'], repoDir).stderr, /要附上人的原话/);
     assert.match(runCliFailure(['lesson', 'share', '--id', 'P001', '--human', '  '], repoDir).stderr, /要附上人的原话/);
 
     const shared = cli('lesson', 'share', '--id', 'P001', '--human', '同意 P001 共用');
@@ -3910,6 +3931,11 @@ test('sharing a card needs the human\'s words and moves it to the shared folder 
     const list = cli('lesson', 'list');
     assert.deepEqual([list.project, list.shared.map(({ id }) => id)], [[], ['S001']]);
     assert.equal(cli('status', '--format', 'shell').lessons.pending_share, 0);
+    // The use before sharing counts under the shared number, in the report and the evidence pack.
+    assert.deepEqual([...summarizeLessons(ctx, readEvents(ctx.paths.eventsPath)).used.get('W1')], ['S001']);
+    const evidence = path.join(repoDir, 'evidence.md');
+    generateEvidencePack(ctx, evidence);
+    assert.match(fs.readFileSync(evidence, 'utf8'), /\| S001 \| agy 不能跑命令 \| W1 · 人工记录 · 原编号 P001 \| W1 \| 在用 \|/);
   } finally {
     fs.rmSync(path.join(home, 'settings.json'), { force: true });
     fs.rmSync(repoDir, { recursive: true, force: true });
@@ -3927,11 +3953,12 @@ test('briefs carry at most five cards: the executor\'s tool first, then files, t
   assert.equal(patternsOverlap('docs/**', 'src/a.mjs'), false);
   assert.equal(patternsOverlap('src\\ui\\**', './src/ui/a.ts'), true);
 
-  const { repoDir, ctx } = setupCtx([{ id: 'W', scope_files: ['src/ui/canvas.ts'], tags: ['town'] }], {
+  const { repoDir, ctx } = setupCtx([{ id: 'W', scope_files: ['src/ui/canvas.ts'], co_change_files: ['lib/helpers.ts'], tags: ['town'] }], {
     executors: {
       'tier1-cli': { kind: 'self', label: 'agy mock', tool: 'agy' },
       'reviewer-cli': { ...FIXTURE_REVIEWER, tool: 'codex' }
-    }
+    },
+    verification: { new_tests: 'forbidden', commands: [] }
   });
   const sharedDir = path.join(process.env.GROW_LOOP_HOME, 'lessons');
   try {
@@ -3946,6 +3973,7 @@ test('briefs carry at most five cards: the executor\'s tool first, then files, t
     add('小镇三', { tags: ['TOWN'] });
     add('文档', { files: ['docs/**'] });
     add('只给审查', { files: ['src/**'], for: ['review'] });
+    add('一起改的文件', { files: ['lib/**'] });
     fs.mkdirSync(sharedDir, { recursive: true });
     fs.writeFileSync(path.join(sharedDir, 'S001-agy.md'), '---\n编号: S001\n状态: 在用\n工具: agy\n出处: fixture\n---\n# 共用的 agy 规矩\n\n## 要怎么做\n照做\n');
 
@@ -3958,9 +3986,14 @@ test('briefs carry at most five cards: the executor\'s tool first, then files, t
 
     const runDir = path.join(ctx.paths.runsDir, 'W', 'brief');
     const brief = fs.readFileSync(buildTaskPrompt(ctx, { pack: ctx.state.packs.W, packDef: ctx.manifest.packs[0], stage: 'implement', runDir, instance: 'tier1-cli' }), 'utf8');
+    assert.match(brief, /TEST POLICY \(`forbidden`\)/);
     const section = brief.split('## 这个项目以前踩过的坑（照着做）')[1].trim().split(/\r?\n/);
     assert.equal(section.length, 5);
     assert.match(section[1], /^- \*\*S001\*\* 共用的 agy 规矩。要怎么做：照做（卡片：`.+\/S001-agy\.md`）$/);
+    // The reviewer is told which cards about this package already exist: no tool cards, nothing off the package.
+    const review = fs.readFileSync(buildTaskPrompt(ctx, { pack: ctx.state.packs.W, packDef: ctx.manifest.packs[0], stage: 'review', runDir: path.join(ctx.paths.runsDir, 'W', 'review'), instance: 'reviewer-cli' }), 'utf8');
+    const existing = review.split('意思一样的不要再写：')[1].trim().split(/\r?\n/).filter((line) => /^- P\d+ /.test(line));
+    assert.deepEqual(existing.map((line) => line.split(' ')[1]), ['P003', 'P004', 'P005', 'P006', 'P007', 'P008', 'P010']);
   } finally {
     fs.rmSync(sharedDir, { recursive: true, force: true });
     fs.rmSync(repoDir, { recursive: true, force: true });
@@ -4150,7 +4183,7 @@ test('full CLI E2E flow: init -> probe -> next -> dispatch dry-run -> record -> 
     runCli([
       'lesson', 'add', '--repo', repoDir,
       '--title', 'Avoid leaking sk-secretkey123456789012345 in logs',
-      '--do', 'Always redact tokens', '--tags', 'core', '--human', 'remember this'
+      '--do', 'Always redact tokens', '--why', 'A token reached the log once', '--tags', 'core', '--human', 'remember this'
     ]);
 
     const n2 = runCli(['next', '--repo', repoDir]);

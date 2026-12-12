@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { appendEvent, ensureDir, getStatePaths, readJsonSafe } from './state.mjs';
+import { appendEvent, ensureDir, getStatePaths, readEvents, readJsonSafe } from './state.mjs';
 import { buildRedactor } from './redact.mjs';
 
 // A lesson is one Markdown card: a few property lines for grow-loop, then the text for people.
@@ -59,8 +59,12 @@ function readSections(body) {
   let title = '';
   const sections = {};
   let current = null;
+  let fence = null;
   for (const line of body) {
-    const heading = line.match(/^(#{1,2})\s+(.+?)\s*$/);
+    // A heading inside a code block is part of the text.
+    const marker = line.match(/^\s*(`{3,}|~{3,})/)?.[1];
+    if (marker && (!fence || (marker[0] === fence[0] && marker.length >= fence.length))) fence = fence ? null : marker;
+    const heading = fence || marker ? null : line.match(/^(#{1,2})\s+(.+?)\s*$/);
     if (heading?.[1] === '#' && !title) {
       title = heading[2];
       current = null;
@@ -169,8 +173,10 @@ export function findCard(ctx, id) {
   return { card, all };
 }
 
-function nextNumber(dir, prefix) {
-  let max = 0;
+// One more than the highest number in the folder, or ever handed out in this loop's events,
+// so a card deleted by hand does not give its number to the next one.
+function nextNumber(dir, prefix, issued = []) {
+  let max = Math.max(0, ...issued.map((id) => Number(String(id).match(new RegExp(`^${prefix}(\\d+)$`))?.[1] ?? 0)));
   let names = [];
   try {
     names = fs.readdirSync(dir);
@@ -224,11 +230,16 @@ function redactorFor(ctx) {
   return buildRedactor(ctx.config?.redaction?.extra_patterns || []);
 }
 
+function issuedProjectIds(ctx) {
+  return readEvents(getStatePaths(ctx.stateDir).eventsPath)
+    .flatMap(({ type, lesson_id: id, from_id: from }) => type === 'lesson_added' ? [id] : type === 'lesson_shared' ? [from] : []);
+}
+
 function writeNewCard(ctx, dir, prefix, fields) {
   ensureDir(dir);
   const redactor = redactorFor(ctx);
   const clean = redactor.redactValue({ ...fields });
-  const id = nextNumber(dir, prefix);
+  const id = nextNumber(dir, prefix, prefix === 'P' ? issuedProjectIds(ctx) : []);
   const card = { ...clean, id, status: 'active' };
   const file = path.join(dir, `${id}-${shortTitle(card.title)}.md`);
   fs.writeFileSync(file, renderCard(card), { encoding: 'utf8', flag: 'wx' });
@@ -270,9 +281,10 @@ export function addProjectCard(ctx, fields, event = {}) {
   return { ...card, path: shown };
 }
 
-export function deleteProjectCard(ctx, id, event = {}) {
+// Deletes the card only while it is still the one written for that finding.
+export function deleteProjectCard(ctx, id, title, event = {}) {
   const card = loadCards(ctx).project.find((item) => item.id === id);
-  if (!card) return null;
+  if (!card || card.title !== oneLine(redactorFor(ctx).redactString(title))) return null;
   fs.rmSync(card.file, { force: true });
   appendEvent(ctx.stateDir, ctx.config, { type: 'lesson_removed', lesson_id: id, path: card.path, ...event });
   return card;
@@ -325,17 +337,27 @@ export function executorTool(config, instanceId) {
   return String(cfg?.tool || cfg?.kind || 'self').toLowerCase();
 }
 
+// How a card meets a package: 2 by its scope files, 1 by its tags, 0 not at all.
+function packMatch(card, packDef) {
+  const files = Array.isArray(packDef?.scope_files) ? packDef.scope_files : [];
+  const tags = new Set((packDef?.tags || []).map((tag) => String(tag).toLowerCase()));
+  if (card.files.some((pattern) => files.some((file) => patternsOverlap(pattern, file)))) return 2;
+  return card.tags.some((tag) => tags.has(tag.toLowerCase())) ? 1 : 0;
+}
+
+// Active project cards about this package's files or tags: the ones a reviewer should not write again.
+export function relatedProjectCards(ctx, packDef) {
+  return loadCards(ctx).project.filter((card) => card.status === 'active' && !card.tool && packMatch(card, packDef) > 0);
+}
+
 // Cards for one brief: the executor's own tool first, then file matches, then tag matches;
 // within a group project cards before shared ones and newer before older. At most five.
 export function selectCards(ctx, packDef, { role, instance }) {
   const { project, shared } = loadCards(ctx);
   const tool = executorTool(ctx.config, instance);
-  const files = [packDef?.scope_files, packDef?.co_change_files].flatMap((list) => Array.isArray(list) ? list : []);
-  const tags = new Set((packDef?.tags || []).map((tag) => String(tag).toLowerCase()));
   const group = (card) => {
     if (card.tool) return card.tool.toLowerCase() === tool ? 3 : 0;
-    if (card.files.some((pattern) => files.some((file) => patternsOverlap(pattern, file)))) return 2;
-    return card.tags.some((tag) => tags.has(tag.toLowerCase())) ? 1 : 0;
+    return packMatch(card, packDef);
   };
   const number = (card) => Number(card.id.slice(1));
   return [...project, ...shared]
@@ -366,6 +388,8 @@ export function summarizeLessons(ctx, events) {
   const present = new Set([...all.project, ...all.shared].map(({ id }) => id));
   const removed = new Set(events.filter(({ type }) => type === 'lesson_removed').map(({ lesson_id: id }) => id));
   const sharedFrom = new Map(events.filter(({ type }) => type === 'lesson_shared').map((event) => [event.from_id, event.lesson_id]));
+  // A card used before it was shared counts under its shared number.
+  const current = (id) => sharedFrom.get(id) ?? id;
   const added = events.filter(({ type, lesson_id: id }) => type === 'lesson_added' && !removed.has(id))
     .map(({ lesson_id: id, title, pack_id: packId, by }) => ({ id, title, pack_id: packId ?? null, by: by ?? null, shared_as: sharedFrom.get(id) ?? null }))
     .filter(({ id, shared_as: sharedAs }) => present.has(id) || sharedAs);
@@ -373,7 +397,7 @@ export function summarizeLessons(ctx, events) {
   for (const { type, pack_id: packId, lessons_used: ids } of events) {
     if (type !== 'dispatch_started' || !Array.isArray(ids)) continue;
     const set = used.get(packId) ?? new Set();
-    for (const id of ids) set.add(id);
+    for (const id of ids) set.add(current(id));
     used.set(packId, set);
   }
   return {
