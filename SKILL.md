@@ -95,7 +95,7 @@ Run `grow-loop dispatch --stage review`. The report gives a result for each acce
 
 ### Step 5 — Keep the lesson book
 
-Lessons are Chinese cards, one rule each. Project cards live in `loop-lessons/` and go into the package commit with the code. A blocking review finding with a `rule` becomes a card by itself; failed builds and tests do not. When the human says to remember something (「记住」「记下来」), write a card: `grow-loop lesson add --title "<什么情况>" --do "<要怎么做>" --why "<为什么>" --files "<patterns>" --human "<their words>"`. When the report lists cards under 「等你点头共用」, ask the human. On a yes, run `grow-loop lesson share --id <ID> --human "<their words>"`. Retire a rule with `grow-loop lesson disable --id <ID> --reason "<why>"`. [Rules](docs/LOOP-RULES.md#5-lessons)
+Lessons are Chinese cards, one rule each. Project cards live in `loop-lessons/` and go into the package commit with the code; look over new cards in the diff before committing. A blocking review finding with a `rule` becomes a card by itself; failed builds and tests do not. When the human says to remember something (「记住」「记下来」), write a card: `grow-loop lesson add --title "<什么情况>" --do "<要怎么做>" --why "<为什么>" --files "<patterns>" --human "<their words>"`. When the report lists cards under 「等你点头共用」, ask the human. On a yes, run `grow-loop lesson share --id <ID> --human "<their words>"`. Retire a rule with `grow-loop lesson disable --id <ID> --reason "<why>"`. [Rules](docs/LOOP-RULES.md#5-lessons)
 
 ### Step 6 — Apply approved changes during the loop
 

@@ -3893,7 +3893,20 @@ test('lesson cards are Chinese Markdown files that every command reads again', (
       '--why', "配置里写过：\npassword: \"first part\n  second part\"\nkey: 'it''s fine'\npassword: 'it''s secret'\n后面照常。");
     const yamlText = fs.readFileSync(path.join(repoDir, yaml.card.path), 'utf8');
     assert.doesNotMatch(yamlText, /first part|second part|s secret/);
-    assert.match(yamlText, /## 为什么\n配置里写过：\npassword: \[REDACTED:SECRET\]\n\[REDACTED:SECRET\]\nkey: 'it''s fine'\npassword: \[REDACTED:SECRET\]\n后面照常。\n/);
+    assert.match(yamlText, /## 为什么\n配置里写过：\npassword: \[REDACTED:SECRET\]\n\[REDACTED:SECRET\]\nkey: \[REDACTED:SECRET\]\npassword: \[REDACTED:SECRET\]\n后面照常。\n/);
+    // Any name with a secret word in it counts, and an escaped quote does not end a quoted value.
+    const env = cli('lesson', 'add', '--title', '环境变量别进卡片', '--do', '用占位', '--files', 'deploy/**', '--human', '记住',
+      '--why', "export AWS_SECRET_ACCESS_KEY=fixture-tail\n密码：中文密码值\npassword: \"a \\\" still\n  more-secret\"\npassword: 'it''s\n  more'' tail-secret'\n完。");
+    const envText = fs.readFileSync(path.join(repoDir, env.card.path), 'utf8');
+    assert.doesNotMatch(envText, /fixture-tail|中文密码值|more-secret|tail-secret/);
+    assert.match(envText, /\n完。\n$/);
+    // A disable reason is masked the same way before it goes onto the card.
+    cli('lesson', 'disable', '--id', env.card.id, '--reason', 'password: demo-word demo-tail');
+    assert.doesNotMatch(fs.readFileSync(path.join(repoDir, env.card.path), 'utf8'), /demo-word|demo-tail/);
+    // A section that opens with indented code keeps that indentation, so the next section stays its own.
+    const indented = cli('lesson', 'add', '--title', '缩进示例', '--do', '    ~~~text\n    ~~~example', '--why', '理由。', '--files', 'docs/**', '--human', '记住');
+    const reread = parseCard(fs.readFileSync(path.join(repoDir, indented.card.path), 'utf8')).card;
+    assert.deepEqual([reread.do, reread.why], ['    ~~~text\n    ~~~example', '理由。']);
 
     const redactor = buildRedactor([]);
     for (const leak of [`"password": "it's open sesame"`, `"password": "say \\"hi\\" now"`, `{"private_key": "${'k'.repeat(300)}"}`,
@@ -3902,8 +3915,8 @@ test('lesson cards are Chinese Markdown files that every command reads again', (
     }
 
     // A number any event of this loop mentions is not handed out again, even when no card has it.
-    appendEvent(ctx.stateDir, ctx.config, { type: 'dispatch_started', pack_id: 'W1', stage: 'implement', lessons_used: ['P013'] });
-    assert.equal(cli('lesson', 'add', '--title', '再加一张', '--do', '照做', '--why', '测编号', '--tags', 'core', '--human', '记住').card.id, 'P014');
+    appendEvent(ctx.stateDir, ctx.config, { type: 'dispatch_started', pack_id: 'W1', stage: 'implement', lessons_used: ['P015'] });
+    assert.equal(cli('lesson', 'add', '--title', '再加一张', '--do', '照做', '--why', '测编号', '--tags', 'core', '--human', '记住').card.id, 'P016');
 
     // A heading inside a code block stays part of the text; only a bare fence of the same kind closes it.
     const card = (why) => parseCard(`---\n编号: P020\n状态: 在用\n对得上文件: [src/**]\n出处: x\n---\n# 标题\n\n## 要怎么做\n照做\n\n## 为什么\n${why}\n`).card.why;

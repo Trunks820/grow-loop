@@ -9,7 +9,7 @@ import { parseBlockedParts, taskBriefWarnings } from './task-builder.mjs';
 import { getVerificationCommands } from './verify.mjs';
 import { ALLOWED_GATE_REASONS, createGate, PREFLIGHT_GATE_REASONS } from './gate.mjs';
 import { deferInRoundTechDebt, recordReviewTechDebt } from './tech-debt.mjs';
-import { addProjectCard, deleteProjectCard, describeCard, selectCards } from './lesson-cards.mjs';
+import { addProjectCard, deleteProjectCard, describeCard, selectCards, textBlock } from './lesson-cards.mjs';
 import { getBlockingReviewSeverities } from './review-report.mjs';
 import { checkExternalCommits, differencesFromReviewed, existedAtCommit, readCommitFiles, readGitPosition, readPackageAddedLines, readWorktreeSnapshot, scanCommitScope, scanOutOfScopeChanges, snapshotReviewedTree } from './git-watch.mjs';
 import { EXECUTABLE_NOT_FOUND, infraErrorLabel, writeRunResult } from './adapters/base.mjs';
@@ -536,8 +536,8 @@ function pauseForHuman(ctx, pack, gate, event = {}) {
 
 // A blocking finding whose reviewer wrote what to do next time becomes a project card at once.
 function recordReviewCard(ctx, pack, finding, { tier, tierRound, reviewer, reviewerModel, reportPath }) {
-  const rule = typeof finding.rule === 'string' ? finding.rule.trim() : '';
-  if (!rule) return null;
+  const rule = typeof finding.rule === 'string' ? textBlock(finding.rule) : '';
+  if (!rule.trim()) return null;
   const packDef = getPackDef(ctx.manifest, pack.id) ?? {};
   const locator = typeof finding.locator === 'string' && !finding.locator.startsWith('acceptance:')
     ? finding.locator.split('#')[0].replace(/:\d+(?:[-:]\d+)?$/, '').trim() : '';
@@ -554,7 +554,7 @@ function recordReviewCard(ctx, pack, finding, { tier, tierRound, reviewer, revie
   return addProjectCard(ctx, {
     title: finding.title || '挡住的问题（没写标题）',
     do: rule,
-    why: String(finding.detail ?? '').trim() || '审查员没写为什么，见出处里的审查报告。',
+    why: textBlock(finding.detail).trim() ? textBlock(finding.detail) : '审查员没写为什么，见出处里的审查报告。',
     files,
     tags,
     for: ['dev', 'review'],

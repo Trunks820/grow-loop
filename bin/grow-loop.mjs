@@ -50,7 +50,7 @@ import { describeToolFailure, EXECUTABLE_NOT_FOUND, reportsToolProblem, SOFT_INF
 import { getAdapter } from '../src/adapters/index.mjs';
 import { probeAllInstances, probeDispatchVersion } from '../src/probe.mjs';
 import { buildTaskPrompt, completionSections, isScopeDirectory, parseCompletionNote, parseImplementBlockedReason, parseOutOfScopeItems, TASK_BRIEF_FORMAT, taskBriefWarnings } from '../src/task-builder.mjs';
-import { addProjectCard, describeCard, disableCard, legacyLessonNotice, loadCards, relatedProjectCards, selectCards, shareCard } from '../src/lesson-cards.mjs';
+import { addProjectCard, describeCard, disableCard, legacyLessonNotice, loadCards, relatedProjectCards, selectCards, shareCard, textBlock } from '../src/lesson-cards.mjs';
 import { generateEvidencePack } from '../src/evidence.mjs';
 import { buildProgressReport } from '../src/report.mjs';
 import { buildRedactor } from '../src/redact.mjs';
@@ -571,8 +571,9 @@ function cmdLesson(sub, flags) {
     if (unknown.length || !roles.length) throw new Error('--for 只能写 dev、review，或者 dev,review。');
     const card = addProjectCard(ctx, {
       title: requireText(flags.title, 'title'),
-      do: requireText(flags.do, 'do'),
-      why: requireText(flags.why, 'why'),
+      // Card sections keep the first line's indentation, which can open a code block.
+      do: requireText(flags.do, 'do') && textBlock(flags.do),
+      why: requireText(flags.why, 'why') && textBlock(flags.why),
       files: parseLessonList(flags.files, 'files'),
       tags: parseLessonList(flags.tags, 'tags'),
       tool: flags.tool === undefined ? null : requireText(flags.tool, 'tool').toLowerCase(),

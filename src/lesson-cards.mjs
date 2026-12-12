@@ -78,8 +78,13 @@ function readSections(body) {
       sections[current].push(line);
     }
   }
-  const section = (name) => (sections[name] ?? []).join('\n').trim();
+  const section = (name) => textBlock((sections[name] ?? []).join('\n'));
   return { title, do: section('要怎么做'), why: section('为什么') };
+}
+
+// A section's text without blank lines around it; the first line keeps its indentation, which can open code.
+export function textBlock(text) {
+  return String(text ?? '').replace(/^\s*\n/, '').trimEnd();
 }
 
 export function parseCard(text) {
@@ -224,8 +229,8 @@ export function renderCard(card) {
   if (card.suggest_share) head.push('建议共用: 是');
   head.push(`出处: ${oneLine(card.source)}`);
   if (card.human) head.push(`你的原话: ${oneLine(card.human)}`);
-  const body = [`# ${oneLine(card.title)}`, '', '## 要怎么做', String(card.do).trim()];
-  if (String(card.why ?? '').trim()) body.push('', '## 为什么', String(card.why).trim());
+  const body = [`# ${oneLine(card.title)}`, '', '## 要怎么做', textBlock(card.do)];
+  if (textBlock(card.why).trim()) body.push('', '## 为什么', textBlock(card.why));
   return ['---', ...head, '---', ...body, ''].join('\n');
 }
 
@@ -304,7 +309,7 @@ export function deleteProjectCard(ctx, id, event = {}) {
 
 export function disableCard(ctx, id, reason) {
   const { card } = findCard(ctx, id);
-  const clean = oneLine(redactorFor(ctx).redactString(reason));
+  const clean = oneLine(maskSecretLines(redactorFor(ctx).redactString(reason)));
   if (!clean) throw new Error('停用要写原因（--reason）。');
   rewriteProps(card.file, { 状态: STATUS.disabled, 停用原因: clean });
   appendEvent(ctx.stateDir, ctx.config, { type: 'lesson_disabled', lesson_id: id, path: card.path, reason: clean });
