@@ -3331,6 +3331,7 @@ test('dispatch records valid reviews, rejects invalid reports and self-reviews, 
     const roundTwo = cli('dispatch', '--stage', 'review', '--dry-run');
     const reviewTask = fs.readFileSync(path.join(roundTwo.run_dir, 'task.md'), 'utf8');
     assert.match(reviewTask, /Round 2\/2/);
+    assert.match(reviewTask, /两条不同的问题要用不同的 `title`/);
     assert.match(reviewTask, /Verify ONLY the listed prior findings and any new `BLOCKER` or `HIGH` regressions introduced by the repair/);
     assert.match(reviewTask, /## Prior Round Blocking Findings to Verify Closed\s+每条在 `prior` 里按下面示例里的 `title` 给结论（同名的问题带着位置）/);
     assert.match(reviewTask, /## 顺手一起修（不阻断）\s+只核对下列条目，每条在 `prior` 里按下面示例里的 `title` 给 `fixed` 或 `open`。只有写了 `fixed` 的才记成已修。\s+- .*Clarify retry log/);
@@ -4151,6 +4152,10 @@ test('core ideas from the plan go into every dev and review brief and change onl
     // Only the order changes: the report says so.
     cli('ideas', '--handoff', plan(['再加一条。', '只留一条想法。', '第三条。']), '--reason', '换个顺序');
     assert.match(runCliText(['report'], repoDir), /- 最近一次改：\d{4}-\d\d-\d\d，换个顺序；调整了顺序\n/);
+    // Taking out one of two equal lines is a removal, not a new order.
+    cli('ideas', '--handoff', plan(['同一条。', '同一条。', '第三条。']), '--reason', '先写重了');
+    cli('ideas', '--handoff', plan(['同一条。', '第三条。', '再补一条。']), '--reason', '去掉重复');
+    assert.match(runCliText(['report'], repoDir), /- 最近一次改：\d{4}-\d\d-\d\d，去掉重复；去掉「同一条。」；新加「再补一条。」\n/);
   } finally {
     fs.rmSync(repoDir, { recursive: true, force: true });
   }

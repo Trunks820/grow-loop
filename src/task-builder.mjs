@@ -415,6 +415,7 @@ export function buildTaskPrompt(ctx, { pack, packDef, stage, runDir, instance })
     lines.push('Output one standalone `VERDICT: PASS` or `VERDICT: FAIL` line, followed by exactly one fenced `json` block. The JSON `verdict` must agree with the line.');
     lines.push(blocking ? `Use \`FAIL\` if any finding is ${blocking}, and \`PASS\` otherwise.` : 'Use `PASS` for this configuration.');
     lines.push('Give every finding a non-empty `title` and a severity of `BLOCKER`, `HIGH`, `MEDIUM`, or `LOW`. Use `findings: []` when there are no findings.');
+    lines.push('两条不同的问题要用不同的 `title`：下一次审查按标题逐条核对，同一个标题会被当成同一个问题。');
     lines.push('', 'VERDICT: PASS');
     lines.push('```json');
     const exampleSeverity = ['LOW', 'MEDIUM', 'HIGH', 'BLOCKER'].find((severity) => !budgets.blockingSeverities.has(severity));

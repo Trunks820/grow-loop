@@ -64,7 +64,7 @@ export function recordReviewTechDebt(stateDir, config, packId, reviewRound, find
   for (const item of previous) {
     if (item.status !== 'IN_ROUND') continue;
     const verdict = prior?.find(([title, locator]) => title === item.finding.title
-      && (locator == null || locator === (item.finding.locator ?? null)))?.[2];
+      && (locator ?? null) === (item.finding.locator ?? null))?.[2];
     if (verdict === 'fixed') {
       Object.assign(item, { status: 'FIXED', fixed_in_pack: packId, last_reported_round: reviewRound });
       if (confirmedBy) item.confirmed_by = redactor.redactString(confirmedBy);

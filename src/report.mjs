@@ -132,8 +132,18 @@ export function buildProgressReport(ctx) {
 function ideaChange(ideas, show) {
   if (!Array.isArray(ideas.previous_items)) return '';
   const now = ideas.items.map(({ text }) => text);
-  const removed = ideas.previous_items.filter((text) => !now.includes(text));
-  const added = now.filter((text) => !ideas.previous_items.includes(text));
+  // Lines are counted, so taking out one of two equal lines counts as taking it out.
+  const minus = (from, take) => {
+    const left = [...take];
+    return from.filter((text) => {
+      const at = left.indexOf(text);
+      if (at === -1) return true;
+      left.splice(at, 1);
+      return false;
+    });
+  };
+  const removed = minus(ideas.previous_items, now);
+  const added = minus(now, ideas.previous_items);
   const quote = (lines) => lines.map((text) => `「${show(text)}」`).join('');
   const reordered = !removed.length && !added.length && now.join('\n') !== ideas.previous_items.join('\n');
   return [removed.length && `；去掉${quote(removed)}`, added.length && `；新加${quote(added)}`, reordered && '；调整了顺序']
