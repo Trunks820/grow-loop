@@ -6,6 +6,35 @@
 
 // Names whose value is a secret, written as key: value or key=value.
 const SECRET_KEYS = 'api[_-]?key|app[_-]?secret|client[_-]?secret|access[_-]?token|refresh[_-]?token|auth[_-]?token|private[_-]?key|secret[_-]?key|token|secret|password|passwd|cookie|authorization';
+const SECRET_LINE = new RegExp(`(?:${SECRET_KEYS})["']?\\s*[:=]`, 'i');
+
+/**
+ * Text that is committed to Git (lesson cards) is masked by line on top of the patterns: after a
+ * secret key and its : or =, the rest of the line goes, and so do the following lines of a quoted
+ * value that the line leaves open. The value's own format does not matter.
+ */
+export function maskSecretLines(text) {
+  if (typeof text !== 'string' || !text) return text;
+  const out = [];
+  let open = null;
+  for (const line of text.split('\n')) {
+    if (open) {
+      out.push('[REDACTED:SECRET]');
+      if (line.includes(open)) open = null;
+      continue;
+    }
+    const match = line.match(SECRET_LINE);
+    if (!match) {
+      out.push(line);
+      continue;
+    }
+    const head = line.slice(0, match.index + match[0].length);
+    const rest = line.slice(head.length).trim();
+    if (/^["']/.test(rest) && !rest.slice(1).includes(rest[0])) open = rest[0];
+    out.push(`${head} [REDACTED:SECRET]`);
+  }
+  return out.join('\n');
+}
 
 const BUILTIN_PATTERNS = [
   // PEM private key blocks, also when their line breaks are written as \n

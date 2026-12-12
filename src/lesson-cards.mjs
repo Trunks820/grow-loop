@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { appendEvent, ensureDir, getStatePaths, readEvents, readJsonSafe } from './state.mjs';
-import { buildRedactor } from './redact.mjs';
+import { buildRedactor, maskSecretLines } from './redact.mjs';
 
 // A lesson is one Markdown card: a few property lines for grow-loop, then the text for people.
 // Project cards live in the repository and are committed with the code; shared cards live in one
@@ -61,8 +61,9 @@ function readSections(body) {
   let current = null;
   let fence = null;
   for (const line of body) {
-    // A heading inside a code block is part of the text. A block closes on a bare fence of its own kind.
-    const marker = line.match(/^\s*(`{3,}|~{3,})(.*)$/);
+    // A heading inside a code block is part of the text. A block closes on a bare fence of its own kind;
+    // a fence indented four spaces or more is code, not a fence.
+    const marker = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
     const fenceLine = Boolean(marker) && (!fence
       || (marker[1][0] === fence[0] && marker[1].length >= fence.length && !marker[2].trim()));
     if (fenceLine) fence = fence ? null : marker[1];
@@ -239,10 +240,16 @@ function issuedIds(ctx) {
     .filter((id) => typeof id === 'string');
 }
 
+// What a card says, as it may go into Git: the patterns first, then the line mask.
+function cleanCardText(ctx, fields) {
+  const clean = redactorFor(ctx).redactValue({ ...fields });
+  for (const key of ['title', 'do', 'why', 'human']) clean[key] = maskSecretLines(clean[key]);
+  return clean;
+}
+
 function writeNewCard(ctx, dir, prefix, fields) {
   ensureDir(dir);
-  const redactor = redactorFor(ctx);
-  const clean = redactor.redactValue({ ...fields });
+  const clean = cleanCardText(ctx, fields);
   const id = nextNumber(dir, prefix, issuedIds(ctx));
   const card = { ...clean, id, status: 'active' };
   const file = path.join(dir, `${id}-${shortTitle(card.title)}.md`);
@@ -285,9 +292,10 @@ export function addProjectCard(ctx, fields, event = {}) {
   return { ...card, path: shown };
 }
 
-// Deletes the card by the file it was written to, so editing its text by hand does not lose track of it.
-export function deleteProjectCard(ctx, name, event = {}) {
-  const card = loadCards(ctx).project.find((item) => item.name === name);
+// Deletes the card by its number. Numbers are never handed out twice in a loop, so editing the card's
+// text or renaming its file does not lose track of it.
+export function deleteProjectCard(ctx, id, event = {}) {
+  const card = loadCards(ctx).project.find((item) => item.id === id);
   if (!card) return null;
   fs.rmSync(card.file, { force: true });
   appendEvent(ctx.stateDir, ctx.config, { type: 'lesson_removed', lesson_id: card.id, path: card.path, ...event });
@@ -304,7 +312,7 @@ export function disableCard(ctx, id, reason) {
 }
 
 export function shareCard(ctx, id, human) {
-  const clean = oneLine(redactorFor(ctx).redactString(human ?? ''));
+  const clean = oneLine(maskSecretLines(redactorFor(ctx).redactString(human ?? '')));
   if (!clean) throw new Error('共用要附上人的原话（--human），没有人点头不能共用。');
   const { card } = findCard(ctx, id);
   if (card.scope !== 'project') throw new Error(`${id} 已经是共用的卡片。`);

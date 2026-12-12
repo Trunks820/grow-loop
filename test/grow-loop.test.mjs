@@ -3887,7 +3887,13 @@ test('lesson cards are Chinese Markdown files that every command reads again', (
     assert.equal(secret.card.id, 'P011');
     const secretText = fs.readFileSync(path.join(repoDir, secret.card.path), 'utf8');
     assert.doesNotMatch(secretText, /abcd1234efgh|sesame/);
-    assert.match(secretText, /\{"token": "\[REDACTED:SECRET\]"\} 和 "password": "\[REDACTED:SECRET\]"/);
+    assert.match(secretText, /\n上次贴了 \{"token": \[REDACTED:SECRET\]\n/);
+    // Card text goes into Git, so after a secret key the rest of the line goes, and an open quoted value's next lines too.
+    const yaml = cli('lesson', 'add', '--title', '配置文件别带密码', '--do', '用环境变量', '--files', 'config/**', '--human', '记住',
+      '--why', "配置里写过：\npassword: \"first part\n  second part\"\nkey: 'it''s fine'\npassword: 'it''s secret'\n后面照常。");
+    const yamlText = fs.readFileSync(path.join(repoDir, yaml.card.path), 'utf8');
+    assert.doesNotMatch(yamlText, /first part|second part|s secret/);
+    assert.match(yamlText, /## 为什么\n配置里写过：\npassword: \[REDACTED:SECRET\]\n\[REDACTED:SECRET\]\nkey: 'it''s fine'\npassword: \[REDACTED:SECRET\]\n后面照常。\n/);
 
     const redactor = buildRedactor([]);
     for (const leak of [`"password": "it's open sesame"`, `"password": "say \\"hi\\" now"`, `{"private_key": "${'k'.repeat(300)}"}`,
@@ -3896,15 +3902,16 @@ test('lesson cards are Chinese Markdown files that every command reads again', (
     }
 
     // A number any event of this loop mentions is not handed out again, even when no card has it.
-    appendEvent(ctx.stateDir, ctx.config, { type: 'dispatch_started', pack_id: 'W1', stage: 'implement', lessons_used: ['P012'] });
-    assert.equal(cli('lesson', 'add', '--title', '再加一张', '--do', '照做', '--why', '测编号', '--tags', 'core', '--human', '记住').card.id, 'P013');
+    appendEvent(ctx.stateDir, ctx.config, { type: 'dispatch_started', pack_id: 'W1', stage: 'implement', lessons_used: ['P013'] });
+    assert.equal(cli('lesson', 'add', '--title', '再加一张', '--do', '照做', '--why', '测编号', '--tags', 'core', '--human', '记住').card.id, 'P014');
 
     // A heading inside a code block stays part of the text; only a bare fence of the same kind closes it.
     const card = (why) => parseCard(`---\n编号: P020\n状态: 在用\n对得上文件: [src/**]\n出处: x\n---\n# 标题\n\n## 要怎么做\n照做\n\n## 为什么\n${why}\n`).card.why;
     assert.equal(card('报错是这样：\n```md\n## 不是标题\n```\n后面还有一句。'), '报错是这样：\n```md\n## 不是标题\n```\n后面还有一句。');
     assert.equal(card('~~~text\n~~~example\n## 还在代码里\n~~~\n完。'), '~~~text\n~~~example\n## 还在代码里\n~~~\n完。');
-    // Only the file written for a finding is deleted for it.
-    assert.equal(deleteProjectCard(ctx, 'P099-没有这张.md'), null);
+    // A fence indented four spaces is code inside the text and opens nothing.
+    assert.equal(parseCard('---\n编号: P021\n状态: 在用\n对得上文件: [src/**]\n出处: x\n---\n# 标题\n\n## 要怎么做\n照这样写：\n\n    ~~~text\n\n## 为什么\n理由。\n').card.why, '理由。');
+    assert.equal(deleteProjectCard(ctx, 'P099'), null);
     assert.ok(fs.existsSync(path.join(repoDir, secret.card.path)));
   } finally {
     fs.rmSync(repoDir, { recursive: true, force: true });
@@ -5932,6 +5939,7 @@ test('a wrong review finding can be withdrawn only with evidence the CLI can che
     // Partial: the repair stays, without the withdrawn finding and its card, even after the card was edited by hand.
     const [written] = loadCards(ctx).project;
     fs.writeFileSync(written.file, fs.readFileSync(written.file, 'utf8').replace('# Old API left in legacy.txt', '# 删旧接口时漏了 legacy 目录'));
+    fs.renameSync(written.file, path.join(path.dirname(written.file), 'P001-改过名字.md'));
     assert.equal(cli(...withdraw('--finding', '1', '--missing-locator')).remaining, 2);
     let pack = readJsonSafe(ctx.paths.statePath).packs.W;
     assert.deepEqual(pack.pending_blocking_findings.map(({ title }) => title), ['No empty-input check', 'Missing retry']);
