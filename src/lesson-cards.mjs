@@ -61,10 +61,12 @@ function readSections(body) {
   let current = null;
   let fence = null;
   for (const line of body) {
-    // A heading inside a code block is part of the text.
-    const marker = line.match(/^\s*(`{3,}|~{3,})/)?.[1];
-    if (marker && (!fence || (marker[0] === fence[0] && marker.length >= fence.length))) fence = fence ? null : marker;
-    const heading = fence || marker ? null : line.match(/^(#{1,2})\s+(.+?)\s*$/);
+    // A heading inside a code block is part of the text. A block closes on a bare fence of its own kind.
+    const marker = line.match(/^\s*(`{3,}|~{3,})(.*)$/);
+    const fenceLine = Boolean(marker) && (!fence
+      || (marker[1][0] === fence[0] && marker[1].length >= fence.length && !marker[2].trim()));
+    if (fenceLine) fence = fence ? null : marker[1];
+    const heading = fence || fenceLine ? null : line.match(/^(#{1,2})\s+(.+?)\s*$/);
     if (heading?.[1] === '#' && !title) {
       title = heading[2];
       current = null;
@@ -230,16 +232,18 @@ function redactorFor(ctx) {
   return buildRedactor(ctx.config?.redaction?.extra_patterns || []);
 }
 
-function issuedProjectIds(ctx) {
+// Every card number this loop's events mention, written, shared or used, so none is handed out twice.
+function issuedIds(ctx) {
   return readEvents(getStatePaths(ctx.stateDir).eventsPath)
-    .flatMap(({ type, lesson_id: id, from_id: from }) => type === 'lesson_added' ? [id] : type === 'lesson_shared' ? [from] : []);
+    .flatMap(({ lesson_id: id, from_id: from, lessons_used: used }) => [id, from, ...(Array.isArray(used) ? used : [])])
+    .filter((id) => typeof id === 'string');
 }
 
 function writeNewCard(ctx, dir, prefix, fields) {
   ensureDir(dir);
   const redactor = redactorFor(ctx);
   const clean = redactor.redactValue({ ...fields });
-  const id = nextNumber(dir, prefix, prefix === 'P' ? issuedProjectIds(ctx) : []);
+  const id = nextNumber(dir, prefix, issuedIds(ctx));
   const card = { ...clean, id, status: 'active' };
   const file = path.join(dir, `${id}-${shortTitle(card.title)}.md`);
   fs.writeFileSync(file, renderCard(card), { encoding: 'utf8', flag: 'wx' });
@@ -281,12 +285,12 @@ export function addProjectCard(ctx, fields, event = {}) {
   return { ...card, path: shown };
 }
 
-// Deletes the card only while it is still the one written for that finding.
-export function deleteProjectCard(ctx, id, title, event = {}) {
-  const card = loadCards(ctx).project.find((item) => item.id === id);
-  if (!card || card.title !== oneLine(redactorFor(ctx).redactString(title))) return null;
+// Deletes the card by the file it was written to, so editing its text by hand does not lose track of it.
+export function deleteProjectCard(ctx, name, event = {}) {
+  const card = loadCards(ctx).project.find((item) => item.name === name);
+  if (!card) return null;
   fs.rmSync(card.file, { force: true });
-  appendEvent(ctx.stateDir, ctx.config, { type: 'lesson_removed', lesson_id: id, path: card.path, ...event });
+  appendEvent(ctx.stateDir, ctx.config, { type: 'lesson_removed', lesson_id: card.id, path: card.path, ...event });
   return card;
 }
 
@@ -306,7 +310,7 @@ export function shareCard(ctx, id, human) {
   if (card.scope !== 'project') throw new Error(`${id} 已经是共用的卡片。`);
   const { sharedDir } = lessonDirs(ctx);
   ensureDir(sharedDir);
-  const sharedId = nextNumber(sharedDir, 'S');
+  const sharedId = nextNumber(sharedDir, 'S', issuedIds(ctx));
   const shared = { ...card, id: sharedId, suggest_share: false, human: clean, source: `${card.source} · 原编号 ${card.id}` };
   const file = path.join(sharedDir, `${sharedId}-${shortTitle(card.title)}.md`);
   fs.writeFileSync(file, renderCard(shared), { encoding: 'utf8', flag: 'wx' });

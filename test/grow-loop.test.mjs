@@ -3889,11 +3889,22 @@ test('lesson cards are Chinese Markdown files that every command reads again', (
     assert.doesNotMatch(secretText, /abcd1234efgh|sesame/);
     assert.match(secretText, /\{"token": "\[REDACTED:SECRET\]"\} 和 "password": "\[REDACTED:SECRET\]"/);
 
-    // A heading inside a code block stays part of the text.
-    const fenced = parseCard('---\n编号: P020\n状态: 在用\n对得上文件: [src/**]\n出处: x\n---\n# 标题\n\n## 要怎么做\n照做\n\n## 为什么\n报错是这样：\n```md\n## 不是标题\n```\n后面还有一句。\n');
-    assert.equal(fenced.card.why, '报错是这样：\n```md\n## 不是标题\n```\n后面还有一句。');
-    // A card is deleted for a finding only while it is still that finding's card.
-    assert.equal(deleteProjectCard(ctx, 'P011', '另一条意见'), null);
+    const redactor = buildRedactor([]);
+    for (const leak of [`"password": "it's open sesame"`, `"password": "say \\"hi\\" now"`, `{"private_key": "${'k'.repeat(300)}"}`,
+      '-----BEGIN RSA PRIVATE KEY-----\nabc\n-----END RSA PRIVATE KEY-----']) {
+      assert.doesNotMatch(redactor.redactString(leak), /sesame|hi|kkkk|abc/, leak);
+    }
+
+    // A number any event of this loop mentions is not handed out again, even when no card has it.
+    appendEvent(ctx.stateDir, ctx.config, { type: 'dispatch_started', pack_id: 'W1', stage: 'implement', lessons_used: ['P012'] });
+    assert.equal(cli('lesson', 'add', '--title', '再加一张', '--do', '照做', '--why', '测编号', '--tags', 'core', '--human', '记住').card.id, 'P013');
+
+    // A heading inside a code block stays part of the text; only a bare fence of the same kind closes it.
+    const card = (why) => parseCard(`---\n编号: P020\n状态: 在用\n对得上文件: [src/**]\n出处: x\n---\n# 标题\n\n## 要怎么做\n照做\n\n## 为什么\n${why}\n`).card.why;
+    assert.equal(card('报错是这样：\n```md\n## 不是标题\n```\n后面还有一句。'), '报错是这样：\n```md\n## 不是标题\n```\n后面还有一句。');
+    assert.equal(card('~~~text\n~~~example\n## 还在代码里\n~~~\n完。'), '~~~text\n~~~example\n## 还在代码里\n~~~\n完。');
+    // Only the file written for a finding is deleted for it.
+    assert.equal(deleteProjectCard(ctx, 'P099-没有这张.md'), null);
     assert.ok(fs.existsSync(path.join(repoDir, secret.card.path)));
   } finally {
     fs.rmSync(repoDir, { recursive: true, force: true });
@@ -5918,7 +5929,9 @@ test('a wrong review finding can be withdrawn only with evidence the CLI can che
     fs.writeFileSync(quote, 'a line nobody wrote\n');
     assert.match(fail(...withdraw('--finding', '2', '--diff-quote', quote)).stderr, /贴的这几行不在本包的改动里：a line nobody wrote/);
 
-    // Partial: the repair stays, without the withdrawn finding and its card.
+    // Partial: the repair stays, without the withdrawn finding and its card, even after the card was edited by hand.
+    const [written] = loadCards(ctx).project;
+    fs.writeFileSync(written.file, fs.readFileSync(written.file, 'utf8').replace('# Old API left in legacy.txt', '# 删旧接口时漏了 legacy 目录'));
     assert.equal(cli(...withdraw('--finding', '1', '--missing-locator')).remaining, 2);
     let pack = readJsonSafe(ctx.paths.statePath).packs.W;
     assert.deepEqual(pack.pending_blocking_findings.map(({ title }) => title), ['No empty-input check', 'Missing retry']);

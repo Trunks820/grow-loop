@@ -8,17 +8,24 @@
 const SECRET_KEYS = 'api[_-]?key|app[_-]?secret|client[_-]?secret|access[_-]?token|refresh[_-]?token|auth[_-]?token|private[_-]?key|secret[_-]?key|token|secret|password|passwd|cookie|authorization';
 
 const BUILTIN_PATTERNS = [
+  // PEM private key blocks, also when their line breaks are written as \n
+  { name: 'private_key_block', regex: /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g, replace: '[REDACTED:PRIVATE_KEY]' },
   // JWT tokens
   { name: 'jwt', regex: /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g, replace: '[REDACTED:JWT]' },
   // Bearer tokens (skip already-redacted placeholders)
   { name: 'bearer', regex: /\b(Bearer\s+)(?!\[REDACTED:[A-Z0-9_]+\])[A-Za-z0-9._~+/=-]{12,}/gi, replace: '$1[REDACTED:TOKEN]' },
   // Common provider API key prefixes
   { name: 'provider_key', regex: /\b(?:sk-[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{20,}|gho_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35})\b/g, replace: '[REDACTED:API_KEY]' },
-  // Quoted key-value secrets: the whole quoted value, spaces included
+  // Quoted key-value secrets: the whole quoted value, with spaces, the other quote and escaped quotes
   {
-    name: 'kv_secret_quoted',
-    regex: new RegExp(`(["']?(?:${SECRET_KEYS})["']?\\s*[:=]\\s*)(["'])(?!\\[REDACTED:[A-Z0-9_]+\\])([^"'\\r\\n]{1,200})\\2`, 'gi'),
-    replace: '$1$2[REDACTED:SECRET]$2'
+    name: 'kv_secret_double_quoted',
+    regex: new RegExp(`(["']?(?:${SECRET_KEYS})["']?\\s*[:=]\\s*")(?!\\[REDACTED:[A-Z0-9_]+\\]")((?:\\\\.|[^"\\\\\\r\\n])+)"`, 'gi'),
+    replace: '$1[REDACTED:SECRET]"'
+  },
+  {
+    name: 'kv_secret_single_quoted',
+    regex: new RegExp(`(["']?(?:${SECRET_KEYS})["']?\\s*[:=]\\s*')(?!\\[REDACTED:[A-Z0-9_]+\\]')((?:\\\\.|[^'\\\\\\r\\n])+)'`, 'gi'),
+    replace: "$1[REDACTED:SECRET]'"
   },
   // Key-value secrets in logs/URLs/headers (skip already-redacted placeholders)
   {

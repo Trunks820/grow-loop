@@ -535,6 +535,7 @@ function pauseForHuman(ctx, pack, gate, event = {}) {
 }
 
 // A blocking finding whose reviewer wrote what to do next time becomes a project card at once.
+// Returns the card's file name, which a withdrawal uses to delete it.
 function recordReviewCard(ctx, pack, finding, { tier, tierRound, reviewer, reviewerModel, reportPath }) {
   const rule = typeof finding.rule === 'string' ? finding.rule.trim() : '';
   if (!rule) return null;
@@ -551,15 +552,15 @@ function recordReviewCard(ctx, pack, finding, { tier, tierRound, reviewer, revie
   const report = reportPath ? (repoRelativePath(reportPath, ctx.state.repo_dir) ?? reportPath) : null;
   const source = [`${pack.id} ${TIER_LABELS[tier] ?? tier}第 ${tierRound} 次审查`,
     `${reviewer}${reviewerModel ? `（${reviewerModel}）` : ''}`, report].filter(Boolean).join(' · ');
-  return addProjectCard(ctx, {
+  return path.basename(addProjectCard(ctx, {
     title: finding.title || '挡住的问题（没写标题）',
     do: rule,
-    why: finding.detail || '审查员没写为什么，见出处里的审查报告。',
+    why: String(finding.detail ?? '').trim() || '审查员没写为什么，见出处里的审查报告。',
     files,
     tags,
     for: ['dev', 'review'],
     source
-  }, { pack_id: pack.id, review_round: pack.review_rounds, by: reviewer }).id;
+  }, { pack_id: pack.id, review_round: pack.review_rounds, by: reviewer }).file);
 }
 
 /**
@@ -1239,7 +1240,7 @@ export function withdrawFinding(ctx, { packId, index, reason, missingLocator, qu
   pack.pending_blocking_findings = findings.filter((_, position) => position !== index - 1);
   // The card written for a wrong finding goes with it.
   const [lessonId] = undo.lesson_ids?.splice(index - 1, 1) ?? [];
-  if (lessonId) deleteProjectCard(ctx, lessonId, finding.title, { pack_id: pack.id, reason: 'finding_withdrawn' });
+  if (lessonId) deleteProjectCard(ctx, lessonId, { pack_id: pack.id, reason: 'finding_withdrawn' });
   appendEvent(stateDir, config, { type: 'finding_withdrawn', pack_id: pack.id, ...withdrawn });
 
   if (pack.pending_blocking_findings.length) {
