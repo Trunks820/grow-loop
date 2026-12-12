@@ -3900,8 +3900,15 @@ test('lesson cards are Chinese Markdown files that every command reads again', (
     const envText = fs.readFileSync(path.join(repoDir, env.card.path), 'utf8');
     assert.doesNotMatch(envText, /fixture-tail|中文密码值|more-secret|tail-secret/);
     assert.match(envText, /\n完。\n$/);
+    // The mask reads the raw text: names with Chinese around the word, every assignment on a line,
+    // and an escaped quote right inside the value.
+    const raw = cli('lesson', 'add', '--title', '再测几种写法', '--do', '照做', '--files', 'deploy/**', '--human', '记住',
+      '--why', '数据库密码配置：zh-tail\nexport TOKEN=demo PASSWORD="first\n  second-line\n  third-line"\npassword: "abcd\\"ef\n  esc-line\n  end"\n完。');
+    const rawText = fs.readFileSync(path.join(repoDir, raw.card.path), 'utf8');
+    assert.doesNotMatch(rawText, /zh-tail|demo|first|second-line|third-line|abcd|esc-line/);
+    assert.match(rawText, /\n完。\n$/);
     // A disable reason is masked the same way before it goes onto the card.
-    cli('lesson', 'disable', '--id', env.card.id, '--reason', 'password: demo-word demo-tail');
+    cli('lesson', 'disable', '--id', env.card.id, '--reason', 'password: "demo-word\\" demo-tail');
     assert.doesNotMatch(fs.readFileSync(path.join(repoDir, env.card.path), 'utf8'), /demo-word|demo-tail/);
     // A section that opens with indented code keeps that indentation, so the next section stays its own.
     const indented = cli('lesson', 'add', '--title', '缩进示例', '--do', '    ~~~text\n    ~~~example', '--why', '理由。', '--files', 'docs/**', '--human', '记住');
@@ -3948,13 +3955,20 @@ test('sharing a card needs the human\'s words and moves it to the shared folder 
     assert.match(runCliFailure(['lesson', 'share', '--id', 'P001'], repoDir).stderr, /要附上人的原话/);
     assert.match(runCliFailure(['lesson', 'share', '--id', 'P001', '--human'], repoDir).stderr, /要附上人的原话/);
     assert.match(runCliFailure(['lesson', 'share', '--id', 'P001', '--human', '  '], repoDir).stderr, /要附上人的原话/);
+    // A hand edit on the project card is cleaned again when the card is shared.
+    const projectCard = path.join(repoDir, 'loop-lessons', 'P001-agy-不能跑命令.md');
+    fs.writeFileSync(projectCard, fs.readFileSync(projectCard, 'utf8').replace('# agy 不能跑命令', '# agy 不能跑命令 TOKEN=edited-title'));
 
     const shared = cli('lesson', 'share', '--id', 'P001', '--human', '同意 P001 共用');
     assert.deepEqual([shared.card.id, shared.card.scope], ['S001', '共用']);
-    assert.deepEqual(fs.readdirSync(vault), ['S001-agy-不能跑命令.md']);
-    const text = fs.readFileSync(path.join(vault, 'S001-agy-不能跑命令.md'), 'utf8');
+    const [sharedName, ...more] = fs.readdirSync(vault);
+    assert.deepEqual(more, []);
+    assert.match(sharedName, /^S001-agy-不能跑命令-TOKEN=-REDA.*.md$/);
+    assert.doesNotMatch(sharedName, /edited/);
+    const text = fs.readFileSync(path.join(vault, sharedName), 'utf8');
     assert.match(text, /编号: S001\n/);
     assert.match(text, /出处: W1 · 人工记录 · 原编号 P001\n你的原话: 同意 P001 共用\n/);
+    assert.doesNotMatch(text, /edited-title/);
     assert.doesNotMatch(text, /建议共用/);
     assert.equal(fs.existsSync(path.join(home, 'lessons')), false);
     assert.deepEqual(fs.readdirSync(path.join(repoDir, 'loop-lessons')), []);
@@ -3966,7 +3980,7 @@ test('sharing a card needs the human\'s words and moves it to the shared folder 
     assert.deepEqual([...summarizeLessons(ctx, readEvents(ctx.paths.eventsPath)).used.get('W1')], ['S001']);
     const evidence = path.join(repoDir, 'evidence.md');
     generateEvidencePack(ctx, evidence);
-    assert.match(fs.readFileSync(evidence, 'utf8'), /\| S001 \| agy 不能跑命令 \| W1 · 人工记录 · 原编号 P001 \| W1 \| 在用 \|/);
+    assert.match(fs.readFileSync(evidence, 'utf8'), /\| S001 \| agy 不能跑命令 TOKEN= \[REDACTED:SECRET\] \| W1 · 人工记录 · 原编号 P001 \| W1 \| 在用 \|/);
   } finally {
     fs.rmSync(path.join(home, 'settings.json'), { force: true });
     fs.rmSync(repoDir, { recursive: true, force: true });

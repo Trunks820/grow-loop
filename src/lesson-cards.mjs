@@ -246,10 +246,15 @@ function issuedIds(ctx) {
 }
 
 // What a card says, as it may go into Git: the patterns first, then the line mask.
+// The line mask reads the raw text, before the patterns change its quotes and backslashes.
 function cleanCardText(ctx, fields) {
-  const clean = redactorFor(ctx).redactValue({ ...fields });
-  for (const key of ['title', 'do', 'why', 'human']) clean[key] = maskSecretLines(clean[key]);
-  return clean;
+  const masked = { ...fields };
+  for (const key of ['title', 'do', 'why', 'human']) masked[key] = maskSecretLines(masked[key]);
+  return redactorFor(ctx).redactValue(masked);
+}
+
+function cleanLine(ctx, text) {
+  return oneLine(redactorFor(ctx).redactString(maskSecretLines(String(text ?? ''))));
 }
 
 function writeNewCard(ctx, dir, prefix, fields) {
@@ -309,7 +314,7 @@ export function deleteProjectCard(ctx, id, event = {}) {
 
 export function disableCard(ctx, id, reason) {
   const { card } = findCard(ctx, id);
-  const clean = oneLine(maskSecretLines(redactorFor(ctx).redactString(reason)));
+  const clean = cleanLine(ctx, reason);
   if (!clean) throw new Error('停用要写原因（--reason）。');
   rewriteProps(card.file, { 状态: STATUS.disabled, 停用原因: clean });
   appendEvent(ctx.stateDir, ctx.config, { type: 'lesson_disabled', lesson_id: id, path: card.path, reason: clean });
@@ -317,15 +322,17 @@ export function disableCard(ctx, id, reason) {
 }
 
 export function shareCard(ctx, id, human) {
-  const clean = oneLine(maskSecretLines(redactorFor(ctx).redactString(human ?? '')));
+  const clean = cleanLine(ctx, human);
   if (!clean) throw new Error('共用要附上人的原话（--human），没有人点头不能共用。');
   const { card } = findCard(ctx, id);
   if (card.scope !== 'project') throw new Error(`${id} 已经是共用的卡片。`);
   const { sharedDir } = lessonDirs(ctx);
   ensureDir(sharedDir);
   const sharedId = nextNumber(sharedDir, 'S', issuedIds(ctx));
-  const shared = { ...card, id: sharedId, suggest_share: false, human: clean, source: `${card.source} · 原编号 ${card.id}` };
-  const file = path.join(sharedDir, `${sharedId}-${shortTitle(card.title)}.md`);
+  // The project card may have been edited by hand, so its text is cleaned again on the way out.
+  const text = cleanCardText(ctx, { title: card.title, do: card.do, why: card.why });
+  const shared = { ...card, ...text, id: sharedId, suggest_share: false, human: clean, source: `${card.source} · 原编号 ${card.id}` };
+  const file = path.join(sharedDir, `${sharedId}-${shortTitle(shared.title)}.md`);
   fs.writeFileSync(file, renderCard(shared), { encoding: 'utf8', flag: 'wx' });
   fs.rmSync(card.file, { force: true });
   const shown = `${displayShared(sharedDir)}/${path.basename(file)}`;

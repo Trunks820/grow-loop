@@ -7,16 +7,30 @@
 // Names whose value is a secret, written as key: value or key=value.
 const SECRET_KEYS = 'api[_-]?key|app[_-]?secret|client[_-]?secret|access[_-]?token|refresh[_-]?token|auth[_-]?token|private[_-]?key|secret[_-]?key|token|secret|password|passwd|cookie|authorization';
 // For committed text: any name with one of these words in it, such as AWS_SECRET_ACCESS_KEY or db_password.
-const SECRET_LINE = /[\w.-]*(?:key|token|secret|passw(?:or)?d|pwd|credential|cookie|authorization|密码|口令|密钥|令牌)[\w.-]*["']?\s*[:=：]/i;
+// For committed text: any name with one of these words in it, such as AWS_SECRET_ACCESS_KEY, db_password or 数据库密码配置.
+const SECRET_LINE = /[\p{L}\p{N}_.-]*(?:key|token|secret|passw(?:or)?d|pwd|credential|cookie|authorization|密码|口令|密钥|令牌)[\p{L}\p{N}_.-]*["']?\s*[:=：]/iu;
 
-// Whether a quote closes in this text: a backslash escapes the next character, and '' stays inside a '-quoted value.
-function closesQuote(text, quote) {
-  for (let index = 0; index < text.length; index++) {
+// Where a quoted value starting at `from` closes: a backslash escapes the next character, and '' stays
+// inside a '-quoted value. -1 when it does not close in this text.
+function closingQuote(text, from, quote) {
+  for (let index = from; index < text.length; index++) {
     if (text[index] === '\\') index++;
     else if (text[index] === quote && quote === "'" && text[index + 1] === "'") index++;
-    else if (text[index] === quote) return true;
+    else if (text[index] === quote) return index;
   }
-  return false;
+  return -1;
+}
+
+// The quote of a value that this text opens after a : or = and leaves open, checking every assignment on it.
+function openQuote(text) {
+  const start = /[:=：]\s*(["'])/g;
+  let match;
+  while ((match = start.exec(text))) {
+    const end = closingQuote(text, match.index + match[0].length, match[1]);
+    if (end === -1) return match[1];
+    start.lastIndex = end + 1;
+  }
+  return null;
 }
 
 /**
@@ -31,7 +45,8 @@ export function maskSecretLines(text) {
   for (const line of text.split('\n')) {
     if (open) {
       out.push('[REDACTED:SECRET]');
-      if (closesQuote(line, open)) open = null;
+      const end = closingQuote(line, 0, open);
+      if (end !== -1) open = openQuote(line.slice(end + 1));
       continue;
     }
     const match = line.match(SECRET_LINE);
@@ -40,8 +55,7 @@ export function maskSecretLines(text) {
       continue;
     }
     const head = line.slice(0, match.index + match[0].length);
-    const rest = line.slice(head.length).trim();
-    if (/^["']/.test(rest) && !closesQuote(rest.slice(1), rest[0])) open = rest[0];
+    open = openQuote(line.slice(match.index));
     out.push(`${head} [REDACTED:SECRET]`);
   }
   return out.join('\n');
