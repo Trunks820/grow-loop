@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { closeSync, copyFileSync, existsSync, lstatSync, openSync, readFileSync, readSync, readlinkSync, rmSync } from 'node:fs';
 import path from 'node:path';
 import { ALLOWED_GATE_REASONS, createGate } from './gate.mjs';
+import { isLessonPath } from './lesson-cards.mjs';
 import { buildRedactor } from './redact.mjs';
 import { scopeMatcher } from './scope-paths.mjs';
 import { appendEvent, readEvents, saveState } from './state.mjs';
@@ -317,7 +318,8 @@ export function scanOutOfScopeChanges(ctx, pack, packDef) {
   }
 
   const scope = scopeFiles(repoDir, packDef, pack);
-  const stray = changes.filter(({ path: file }) => !scope.has(file) && !isStatePath(ctx, file));
+  // Lesson cards are written by grow-loop between runs and go into the package's commit.
+  const stray = changes.filter(({ path: file }) => !scope.has(file) && !isStatePath(ctx, file) && !isLessonPath(ctx, file));
   const candidates = stray.filter(({ path: file }) => !isArtifact(file));
   const current = start == null ? null : hashWorktreeChanges(repoDir,
     candidates.filter(({ path: file }) => Object.hasOwn(start, file)));
@@ -344,7 +346,7 @@ export function differencesFromReviewed(ctx, pack, packDef, sha, changedFiles) {
   if (output === null) return null;
   const scope = scopeFiles(repoDir, packDef, pack);
   const committed = new Set(changedFiles);
-  return gitPaths(output).filter((file) => committed.has(file) || scope.has(file));
+  return gitPaths(output).filter((file) => (committed.has(file) || scope.has(file)) && !isLessonPath(ctx, file));
 }
 
 // The lines this package added: changed lines against its start commit, and new untracked files in scope.
@@ -389,7 +391,7 @@ export function existedAtCommit(repoDir, commit, file) {
 
 export function scanCommitScope(ctx, pack, packDef, changedFiles) {
   const scope = scopeFiles(ctx.state.repo_dir, packDef, pack);
-  const stray = (changedFiles ?? []).filter((file) => !scope.has(file));
+  const stray = (changedFiles ?? []).filter((file) => !scope.has(file) && !isLessonPath(ctx, file));
   const files = stray.filter((file) => !isArtifact(file));
   const artifacts = stray.filter(isArtifact).map((file) => ({ path: file, status: 'committed' }));
   return { files, notices: describeStrayArtifacts(ctx, pack, artifacts, true) };

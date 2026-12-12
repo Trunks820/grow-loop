@@ -82,7 +82,7 @@ Use a loop manifest for a hand-authored package list, or import a JSON handoff f
 | `verify_commands` | No | Array of local verification commands. Runs after global `verification.commands` and appears in implementation and repair briefs. Dispatch warns when a command names a test file that matches no path or glob in either scope list. Command arguments that are themselves patterns are skipped. |
 | `open_questions` | No | Non-empty array triggers `PAUSED_FOR_HUMAN` (`AMBIGUITY`) before `IMPLEMENT`. |
 | `external_effects` | No | Non-empty array (e.g., `["prod-db-migration", "webhook-notify"]`) triggers `PAUSED_FOR_HUMAN` (`EXTERNAL_EFFECT`) before `IMPLEMENT`. |
-| `tags` | For handoffs | Used to match and prioritize relevant past lessons from `lessons.json` when generating `task.md`. |
+| `tags` | For handoffs | Lesson cards whose 对得上标签 match are added to `task.md`, after tool and file matches. |
 
 In both scope lists, patterns follow Git's `:(glob)` pathspec rules. A single `*` matches zero or more bytes within a path component and `?` matches one. A full `**/` component matches zero or more directory levels, and a trailing `/**` matches all files under that directory. Bracket expressions support ranges such as `[a-z]` and negation such as `[!a]`. Braces are literal, so `{a,b}.js` names one file. [Git pathspec documentation](https://git-scm.com/docs/gitglossary#def_pathspec)
 

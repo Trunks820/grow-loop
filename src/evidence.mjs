@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { getStatePaths, readEvents, readJsonSafe } from './state.mjs';
-import { loadLessons } from './lessons.mjs';
+import { summarizeLessons } from './lesson-cards.mjs';
 import { buildRedactor } from './redact.mjs';
 import { completionSections } from './task-builder.mjs';
 import { getPackDef, getTierReviews, passedByLabel, TIER_LABELS, tierKey } from './router.mjs';
@@ -43,7 +43,7 @@ export function generateEvidencePack(ctx, outputPath) {
     .map((event) => [event.pack_id, event]));
   const versionsByRun = new Map(events.filter(({ type, executor_version }) => type === 'dispatch_started' && executor_version !== undefined)
     .map(({ pack_id, run_id, executor_version }) => [`${pack_id}/${run_id}`, executor_version]));
-  const lessonsStore = loadLessons(stateDir);
+  const lessonBook = summarizeLessons(ctx, events);
   const redactor = buildRedactor(config?.redaction?.extra_patterns || []);
 
   const lines = [];
@@ -85,18 +85,22 @@ export function generateEvidencePack(ctx, outputPath) {
   lines.push('## 第二部分：证据层（七类全量溯源）');
   lines.push('');
 
-  // 1. Lessons lifecycle
-  lines.push('### 1. 错题全生命周期');
+  // 1. Lesson cards: the project's own, plus shared cards this loop used.
+  lines.push('### 1. 错题本');
   lines.push('');
-  if (!lessonsStore.items.length) {
-    lines.push('_本轮无新增错题记录。_');
+  const usedIn = new Map();
+  for (const [packId, ids] of lessonBook.used) {
+    for (const id of ids) usedIn.set(id, [...(usedIn.get(id) ?? []), packId]);
+  }
+  const cards = [...lessonBook.project, ...lessonBook.shared.filter(({ id }) => usedIn.has(id))];
+  if (!cards.length) {
+    lines.push(`_\`${esc(lessonBook.projectRel)}/\` 里还没有卡片，这次也没用到共用卡片。_`);
   } else {
-    lines.push('| 编号 | 包号 | 阶段 | 级别 | 状态 | 问题描述 | 修复方 | 规则沉淀 | 定位 |');
-    lines.push('|---|---|---|---|---|---|---|---|---|');
-    for (const item of lessonsStore.items) {
-      lines.push(
-        `| ${esc(item.id)} | ${esc(item.pack_id)} | ${esc(item.stage)} | ${esc(item.severity)} | ${esc(item.status)} | ${esc(item.summary)} | ${esc(item.fixed_by || '无记录')} | ${esc(item.rule || '无记录')} | ${esc(item.locator || '无记录')} |`
-      );
+    lines.push('| 编号 | 什么情况 | 出处 | 这次用在了哪几包 | 状态 |');
+    lines.push('|---|---|---|---|---|');
+    for (const card of cards) {
+      const status = card.status === 'active' ? '在用' : `停用（${card.disabled_reason || '没写原因'}）`;
+      lines.push(`| ${esc(card.id)} | ${esc(card.title)} | ${esc(card.source || '无记录')} | ${esc((usedIn.get(card.id) ?? []).join('、') || '没用到')} | ${esc(status)} |`);
     }
   }
   lines.push('');

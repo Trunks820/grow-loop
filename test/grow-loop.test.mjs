@@ -35,7 +35,7 @@ import {
 import { ALLOWED_GATE_REASONS, checkApprovalEnvelope } from '../src/gate.mjs';
 import { buildQuestion } from '../src/shell-api.mjs';
 import { packAcceptance } from '../src/acceptance.mjs';
-import { addLesson } from '../src/lessons.mjs';
+import { addProjectCard, loadCards, patternsOverlap, selectCards } from '../src/lesson-cards.mjs';
 import { buildTaskPrompt, parseBlockedParts, parseCompletionNote, parseImplementBlockedReason, taskBriefWarnings } from '../src/task-builder.mjs';
 import { buildRedactor } from '../src/redact.mjs';
 import { generateEvidencePack } from '../src/evidence.mjs';
@@ -53,6 +53,9 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const PKG_ROOT = path.resolve(__dirname, '..');
 const CLI_PATH = path.join(PKG_ROOT, 'bin', 'grow-loop.mjs');
+// Shared lesson cards and settings go to a throwaway home, never the real ~/.grow-loop.
+process.env.GROW_LOOP_HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'grow-loop-home-'));
+process.on('exit', () => fs.rmSync(process.env.GROW_LOOP_HOME, { recursive: true, force: true }));
 
 test('documented grow-loop commands and options exist on the CLI', () => {
   const help = execFileSync(process.execPath, [CLI_PATH, '--help'], { encoding: 'utf8' });
@@ -1039,7 +1042,7 @@ test('workspace commands block on manifest changes until a reason is recorded', 
       project: 'payments'
     };
     writeJsonAtomic(paths.manifestPath, edited);
-    const commands = [['init', '--force'], ['probe'], ['next'], ['dispatch'], ['verify'], ['record', 'lesson'], ['resume'], ['evidence']];
+    const commands = [['init', '--force'], ['probe'], ['next'], ['dispatch'], ['verify'], ['lesson', 'add'], ['resume'], ['evidence']];
     const expected = {
       added_packs: ['D'],
       removed_packs: ['C'],
@@ -1648,7 +1651,9 @@ test('report counts packages, repairs, verifications and missing notes straight 
     assert.match(text, /- 丢弃的旧派单结果：无/);
     assert.ok(!text.includes('fixture-private-marker'));
     assert.ok(!text.includes('secret-pack'));
-    assert.match(text, /以上数字由 `grow-loop report` 从 state\.json、events\.jsonl、manifest\.snapshot\.json、lessons\.json 和 tech-debt\.json 算出。/);
+    assert.match(text, /以上数字由 `grow-loop report` 从 state\.json、events\.jsonl、manifest\.snapshot\.json、loop-lessons\/ 里的卡片和 tech-debt\.json 算出。/);
+    assert.match(text, /### 错题本\n\n- 本子：`loop-lessons\/`（本项目在用 0 条）；共用：`[^`]+`（在用 0 条）\n- 这次新加：无\n- 每包用了哪几条：无\n- 等你点头共用：无\n- 这次停用：无\n/);
+    assert.doesNotMatch(text, /教训草稿/);
 
     cli('record', 'external', '--pack', 'B', '--note', '文档另行写完');
     const external = report();
@@ -1867,7 +1872,9 @@ test('a Codex reply reporting unfinished implementation pauses with options and 
     const afterRepair = cli('status', '--format', 'shell');
     assert.equal(afterRepair.packs[0].tier1_repairs, 1);
     assert.equal(afterRepair.packs[0].tier2_repairs, 0);
-    assert.equal(afterRepair.pending.lesson_drafts, 1);
+    // A failed implementation records no lesson.
+    assert.equal(afterRepair.pending.lesson_drafts, 0);
+    assert.equal(afterRepair.lessons.added, 0);
     assert.equal(cli('answer', '--question', second.question.id, '--option', 'approve').outcome, 'approved');
     assert.equal(cli('next').action, 'VERIFY');
   } finally {
@@ -2730,9 +2737,8 @@ test('grow-loop verify runs configured commands itself; self-reported passes nee
     assert.deepEqual(state.packs.W01.last_verify.failure.test_names, []);
     assert.match(state.packs.W01.last_verify.failure.excerpt, /fixed\.txt missing/);
     assert.ok(fs.existsSync(path.join(v1.run_dir, 'cmd-2', 'stderr.log')));
-    const lessons = JSON.parse(fs.readFileSync(path.join(repoDir, '.loop', 'lessons.json'), 'utf8'));
-    assert.equal(lessons.items.length, 1);
-    assert.match(lessons.items[0].root_cause, /fixed\.txt missing/);
+    // A failed verification records no lesson card.
+    assert.equal(fs.existsSync(path.join(repoDir, 'loop-lessons')), false);
 
     // Repair, then the CLI observes a clean pass
     fs.writeFileSync(path.join(repoDir, 'fixed.txt'), 'ok\n', 'utf8');
@@ -2792,7 +2798,7 @@ if (fs.readFileSync('attempts.txt', 'utf8') === '1') {
     assert.equal(pack.last_verify.passed, true);
     assert.equal(pack.last_verify.flaky, true);
     assert.deepEqual(pack.last_verify.run_dirs, verify.run_dirs);
-    assert.deepEqual(readJsonSafe(ctx.paths.lessonsJsonPath, { items: [] }).items, []);
+    assert.equal(fs.existsSync(path.join(ctx.state.repo_dir, 'loop-lessons')), false);
     const events = readEvents(ctx.paths.eventsPath).filter((event) => event.type === 'verify_recorded');
     assert.equal(events.length, 1);
     assert.equal(events[0].flaky, true);
@@ -2972,7 +2978,7 @@ test('baseline retries all checks after new failures and records a flaky pass', 
   }
 });
 
-test('mark-env undoes escalation or the budget gate, preserves unrelated lessons, and closes at dispatch', () => {
+test('mark-env undoes escalation or the budget gate, keeps lesson cards, and closes at dispatch', () => {
   for (const exhausted of [false, true]) {
     const { repoDir, stateDir, ctx } = setupCtx([{ id: 'W' }], {
       verification: { commands: [`${shellQuote(process.execPath)} broken.mjs`], retry_once: false },
@@ -2986,7 +2992,7 @@ if (!fs.existsSync('service-ready')) {
   process.exitCode = 4;
 }
 `);
-      const earlier = addLesson(stateDir, ctx.config, { pack_id: 'W', stage: 'IMPLEMENT', summary: 'Earlier implementation lesson' });
+      const earlier = addProjectCard(ctx, { title: 'Earlier lesson', do: 'Keep this card', files: ['src/**'], source: 'fixture' });
       runCli(['next'], repoDir);
       runCli(['record', 'implement', '--passed', '--session-id', 'original-session'], repoDir);
       const failure = runCli(['verify'], repoDir);
@@ -3020,13 +3026,12 @@ if (!fs.existsSync('service-ready')) {
       assert.equal(pack.repair_rounds, 0);
       assert.equal(pack.last_verify.environment_reason, reason);
       assert.equal(pack.last_verify.repair_undo, undefined);
-      assert.deepEqual(readJsonSafe(ctx.paths.lessonsJsonPath).items, [earlier]);
-      assert.deepEqual(runCli(['lesson', 'list', '--status', 'draft'], repoDir).items.map(({ id }) => id), [earlier.id]);
-      assert.doesNotMatch(fs.readFileSync(ctx.paths.lessonsMdPath, 'utf8'), /local service unavailable/);
+      assert.deepEqual(runCli(['lesson', 'list'], repoDir).project.map(({ id }) => id), [earlier.id]);
+      assert.equal(fs.readdirSync(path.join(repoDir, 'loop-lessons')).length, 1);
       const marked = readEvents(ctx.paths.eventsPath).find((event) => event.type === 'verify_marked_environment');
       assert.equal(marked.reason, reason);
       assert.deepEqual(marked.run_dirs, failure.run_dirs);
-      assert.equal(marked.removed_lesson_id, failedPack.last_verify.repair_undo.lesson_id);
+      assert.equal('removed_lesson_id' in marked, false);
 
       if (!exhausted) {
         assert.match(runCliFailure(['verify', '--mark-env', reason], repoDir).stderr, /no verification failure eligible/);
@@ -3304,15 +3309,19 @@ test('dispatch records valid reviews, rejects invalid reports and self-reviews, 
     assert.equal(readPack().last_review.reviewer, 'reviewer-cli');
     assert.equal(readPack().last_review.reviewer_model, 'review-model');
     assert.deepEqual(readJsonSafe(ctx.paths.techDebtJsonPath).items.map(({ status }) => status), ['IN_ROUND', 'IN_ROUND']);
-    assert.deepEqual(cli('status', '--format', 'shell').pending, { manifest_change: null, lesson_drafts: 1, open_todos: 0, in_round_tech_debt: 2 });
+    const shellStatus = cli('status', '--format', 'shell');
+    assert.deepEqual(shellStatus.pending, { manifest_change: null, lesson_drafts: 0, open_todos: 0, in_round_tech_debt: 2 });
+    assert.deepEqual(shellStatus.lessons, { project_dir: 'loop-lessons', active: 1, added: 1, pending_share: 0 });
     const repair = cli('dispatch', '--dry-run');
     const repairTask = fs.readFileSync(path.join(repair.run_dir, 'task.md'), 'utf8');
     assert.match(repairTask, /## 要修的问题\r?\n- .*Retry skips verification/);
     assert.match(repairTask, /## 顺手一起修（不阻断）\r?\n- .*Clarify retry log/);
-    const [draft] = readJsonSafe(ctx.paths.lessonsJsonPath).items;
-    assert.equal(draft.status, 'draft');
-    assert.equal(draft.rule, findings[0].rule);
-    assert.doesNotMatch(repairTask, /## Injected Lessons/);
+    // The blocking finding with a rule is a card at once, matched to the directory of its locator.
+    const [card] = loadCards(ctx).project;
+    assert.deepEqual([card.id, card.status, card.do, card.files], ['P001', 'active', findings[0].rule, ['src/**']]);
+    assert.match(card.source, /^W5 一档第 1 次审查 · reviewer-cli（review-model）/);
+    assert.match(repairTask, /## 这个项目以前踩过的坑（照着做）\r?\n- \*\*P001\*\* Retry skips verification。要怎么做：Verify after each retry（卡片：`loop-lessons\/P001-Retry-skips-verification\.md`）/);
+    assert.deepEqual(readEvents(ctx.paths.eventsPath).filter(({ type }) => type === 'dispatch_dry_run').at(-1).lessons_used, ['P001']);
 
     cli('record', 'implement', '--passed');
     cli('record', 'verify', '--passed', '--allow-self-report');
@@ -3451,7 +3460,8 @@ test('review severity floor overrides fail on MEDIUM/LOW only, and 2-round revie
     assert.equal(c.ctx.state.packs.W01.passed_by.kind, 'human');
     recordCommitOutcome(c.ctx, { sha: '222222222222' });
     assert.equal(c.ctx.state.packs.W01.tier2_repairs, 2);
-    assert.deepEqual(readJsonSafe(c.ctx.paths.lessonsJsonPath).items.map(({ repair_rounds }) => repair_rounds), [2, 2, 2]);
+    // Findings without a rule leave no lesson card.
+    assert.equal(fs.existsSync(path.join(c.repoDir, 'loop-lessons')), false);
   } finally {
     fs.rmSync(c.repoDir, { recursive: true, force: true });
   }
@@ -3464,7 +3474,7 @@ test('review report validation, routing and task briefs share configured blockin
   });
   const cli = (...args) => runCli(args, repoDir);
   const report = path.join(repoDir, 'review.md');
-  const medium = { severity: 'MEDIUM', title: 'Retry loses result' };
+  const medium = { severity: 'MEDIUM', title: 'Retry loses result', rule: '下次重试时先保存上一次的结果' };
   const high = { severity: 'HIGH', title: 'Log evidence gap' };
   try {
     cli('next');
@@ -3483,8 +3493,10 @@ test('review report validation, routing and task briefs share configured blockin
     assert.equal(cli('record', 'review', '--report', report, '--reviewer', 'reviewer-cli').outcome, 'repair_tier1');
     const pack = readJsonSafe(ctx.paths.statePath).packs.W;
     assert.deepEqual(pack.pending_blocking_findings, [medium]);
-    const [draft] = readJsonSafe(ctx.paths.lessonsJsonPath).items;
-    assert.deepEqual([draft.status, draft.severity, draft.tags, draft.repair_rounds], ['draft', 'MEDIUM', ['retry'], 0]);
+    // Without a locator the card matches the package's tags.
+    const cards = loadCards(ctx).project;
+    assert.deepEqual(cards.map(({ id, status, do: action, files, tags }) => [id, status, action, files, tags]),
+      [['P001', 'active', medium.rule, [], ['retry']]]);
     cli('record', 'implement', '--passed');
     cli('record', 'verify', '--passed');
     fs.writeFileSync(report, reviewMarkdown('pass', [high]));
@@ -3817,156 +3829,201 @@ test('resume saves nonempty decisions for repair, retry, commit and switch_insta
   }
 });
 
-test('cross-pack lesson injection and live-smoke test policy banner in generated task.md', () => {
-  const { repoDir, stateDir, ctx } = setupCtx(
-    [
-      { id: 'W01', title: 'Schema', tags: ['db'], estimated_files: 5 },
-      { id: 'W02', title: 'Service', depends_on: ['W01'], tags: ['db', 'api'], estimated_files: 8 }
-    ],
-    { verification: { new_tests: 'forbidden', commands: [] } }
-  );
-
-  try {
-    addLesson(stateDir, ctx.config, {
-      pack_id: 'W01',
-      stage: 'VERIFY',
-      severity: 'HIGH',
-      summary: 'Always use explicit column aliases in legacy joins',
-      rule: 'Explicitly alias duplicate columns in SQL queries',
-      tags: ['db'],
-      scope: 'tags'
-    });
-
-    const runDir = path.join(ctx.paths.runsDir, 'W02', 'test-run');
-    const taskPath = buildTaskPrompt(ctx, {
-      pack: ctx.state.packs.W02,
-      packDef: ctx.manifest.packs[1],
-      stage: 'implement',
-      runDir
-    });
-    const content = fs.readFileSync(taskPath, 'utf8');
-    assert.match(content, /TEST POLICY \(`forbidden`\)/);
-    assert.match(content, /L001/);
-    assert.match(content, /Always use explicit column aliases/);
-    assert.match(content, /tags \(db\)/);
-  } finally {
-    fs.rmSync(repoDir, { recursive: true, force: true });
-  }
-});
-
-test('verification drafts require confirmation and get the final package repair count on commit', () => {
-  const { repoDir, ctx } = setupCtx([{ id: 'W1', tags: ['exam'] }, { id: 'W2', tags: ['exam'] }], {
-    budgets: { tier1_max_repairs: 1 },
-    review: { mode: 'none' },
-    verification: { commands: [`${shellQuote(process.execPath)} check.mjs`], retry_once: false },
-    redaction: { extra_patterns: ['private-marker'] }
-  });
+test('lesson cards are Chinese Markdown files that every command reads again', () => {
+  const { repoDir, ctx } = setupCtx([{ id: 'W1', scope_files: ['src/a.mjs'] }]);
   const cli = (...args) => runCli(args, repoDir);
-  const preview = (id) => fs.readFileSync(path.join(cli('dispatch', '--dry-run', '--pack', id).run_dir, 'task.md'), 'utf8');
-  const check = path.join(repoDir, 'check.mjs');
+  const preview = () => fs.readFileSync(path.join(cli('dispatch', '--dry-run').run_dir, 'task.md'), 'utf8');
+  const lessonDir = path.join(repoDir, 'loop-lessons');
   try {
-    fs.writeFileSync(check, "console.error('Missing exam fixture'); process.exitCode = 1;\n");
     cli('next');
-    cli('record', 'implement', '--passed');
-    assert.equal(cli('verify').transition.outcome, 'repair_tier1');
-    const [draft] = cli('lesson', 'list', '--status', 'draft').items;
-    assert.deepEqual([draft.stage, draft.tags, draft.repair_rounds], ['VERIFY', ['exam'], 0]);
-    const next = cli('next');
-    assert.deepEqual(next.injected_lessons, []);
-    for (const output of [next, cli('status')]) {
-      assert.equal(output.lesson_draft_notice, '有 1 条教训草稿待确认');
-      assert.deepEqual(output.lesson_drafts, [{ id: draft.id, summary: draft.summary }]);
+    assert.equal(cli('lesson', 'list').project_notice, '本项目还没有卡片');
+    assert.match(runCliFailure(['lesson', 'add', '--title', '改 src 时先跑格式检查', '--do', '提交前先跑 npm run lint', '--files', 'src/**'], repoDir).stderr, /--human/);
+    assert.match(runCliFailure(['lesson', 'add', '--title', 't', '--do', 'd', '--human', '记住这个'], repoDir).stderr, /至少一项/);
+    assert.match(runCliFailure(['lesson', 'add', '--title', 't', '--do', 'd', '--tags', 'x', '--for', 'qa', '--human', '记住'], repoDir).stderr, /--for/);
+    assert.match(runCliFailure(['record', 'lesson', '--summary', 'old'], repoDir).stderr, /lesson add/);
+    assert.match(runCliFailure(['lesson', 'confirm', '--id', 'L001'], repoDir).stderr, /lesson add/);
+
+    const added = cli('lesson', 'add', '--title', '改 src 时先跑格式检查', '--do', '提交前先跑 npm run lint',
+      '--why', '上次格式不对被退回两次。后来补了检查。', '--files', 'src/**', '--human', '记住这个');
+    const name = 'P001-改-src-时先跑格式检查.md';
+    assert.deepEqual(added.card, { id: 'P001', status: '在用', scope: '本项目', title: '改 src 时先跑格式检查', path: `loop-lessons/${name}` });
+    const file = path.join(lessonDir, name);
+    assert.equal(fs.readFileSync(file, 'utf8'), [
+      '---', '编号: P001', '状态: 在用', '给谁: [开发, 审查]', '对得上文件: [src/**]', '出处: W1 · 人工记录', '你的原话: 记住这个', '---',
+      '# 改 src 时先跑格式检查', '', '## 要怎么做', '提交前先跑 npm run lint', '', '## 为什么', '上次格式不对被退回两次。后来补了检查。', ''
+    ].join('\n'));
+    const brief = preview();
+    assert.match(brief, /不要改 `loop-lessons\/` 里的错题卡片/);
+    assert.match(brief, /## 这个项目以前踩过的坑（照着做）\r?\n- \*\*P001\*\* 改 src 时先跑格式检查。要怎么做：提交前先跑 npm run lint 为什么：上次格式不对被退回两次。（卡片：`loop-lessons\/P001-改-src-时先跑格式检查\.md`）/);
+    assert.doesNotMatch(brief, /Injected Lessons/);
+
+    // A hand edit applies at once, and the prepared brief is rebuilt without the card.
+    fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace('状态: 在用', '状态: 停用\n停用原因: 测试'));
+    assert.equal(cli('lesson', 'list').project[0].status, '停用（测试）');
+    assert.doesNotMatch(preview(), /P001/);
+
+    // A broken card is skipped and named, and its number is not reused.
+    fs.writeFileSync(path.join(lessonDir, 'P009-坏.md'), '随便写的\n');
+    for (const output of [cli('status'), cli('next'), cli('lesson', 'list')]) {
+      assert.ok(output.warnings.some((warning) => /P009-坏\.md 格式不对，已跳过/.test(warning)), JSON.stringify(output.warnings));
     }
-    assert.doesNotMatch(preview('W2'), /L001|Injected Lessons/);
+    assert.equal(cli('lesson', 'add', '--title', '查标签', '--do', '照做', '--tags', 'core', '--for', 'review', '--human', '记住').card.id, 'P010');
+    const disabled = cli('lesson', 'disable', '--id', 'P010', '--reason', '规矩过时');
+    assert.equal(disabled.card.status, '停用（规矩过时）');
+    assert.match(fs.readFileSync(path.join(lessonDir, 'P010-查标签.md'), 'utf8'), /状态: 停用\n停用原因: 规矩过时\n给谁: \[审查\]\n/);
+    assert.match(runCliFailure(['lesson', 'disable', '--id', 'P404', '--reason', 'x'], repoDir).stderr, /没有编号为 P404 的卡片/);
 
-    assert.equal(cli('record', 'implement', '--failed', '--rule', 'Inspect the fixture').outcome, 'escalated_tier2');
-    const implementation = cli('lesson', 'list', '--status', 'draft').items[1];
-    assert.deepEqual([implementation.stage, implementation.tags, implementation.repair_rounds, implementation.rule],
-      ['IMPLEMENT', ['exam'], 1, 'Inspect the fixture']);
-    assert.match(runCliFailure(['lesson', 'confirm', '--id', draft.id, '--scope', 'tags'], repoDir).stderr, /--rule/);
-    const confirmed = cli('lesson', 'confirm', '--id', draft.id, '--rule', 'Seed the exam fixture', '--scope', 'tags',
-      '--root-cause', 'Missing fixture in private-marker');
-    assert.deepEqual([confirmed.status, confirmed.scope_tags], ['confirmed', ['exam']]);
-    assert.equal(confirmed.root_cause, 'Missing fixture in [REDACTED:INTERNAL]');
-    assert.match(preview('W2'), /L001.*tags \(exam\).*Seed the exam fixture/);
-    assert.equal(cli('next').lesson_draft_notice, '有 1 条教训草稿待确认');
-
-    fs.writeFileSync(check, 'process.exitCode = 0;\n');
-    cli('record', 'implement', '--passed');
-    assert.equal(cli('verify').transition.outcome, 'ready_to_commit');
-    cli('record', 'commit', '--sha', '333333333333');
-    const items = readJsonSafe(ctx.paths.lessonsJsonPath).items;
-    assert.deepEqual(items.map(({ status, repair_rounds, fixed_by }) => [status, repair_rounds, fixed_by]),
-      [['confirmed', 2, 'W1'], ['draft', 2, 'W1']]);
-    assert.ok(items.every(({ closed_at }) => Number.isFinite(Date.parse(closed_at))));
-    assert.deepEqual(cli('next').injected_lessons.map(({ id }) => id), [draft.id]);
-    const table = fs.readFileSync(ctx.paths.lessonsMdPath, 'utf8');
-    assert.match(table, /Status \| Scope \| Feature Tags \| Repair Rounds/);
-    assert.match(table, /confirmed \| tags \(exam\) \| exam \| 2/);
-    const event = readEvents(ctx.paths.eventsPath).find(({ type }) => type === 'lesson_confirmed');
-    assert.deepEqual([event.lesson_id, event.previous_status, event.rule, event.root_cause],
-      [draft.id, 'draft', confirmed.rule, confirmed.root_cause]);
-  } finally {
-    fs.rmSync(repoDir, { recursive: true, force: true });
-  }
-});
-
-test('lesson scopes match feature tags, preserve origin package priority and stop injecting disabled rules', () => {
-  const { repoDir, ctx } = setupCtx([{ id: 'W1', tags: ['notification'] }, { id: 'W2', tags: ['EXAM'] }]);
-  const cli = (...args) => runCli(args, repoDir);
-  const preview = (id) => fs.readFileSync(path.join(cli('dispatch', '--dry-run', '--pack', id).run_dir, 'task.md'), 'utf8');
-  try {
-    const global = cli('record', 'lesson', '--pack', 'GLOBAL', '--summary', 'Use stable test inputs', '--rule', 'Seed the generator', '--scope', 'global');
-    const draft = cli('record', 'lesson', '--pack', 'GLOBAL', '--summary', 'Use a fixed test date', '--rule', 'Pin the clock');
-    assert.equal(draft.status, 'draft');
-    assert.match(runCliFailure(['lesson', 'confirm', '--id', draft.id, '--rule', 'Freeze time', '--scope', 'tags'], repoDir).stderr, /requires --tags/);
-    const exam = cli('lesson', 'confirm', '--id', draft.id, '--scope', 'tags', '--tags', 'exam, quiz', '--rule', 'Freeze time');
-    assert.deepEqual(exam.scope_tags, ['exam', 'quiz']);
-    assert.match(preview('W2'), /L002.*tags \(exam, quiz\).*Freeze time[\s\S]*L001.*global.*Seed the generator/);
-    assert.match(preview('W1'), /L001.*Seed the generator/);
-    assert.doesNotMatch(preview('W1'), /L002|Freeze time/);
-
-    const own = cli('record', 'lesson', '--pack', 'W1', '--tags', 'exam', '--summary', 'Check the delivery time', '--rule', 'Use UTC', '--scope', 'tags');
-    assert.equal(own.status, 'confirmed');
-    assert.deepEqual(cli('next').injected_lessons.map(({ id }) => id), [own.id, global.id]);
-    const disabled = cli('lesson', 'disable', '--id', global.id, '--reason', 'The generator always uses a fixed seed');
-    assert.equal(disabled.disabled_reason, 'The generator always uses a fixed seed');
-    assert.deepEqual(cli('lesson', 'list', '--status', 'disabled').items, [disabled]);
-    const notification = preview('W1');
-    assert.match(notification, /L003.*Use UTC/);
-    for (const task of [preview('W2'), notification]) assert.doesNotMatch(task, /L001|Seed the generator/);
-    assert.match(preview('W2'), /L002.*Freeze time/);
     const events = readEvents(ctx.paths.eventsPath);
-    assert.ok(events.some(({ type, lesson_id, reason }) => type === 'lesson_disabled' && lesson_id === global.id && reason === disabled.disabled_reason));
-    assert.ok(events.some(({ type, status, count }) => type === 'lesson_listed' && status === 'disabled' && count === 1));
+    assert.deepEqual(events.filter(({ type }) => type === 'lesson_added').map(({ lesson_id: id, by }) => [id, by]), [['P001', 'human'], ['P010', 'human']]);
+    assert.ok(events.some(({ type, lesson_id: id, reason }) => type === 'lesson_disabled' && id === 'P010' && reason === '规矩过时'));
   } finally {
     fs.rmSync(repoDir, { recursive: true, force: true });
   }
 });
 
-test('legacy lessons are read in place and injection is capped in priority and recency order', () => {
-  const { repoDir, ctx } = setupCtx([{ id: 'W', tags: ['exam'] }]);
+test('sharing a card needs the human\'s words and moves it to the shared folder named in the settings', () => {
+  const { repoDir } = setupCtx([{ id: 'W1' }]);
   const cli = (...args) => runCli(args, repoDir);
-  const legacy = (number, fields = {}) => ({
-    id: `L${String(number).padStart(3, '0')}`, status: 'OPEN', pack_id: 'OLD', tags: [],
-    summary: `Legacy lesson ${number}`, rule: 'Repeat this check', created_at: new Date(number * 1000).toISOString(), ...fields
-  });
+  const home = process.env.GROW_LOOP_HOME;
+  const vaultRoot = makeTempDir('grow-loop-vault-');
+  const vault = path.join(vaultRoot, '错题本');
   try {
-    const items = [legacy(1, { pack_id: 'W', tags: ['notification'] }), legacy(2, { tags: ['exam'], status: 'CLOSED' }),
-      legacy(3, { rule: '' }), ...Array.from({ length: 8 }, (_, index) => legacy(index + 4))];
-    writeJsonAtomic(ctx.paths.lessonsJsonPath, { next_id: 12, items });
-    const original = fs.readFileSync(ctx.paths.lessonsJsonPath, 'utf8');
-    const next = cli('next');
-    assert.deepEqual(next.lesson_drafts, [{ id: 'L003', summary: 'Legacy lesson 3' }]);
-    assert.deepEqual(next.injected_lessons.map(({ id }) => id), ['L001', 'L002', 'L011', 'L010', 'L009', 'L008', 'L007', 'L006']);
-    assert.equal(fs.readFileSync(ctx.paths.lessonsJsonPath, 'utf8'), original);
+    fs.writeFileSync(path.join(home, 'settings.json'), JSON.stringify({ shared_lessons_dir: vault }));
+    cli('next');
+    const added = cli('lesson', 'add', '--title', 'agy 不能跑命令', '--do', '只用读写文件的工具', '--tool', 'AGY', '--human', '记住这个');
+    assert.equal(added.card.suggest_share, true);
+    assert.equal(cli('status', '--format', 'shell').lessons.pending_share, 1);
+    assert.match(fs.readFileSync(path.join(repoDir, 'loop-lessons', 'P001-agy-不能跑命令.md'), 'utf8'), /工具: agy\n给谁: \[开发, 审查\]\n建议共用: 是\n/);
+    assert.match(runCliFailure(['lesson', 'share', '--id', 'P001'], repoDir).stderr, /要附上人的原话/);
+    assert.match(runCliFailure(['lesson', 'share', '--id', 'P001', '--human', '  '], repoDir).stderr, /要附上人的原话/);
 
-    cli('lesson', 'confirm', '--id', 'L003', '--scope', 'global', '--rule', 'Recheck separately');
-    cli('lesson', 'disable', '--id', 'L002', '--reason', 'Rule retired');
-    const updated = readJsonSafe(ctx.paths.lessonsJsonPath).items;
-    assert.deepEqual([updated[0], ...updated.slice(3)], [items[0], ...items.slice(3)]);
-    assert.deepEqual([updated[2].status, updated[2].scope], ['confirmed', 'global']);
-    assert.deepEqual([updated[1].status, updated[1].scope, updated[1].scope_tags], ['disabled', 'tags', ['exam']]);
+    const shared = cli('lesson', 'share', '--id', 'P001', '--human', '同意 P001 共用');
+    assert.deepEqual([shared.card.id, shared.card.scope], ['S001', '共用']);
+    assert.deepEqual(fs.readdirSync(vault), ['S001-agy-不能跑命令.md']);
+    const text = fs.readFileSync(path.join(vault, 'S001-agy-不能跑命令.md'), 'utf8');
+    assert.match(text, /编号: S001\n/);
+    assert.match(text, /出处: W1 · 人工记录 · 原编号 P001\n你的原话: 同意 P001 共用\n/);
+    assert.doesNotMatch(text, /建议共用/);
+    assert.equal(fs.existsSync(path.join(home, 'lessons')), false);
+    assert.deepEqual(fs.readdirSync(path.join(repoDir, 'loop-lessons')), []);
+    assert.match(runCliFailure(['lesson', 'share', '--id', 'S001', '--human', '再共用一次'], repoDir).stderr, /已经是共用的卡片/);
+    const list = cli('lesson', 'list');
+    assert.deepEqual([list.project, list.shared.map(({ id }) => id)], [[], ['S001']]);
+    assert.equal(cli('status', '--format', 'shell').lessons.pending_share, 0);
+  } finally {
+    fs.rmSync(path.join(home, 'settings.json'), { force: true });
+    fs.rmSync(repoDir, { recursive: true, force: true });
+    fs.rmSync(vaultRoot, { recursive: true, force: true });
+  }
+});
+
+test('briefs carry at most five cards: the executor\'s tool first, then files, then tags, each for its role', () => {
+  assert.equal(patternsOverlap('src/**', 'src/a.mjs'), true);
+  assert.equal(patternsOverlap('src/a.mjs', 'src/**'), true);
+  assert.equal(patternsOverlap('src/a', 'src/ab.mjs'), false);
+  assert.equal(patternsOverlap('src/a', 'src/a/b.mjs'), true);
+  assert.equal(patternsOverlap('src/a*', 'src/ab.mjs'), true);
+  assert.equal(patternsOverlap('src/main/', 'src/main/x.ts'), true);
+  assert.equal(patternsOverlap('docs/**', 'src/a.mjs'), false);
+  assert.equal(patternsOverlap('src\\ui\\**', './src/ui/a.ts'), true);
+
+  const { repoDir, ctx } = setupCtx([{ id: 'W', scope_files: ['src/ui/canvas.ts'], tags: ['town'] }], {
+    executors: {
+      'tier1-cli': { kind: 'self', label: 'agy mock', tool: 'agy' },
+      'reviewer-cli': { ...FIXTURE_REVIEWER, tool: 'codex' }
+    }
+  });
+  const sharedDir = path.join(process.env.GROW_LOOP_HOME, 'lessons');
+  try {
+    const add = (title, fields) => addProjectCard(ctx, { title, do: '照做', source: 'fixture', ...fields });
+    add('agy 的规矩', { tool: 'agy' });
+    add('codex 的规矩', { tool: 'codex' });
+    add('整个 src', { files: ['src/**'] });
+    add('界面目录', { files: ['src/ui/**'] });
+    add('画布文件', { files: ['src/ui/canvas.ts'] });
+    add('小镇一', { tags: ['town'] });
+    add('小镇二', { tags: ['town'] });
+    add('小镇三', { tags: ['TOWN'] });
+    add('文档', { files: ['docs/**'] });
+    add('只给审查', { files: ['src/**'], for: ['review'] });
+    fs.mkdirSync(sharedDir, { recursive: true });
+    fs.writeFileSync(path.join(sharedDir, 'S001-agy.md'), '---\n编号: S001\n状态: 在用\n工具: agy\n出处: fixture\n---\n# 共用的 agy 规矩\n\n## 要怎么做\n照做\n');
+
+    const pick = (role, instance) => selectCards(ctx, ctx.manifest.packs[0], { role, instance }).map(({ id }) => id);
+    assert.deepEqual(pick('dev', 'tier1-cli'), ['P001', 'S001', 'P005', 'P004', 'P003']);
+    assert.deepEqual(pick('review', 'reviewer-cli'), ['P002', 'P010', 'P005', 'P004', 'P003']);
+    // No tool cards for an executor of another tool: tag matches fill in after the file matches.
+    assert.deepEqual(pick('dev', 'tier2-cli'), ['P005', 'P004', 'P003', 'P008', 'P007']);
+    assert.deepEqual(runCli(['next'], repoDir).injected_lessons.map(({ id }) => id), ['P001', 'S001', 'P005', 'P004', 'P003']);
+
+    const runDir = path.join(ctx.paths.runsDir, 'W', 'brief');
+    const brief = fs.readFileSync(buildTaskPrompt(ctx, { pack: ctx.state.packs.W, packDef: ctx.manifest.packs[0], stage: 'implement', runDir, instance: 'tier1-cli' }), 'utf8');
+    const section = brief.split('## 这个项目以前踩过的坑（照着做）')[1].trim().split(/\r?\n/);
+    assert.equal(section.length, 5);
+    assert.match(section[1], /^- \*\*S001\*\* 共用的 agy 规矩。要怎么做：照做（卡片：`.+\/S001-agy\.md`）$/);
+  } finally {
+    fs.rmSync(sharedDir, { recursive: true, force: true });
+    fs.rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
+test('旧错题本提醒: the old lessons.json is no longer read and next says so once', () => {
+  const { repoDir, ctx } = setupCtx([{ id: 'W', tags: ['exam'] }]);
+  try {
+    writeJsonAtomic(ctx.paths.lessonsJsonPath, { next_id: 4, items: [
+      { id: 'L001', status: 'confirmed', rule: 'Seed the fixture', scope: 'global', summary: 'Seed data missing' },
+      { id: 'L002', status: 'OPEN', rule: 'Pin the clock', tags: ['exam'], summary: 'Date drift' },
+      { id: 'L003', status: 'disabled', rule: 'Old', summary: 'Retired' }
+    ] });
+    const original = fs.readFileSync(ctx.paths.lessonsJsonPath, 'utf8');
+    const first = runCli(['next'], repoDir);
+    assert.match(first.lesson_notice, /^旧错题本 \.loop\/lessons\.json 不再使用（里面有 2 条），以后的规矩放在 loop-lessons\/ 里一条一张卡片。怎么搬见 CHANGELOG 0\.3\.0 一节。$/);
+    assert.deepEqual(first.injected_lessons, []);
+    assert.equal(runCli(['next'], repoDir).lesson_notice, undefined);
+    assert.equal(fs.readFileSync(ctx.paths.lessonsJsonPath, 'utf8'), original);
+  } finally {
+    fs.rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
+test('a review card goes into the package commit without counting as out of scope or changed after review', () => {
+  const { repoDir, ctx } = setupCtx([{ id: 'W', scope_files: ['src/app.mjs'] }], { verification: { commands: [] } });
+  const cli = (...args) => runCli(args, repoDir);
+  try {
+    fixtureGit(repoDir, 'init', '-q');
+    fs.mkdirSync(path.join(repoDir, 'src'));
+    fs.writeFileSync(path.join(repoDir, 'src', 'app.mjs'), 'export const a = 1;\n');
+    fs.writeFileSync(path.join(repoDir, '.gitignore'), '.loop/\n');
+    fixtureCommit(repoDir, 'base', '.gitignore', 'src/app.mjs');
+    cli('next');
+    fs.writeFileSync(path.join(repoDir, 'src', 'app.mjs'), 'export const a = 2;\n');
+    cli('record', 'implement', '--passed');
+    cli('record', 'verify', '--passed');
+    const finding = { severity: 'HIGH', title: '改了值没更新调用方', locator: 'src/app.mjs:1', detail: '调用方还按 1 算。', rule: '下次改导出的值时先搜一遍调用方' };
+    const once = { severity: 'HIGH', title: '一次性的拼写错', locator: 'src/app.mjs:1' };
+    assert.equal(cli(...reviewArgs('fail', [finding, once])).outcome, 'repair_tier1');
+    const [card, ...others] = loadCards(ctx).project;
+    assert.deepEqual(others, []);
+    assert.deepEqual([card.id, card.title, card.do, card.why, card.files, card.for],
+      ['P001', finding.title, finding.rule, finding.detail, ['src/**'], ['dev', 'review']]);
+    assert.match(card.source, /^W 一档第 1 次审查 · reviewer-cli（reviewer-mock-model）/);
+
+    // The card written between runs is not an out-of-scope change of the repair.
+    fs.writeFileSync(path.join(repoDir, 'src', 'app.mjs'), 'export const a = 3;\n');
+    assert.equal(cli('record', 'implement', '--passed').outcome, 'ready_for_verify');
+    cli('record', 'verify', '--passed');
+    assert.equal(cli(...reviewArgs('pass')).outcome, 'review_passed');
+    fixtureCommit(repoDir, 'W', 'src/app.mjs', 'loop-lessons');
+    assert.equal(cli('record', 'commit', '--from-git').outcome, 'committed');
+    const pack = readJsonSafe(ctx.paths.statePath).packs.W;
+    assert.ok(pack.commit.changed_files.includes(card.path), JSON.stringify(pack.commit.changed_files));
+    assert.equal(pack.passed_by.kind, 'review');
+    assert.equal(pack.passed_by.changed_after_review, undefined);
+    // Committing does not settle the card.
+    assert.equal(loadCards(ctx).project[0].status, 'active');
+    const report = execFileSync(process.execPath, [CLI_PATH, 'report'], { cwd: repoDir, encoding: 'utf8', env: { ...process.env, GROW_LOOP_STATE_DIR: '' } });
+    assert.match(report, /- 这次新加：P001「改了值没更新调用方」（W · reviewer-cli 审查写的）\n/);
+    assert.match(report, /- 每包用了哪几条：无\n/);
   } finally {
     fs.rmSync(repoDir, { recursive: true, force: true });
   }
@@ -4089,19 +4146,20 @@ test('full CLI E2E flow: init -> probe -> next -> dispatch dry-run -> record -> 
     assert.equal(c1.outcome, 'committed');
     assert.equal(c1.next_pack_id, 'W02');
 
-    // 4. W02 cycle (with 1 lesson + secret string to verify redaction end-to-end)
+    // 4. W02 cycle (with 1 lesson card + secret string to verify redaction end-to-end)
     runCli([
-      'record', 'lesson', '--repo', repoDir,
-      '--pack', 'W01', '--severity', 'HIGH',
-      '--summary', 'Avoid leaking sk-secretkey123456789012345 in logs',
-      '--rule', 'Always redact tokens', '--scope', 'tags', '--tags', 'core'
+      'lesson', 'add', '--repo', repoDir,
+      '--title', 'Avoid leaking sk-secretkey123456789012345 in logs',
+      '--do', 'Always redact tokens', '--tags', 'core', '--human', 'remember this'
     ]);
 
     const n2 = runCli(['next', '--repo', repoDir]);
     assert.equal(n2.action, 'IMPLEMENT');
     assert.equal(n2.pack_id, 'W02');
     assert.equal(n2.injected_lessons.length, 1);
-    assert.doesNotMatch(n2.injected_lessons[0].summary, /sk-secretkey/);
+    assert.doesNotMatch(n2.injected_lessons[0].title, /sk-secretkey/);
+    const cardFile = path.join(repoDir, n2.injected_lessons[0].path);
+    assert.doesNotMatch(fs.readFileSync(cardFile, 'utf8'), /sk-secretkey/);
 
     fs.writeFileSync(path.join(repoDir, 'index.js'), 'import { hello } from "./hello.js";\nconsole.log(hello("world"));\n', 'utf8');
     runCli(['record', 'implement', '--repo', repoDir, '--passed', '--summary', 'Added index.js']);
@@ -4555,7 +4613,7 @@ test('out-of-scope changes are measured from startup and expand requires a recor
     assert.deepEqual(paused.gate.out_of_scope_files, files);
     const { status, tier1_repairs, tier2_repairs, last_verify } = saved();
     assert.deepEqual([status, tier1_repairs, tier2_repairs, last_verify], ['PAUSED_FOR_HUMAN', 0, 0, null]);
-    assert.deepEqual(readJsonSafe(ctx.paths.lessonsJsonPath, { items: [] }).items, []);
+    assert.equal(fs.existsSync(path.join(ctx.state.repo_dir, 'loop-lessons')), false);
     assert.deepEqual(readEvents(ctx.paths.eventsPath).find(({ type }) => type === 'out_of_scope_detected').files, files);
     assert.deepEqual(cli('status', '--format', 'shell').question, paused.question);
     assert.equal(paused.question.kind, 'OUT_OF_SCOPE_CHANGE');
@@ -5810,13 +5868,14 @@ test('a wrong review finding can be withdrawn only with evidence the CLI can che
     cli('record', 'verify', '--passed', '--allow-self-report');
     assert.match(fail('review', 'withdraw', '--finding', '1', '--missing-locator', '--reason', 'x').stderr, /只能在审查没过、还没派修复之前撤回/);
     fs.writeFileSync(report, reviewMarkdown('fail', [
-      { severity: 'HIGH', title: 'Old API left in legacy.txt', locator: 'src/legacy.txt#oldApi' },
+      { severity: 'HIGH', title: 'Old API left in legacy.txt', locator: 'src/legacy.txt#oldApi', rule: '下次删旧接口时搜一遍 legacy 目录' },
       { severity: 'HIGH', title: 'No empty-input check', locator: 'app.txt' },
-      { severity: 'HIGH', title: 'Missing retry', locator: 'Retry.run' }
+      { severity: 'HIGH', title: 'Missing retry', locator: 'Retry.run', rule: '下次调外部服务时加重试' }
     ]));
     cli('record', 'review', '--report', report, '--reviewer', 'reviewer-cli');
     assert.equal(readJsonSafe(ctx.paths.statePath).packs.W.tier1_repairs, 1);
-    assert.equal(readJsonSafe(ctx.paths.lessonsJsonPath).items.length, 3);
+    const cardIds = () => loadCards(ctx).project.map(({ id }) => id);
+    assert.deepEqual(cardIds(), ['P001', 'P002']);
 
     const withdraw = (...args) => ['review', 'withdraw', ...args, '--reason', '审错了'];
     assert.match(fail(...withdraw('--finding', '2', '--missing-locator')).stderr, /这个文件存在，不能用这个理由撤：app\.txt/);
@@ -5826,11 +5885,12 @@ test('a wrong review finding can be withdrawn only with evidence the CLI can che
     fs.writeFileSync(quote, 'a line nobody wrote\n');
     assert.match(fail(...withdraw('--finding', '2', '--diff-quote', quote)).stderr, /贴的这几行不在本包的改动里：a line nobody wrote/);
 
-    // Partial: the repair stays, without the withdrawn finding and its lesson.
+    // Partial: the repair stays, without the withdrawn finding and its card.
     assert.equal(cli(...withdraw('--finding', '1', '--missing-locator')).remaining, 2);
     let pack = readJsonSafe(ctx.paths.statePath).packs.W;
     assert.deepEqual(pack.pending_blocking_findings.map(({ title }) => title), ['No empty-input check', 'Missing retry']);
-    assert.equal(readJsonSafe(ctx.paths.lessonsJsonPath).items.length, 2);
+    assert.deepEqual(cardIds(), ['P002']);
+    assert.ok(readEvents(ctx.paths.eventsPath).some(({ type, lesson_id: id, reason }) => type === 'lesson_removed' && id === 'P001' && reason === 'finding_withdrawn'));
     const repair = fs.readFileSync(path.join(cli('dispatch', '--dry-run').run_dir, 'task.md'), 'utf8');
     assert.doesNotMatch(repair, /Old API left in legacy\.txt/);
 
@@ -5844,7 +5904,7 @@ test('a wrong review finding can be withdrawn only with evidence the CLI can che
     assert.deepEqual([all.outcome, all.withdrawn], ['review_passed', 3]);
     pack = readJsonSafe(ctx.paths.statePath).packs.W;
     assert.deepEqual([pack.status, pack.tier1_repairs, pack.repair_rounds ?? 0, pack.review_rounds], ['READY_TO_COMMIT', 0, 0, 1]);
-    assert.equal(readJsonSafe(ctx.paths.lessonsJsonPath).items.length, 0);
+    assert.deepEqual(cardIds(), []);
     assert.match(runCliText(['report'], repoDir), /- W 撤回 3 条审查意见：「Old API left in legacy\.txt」（审错了）/);
     fixtureCommit(repoDir, 'W', 'app.txt');
     cli('record', 'commit', '--from-git');

@@ -1,7 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { ensureDir, getStatePaths, readVerificationBaseline } from './state.mjs';
-import { formatLessonScope, inRoundTechDebt, selectLessonsForPack } from './lessons.mjs';
+import { inRoundTechDebt } from './tech-debt.mjs';
+import { lessonDirs, loadCards, selectCards } from './lesson-cards.mjs';
 import { buildRedactor } from './redact.mjs';
 import { getBudgets, getRepairRounds, getTierReviews, isClosureReview, tierKey, tierReviewLimit } from './router.mjs';
 import { getVerificationPlan } from './verify.mjs';
@@ -20,7 +21,7 @@ const briefFields = {
 const emptyReport = /^(?:无|没有|暂无)[。.!！]?$/;
 export const completionSections = { reason: '原因', solution: '怎么解决的', verification: '怎么验证的' };
 // Bump when the brief format changes, so a brief prepared by an older version is rebuilt.
-export const TASK_BRIEF_FORMAT = 4;
+export const TASK_BRIEF_FORMAT = 5;
 
 function textItems(value) {
   return Array.isArray(value) ? value.filter((item) => typeof item === 'string' && item.trim()) : [];
@@ -300,6 +301,32 @@ function addReviewFindings(lines, heading, findings, instruction) {
   lines.push('');
 }
 
+function firstSentence(text) {
+  const line = String(text ?? '').replace(/\s+/g, ' ').trim();
+  return line.match(/^.*?(?:[。！？]|[.!?](?=\s|$))/)?.[0] ?? line;
+}
+
+function addLessonCards(lines, cards) {
+  if (!cards.length) return;
+  lines.push('', '## 这个项目以前踩过的坑（照着做）');
+  for (const card of cards) {
+    const why = firstSentence(card.why);
+    lines.push(`- **${card.id}** ${card.title}。要怎么做：${card.do.replace(/\s*\n\s*/g, ' ')}${why ? ` 为什么：${why}` : ''}（卡片：\`${card.path}\`）`);
+  }
+}
+
+function addRuleGuidance(lines, ctx) {
+  const { project, projectRel } = loadCards(ctx);
+  const active = project.filter(({ status }) => status === 'active');
+  lines.push('', '`rule` 是「下次怎么做」，写了就会变成这个项目的错题卡片，以后对得上的包都会带着。只给挡住的问题写，而且只在以后别的包也可能再犯时写：写成「下次……」开头的一句话，说清下次该怎么做。一次性的 bug 不写，留空。');
+  if (active.length) {
+    lines.push(`这个项目已经有下面这些卡片（在 \`${projectRel}/\`），意思一样的不要再写：`);
+    lines.push(...active.map((card) => `- ${card.id} ${card.title}`));
+  } else {
+    lines.push('这个项目还没有卡片。');
+  }
+}
+
 /**
  * Build a bounded, self-contained UTF-8 task prompt for an executor or reviewer run.
  * Executors do NOT inherit the coordinator's chat history, so this injects only:
@@ -308,7 +335,7 @@ function addReviewFindings(lines, heading, findings, instruction) {
  * - Relevant high-signal lessons from earlier packages ("grow")
  * - Blocking findings to fix (in REPAIR mode) or Round-2 non-divergent closure scope (in REVIEW R2)
  */
-export function buildTaskPrompt(ctx, { pack, packDef, stage, runDir }) {
+export function buildTaskPrompt(ctx, { pack, packDef, stage, runDir, instance }) {
   const { stateDir, config, state } = ctx;
   const budgets = getBudgets(config);
   const redactor = buildRedactor(config?.redaction?.extra_patterns || []);
@@ -362,7 +389,7 @@ export function buildTaskPrompt(ctx, { pack, packDef, stage, runDir }) {
     lines.push('```json');
     const exampleSeverity = ['LOW', 'MEDIUM', 'HIGH', 'BLOCKER'].find((severity) => !budgets.blockingSeverities.has(severity));
     const exampleFindings = exampleSeverity
-      ? [{ severity: exampleSeverity, title: '...', locator: 'File.ext#Class.method', detail: '...', rule: '...' }]
+      ? [{ severity: exampleSeverity, title: '...', locator: 'File.ext#Class.method', detail: '...', rule: '' }]
       : [];
     const acceptance = packAcceptance(packDef).filter(({ checker }) => checker !== 'human')
       .map(({ id }) => ({ id, result: 'pass', evidence: '在哪核对到的', note: '' }));
@@ -371,6 +398,7 @@ export function buildTaskPrompt(ctx, { pack, packDef, stage, runDir }) {
     if (acceptance.length) {
       lines.push('', '`acceptance` 要包含「验收标准」里每一条不是人验的验收，漏一条报告会被退回。`fail` 和 `no_evidence` 会自动算成挡住的问题，不用再写进 `findings`。');
     }
+    addRuleGuidance(lines, ctx);
   } else {
     const continuation = pack.continue_pending;
     const isRepair = getRepairRounds(pack) > 0;
@@ -394,6 +422,7 @@ export function buildTaskPrompt(ctx, { pack, packDef, stage, runDir }) {
     lines.push('- Do NOT `git commit`, `git push`, merge branches, deploy, send external messages, or modify global user CLI configs.');
     lines.push('- Do NOT echo credentials, tokens, passwords, or internal addresses.');
     lines.push('- 做不到就按下面的格式写「没做完」停下。不许删测试、放宽或注释掉断言、跳过测试，也不许用假数据或桩代码冒充完成。');
+    lines.push(`- 不要改 \`${lessonDirs(ctx).projectRel}/\` 里的错题卡片，那是 loop 自己维护的。`);
 
     const newTests = config?.verification?.new_tests || 'optional';
     if (newTests === 'forbidden') {
@@ -506,13 +535,7 @@ export function buildTaskPrompt(ctx, { pack, packDef, stage, runDir }) {
     lines.push('', '`## 怎么验证的` 按验收逐条写，每条一行，格式为 `- AC1：做了什么，看到什么，证据在哪`：命令输出贴最后几行，截图和文件写路径。没做的那条写「没做」和原因；人验的不用写。');
   }
 
-  const lessons = selectLessonsForPack(stateDir, packDef);
-  if (lessons.length) {
-    lines.push('', '## Injected Lessons from Prior Runs (Do Not Repeat)');
-    for (const lesson of lessons) {
-      lines.push(`- **${lesson.id}** (${lesson.pack_id}/${lesson.stage} · ${formatLessonScope(lesson)}): ${lesson.summary} → **Rule**: ${lesson.rule}`);
-    }
-  }
+  addLessonCards(lines, selectCards(ctx, packDef, { role: stage === 'review' ? 'review' : 'dev', instance }));
 
   ensureDir(runDir);
   const taskPath = path.join(runDir, 'task.md');

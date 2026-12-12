@@ -32,7 +32,7 @@ The implementation brief forbids deleting tests, loosening or commenting out ass
 `grow-loop verify` runs the global `verification.commands`, then the package's `verify_commands`, then the optional full-suite `verification.baseline` command. Each attempt stops at the first failing command. Exit codes and logs are saved under the package's run directory.
 
 - **Retry.** With `verification.retry_once` (default `true`), a failed attempt reruns the whole sequence once. A pass on the second attempt is recorded as `flaky`, with no repair charge and no lesson.
-- **Environment failures.** `grow-loop verify --mark-env "<reason>"` is accepted before the repair dispatch. It reverses that failure's repair charge, routing change, and lesson, then reruns the checks.
+- **Environment failures.** `grow-loop verify --mark-env "<reason>"` is accepted before the repair dispatch. It reverses that failure's repair charge and routing change, then reruns the checks.
 - **Baseline.** The full-suite command is checked against `baseline.json`, recorded by `grow-loop verify --record-baseline`. Only failures outside that list fail verification. A timeout, or a nonzero exit with no recognized test names, also fails. Tests that now pass are reported under `baseline.fixed` and removed from the baseline when the package's commit is recorded, so the list only shrinks. [Baseline settings](UPSTREAM-BRIDGE.md#verification-settings)
 - **Self-reported results.** With commands configured, `record verify --passed` requires `--allow-self-report` and appears as `自报` in evidence.
 
@@ -51,28 +51,32 @@ The package's acceptance criteria are the contract. Both the implementation and 
 - When `tier1` uses its reviews with blocking findings left, the package escalates to `tier2` if a `tier2` repair remains, and `tier2` starts with its own reviews. When `tier2` uses its reviews, the package pauses at `REVIEW_CAP_REACHED`. `repair` there (“再修一轮”) grants exactly one more repair, verification and review on that tier; if that round fails, the package comes back to the human instead of repairing again. The same holds for `repair` at `BUDGET_EXCEEDED`. `commit` sends the package to commit and requires the human's words, which go on the commit record. If the human approves the commit, remaining in-round items become pending debt.
 - Review counts only go up. A package recorded before 0.2.6 counts its earlier reviews against `tier1`; its `tier2` starts at 0.
 - The reviewer is checked before a review is dispatched and when a report is recorded: not the coordinator (`self` or an instance of kind `self`), not an instance that implemented the package, and with a `model` in the config. A dispatch pauses at `REVIEWER_INVALID` (fix the config and `retry`, or switch to an instance that qualifies); a report from an unqualified reviewer is refused. Neither uses a review.
-- A blocking finding that is plainly wrong can be withdrawn before the repair is dispatched (or at `REVIEW_CAP_REACHED`) with `grow-loop review withdraw --finding <n> --reason "<text>"` and checked evidence: `--missing-locator` when the finding's file path (with a directory part) does not exist, or `--diff-quote <file>` with lines the package added that answer it. A withdrawn finding leaves the repair brief and its lesson draft is removed. Withdrawing every blocking finding undoes that review's repair charge and sends the package to commit; the commit record says how many were withdrawn. Each withdrawal is listed in the progress report and the evidence pack.
+- A blocking finding that is plainly wrong can be withdrawn before the repair is dispatched (or at `REVIEW_CAP_REACHED`) with `grow-loop review withdraw --finding <n> --reason "<text>"` and checked evidence: `--missing-locator` when the finding's file path (with a directory part) does not exist, or `--diff-quote <file>` with lines the package added that answer it. A withdrawn finding leaves the repair brief and its lesson card is deleted. Withdrawing every blocking finding undoes that review's repair charge and sends the package to commit; the commit record says how many were withdrawn. Each withdrawal is listed in the progress report and the evidence pack.
 - The CLI reads the report an external reviewer returns. A report that fails validation leaves the package in `REVIEW` without using a round. [Report format](ADAPTER-SPEC.md#closing-review-reports)
 
 ## 5. Lessons
 
-Implementation failures, verification failures, and blocking review findings create lesson drafts. A draft is not injected until it is confirmed with a rule and a scope (`global`, or `tags` with at least one tag). Each task brief includes up to eight confirmed lessons: the package's own first, then lessons whose tags match, then global lessons, newest first within each group. Disabled lessons stay in the store with their reason.
+Each lesson is a Markdown card. Property lines between `---` come first: 编号, 状态 (在用 or 停用), 给谁 (开发, 审查), 对得上文件, 对得上标签, 工具 and 出处, plus 停用原因, 建议共用 and 你的原话 when they apply. Then come `# <什么情况>`, `## 要怎么做` and `## 为什么`. Project cards (`P001`, …) live in `lessons.project_dir` of the configuration, by default `loop-lessons/` in the repository, and are committed with the package. Shared cards (`S001`, …) live in `shared_lessons_dir` from `~/.grow-loop/settings.json`, by default `~/.grow-loop/lessons/`. The variable `GROW_LOOP_HOME` replaces `~/.grow-loop`. Every command reads the files again, so a hand edit applies at once. A card that does not parse is skipped and named in `warnings`.
+
+- **What is recorded.** A blocking review finding with a non-empty `rule` becomes a project card at once. Its title is 什么情况, the rule is 要怎么做, and the detail is 为什么. The card matches its locator's directory (`<dir>/**`), or else the package's tags, or else its scope. 出处 names the package, tier, review round, reviewer, model and report. Implementation failures, failed verification and infrastructure problems record nothing. Withdrawing a finding deletes its card. `grow-loop lesson add` records a card with the human's words. It needs at least one of `--files`, `--tags` or `--tool`.
+- **No expiry.** A card stays 在用 until `grow-loop lesson disable` sets 停用 with a reason. Committing a package changes no card.
+- **Sharing.** A card with a tool is marked 建议共用 and listed in the progress report. `grow-loop lesson share --id <ID> --human "<words>"` moves it to the shared folder under the next `S` number and writes the words on it. Without `--human` it is refused.
+- **Selection.** Each brief carries at most five 在用 cards for its role. Cards for the executor's tool come first: `tool` in the executor configuration, else its `kind`. A tool card goes only to that tool. Next come cards whose file patterns overlap the package's scope or co-change files: with the glob part cut off, one starts with the other. Last come cards whose tags match. Within a group, project cards come before shared ones and newer before older. Dispatch events list the cards in `lessons_used`.
+- **Scope checks.** Changes in the project lesson folder are never out of scope and are not listed as changed after review.
+- **Upgrading.** `.loop/lessons.json` is no longer read. While it still holds rules and the lesson folder is empty, `next` says so once.
 
 ```sh
-grow-loop lesson list --status draft
-grow-loop lesson confirm --id L001 --rule "Check test data before changing the query" --scope global
-grow-loop lesson confirm --id L002 --rule "Initialize the exam fixture first" --scope tags --tags exam --root-cause "The fixture was created after the query ran"
-grow-loop lesson disable --id L001 --reason "The verification script now checks the fixture"
-grow-loop record lesson --summary "Seed data missing in the staging fixture"
+grow-loop lesson list
+grow-loop lesson add --title "改 src 时先跑格式检查" --do "提交前先跑 npm run lint" --why "上次格式不对被退回两次" --files "src/**" --human "记住这个"
+grow-loop lesson disable --id P001 --reason "lint 已经进了验证命令"
+grow-loop lesson share --id P002 --human "同意 P002 共用"
 ```
-
-`grow-loop record lesson` creates a draft. Adding `--rule` and `--scope` records it as confirmed.
 
 ## 6. Git checks
 
 **External commits.** Verification, review dispatch, the `COMMIT` directive, and commit recording look at commits made since the package started, excluding recorded package commits and the commit being recorded. A commit that touches the package's scope or co-change files (glob patterns included), or paths committed by a completed package, pauses at `EXTERNAL_COMMIT`. Unrelated commits are logged once as advisory. Approving sets the baseline to the current `HEAD` and restores the interrupted stage.
 
-**Out-of-scope changes.** When implementation finishes, when `EXECUTOR_BLOCKED` is approved for verification, and when the package reaches `COMMIT`, the CLI looks for worktree changes outside `scope_files` and `co_change_files`. Changes already present in the start snapshot with the same content are ignored, and so are files under the state directory and files approved earlier for the package. Reports, drafts, and images are listed as `stray_files` with a notice only. Any other change pauses at `OUT_OF_SCOPE_CHANGE`:
+**Out-of-scope changes.** When implementation finishes, when `EXECUTOR_BLOCKED` is approved for verification, and when the package reaches `COMMIT`, the CLI looks for worktree changes outside `scope_files` and `co_change_files`. Changes already present in the start snapshot with the same content are ignored, and so are files under the state directory, the project lesson folder, and files approved earlier for the package. Reports, drafts, and images are listed as `stray_files` with a notice only. Any other change pauses at `OUT_OF_SCOPE_CHANGE`:
 
 - `expand` adds the files to `scope_files` and requires the human's words.
 - `revert` rechecks the worktree and continues once the changes are gone.

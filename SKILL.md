@@ -93,9 +93,9 @@ Run `grow-loop verify` and read the logs before any repair. For an environment f
 
 Run `grow-loop dispatch --stage review`. The report gives a result for each acceptance criterion; a report missing one is sent back. Do not write the review yourself: a report recorded as `self` is refused. If an adapter returns no `final_md`, save the reviewer's report and run `grow-loop record review --report <report.md> --reviewer <instance>`. Fix a rejected report and resubmit. If a blocking finding is plainly wrong, withdraw it before dispatching the repair with `grow-loop review withdraw --finding <n> --reason "<why>" --missing-locator` (its file does not exist) or `--diff-quote <file>` (lines from this package's changes that answer it); the human sees every withdrawal in the report. On a pass, re-report unresolved in-round items under their original titles. [Report format](docs/ADAPTER-SPEC.md#closing-review-reports)
 
-### Step 5 — Confirm and scope lesson drafts
+### Step 5 — Keep the lesson book
 
-`next` and `status` list drafts. After checking the evidence, confirm each with `grow-loop lesson confirm --id <ID> --rule "<what to do next time>" --scope global` (or `--scope tags --tags <tags>`), or drop it with `grow-loop lesson disable --id <ID> --reason "<why>"`. [Examples](docs/LOOP-RULES.md#5-lessons)
+Lessons are Chinese cards, one rule each. Project cards live in `loop-lessons/` and go into the package commit with the code. A blocking review finding with a `rule` becomes a card by itself; failed builds and tests do not. When the human says to remember something (「记住」「记下来」), write a card: `grow-loop lesson add --title "<什么情况>" --do "<要怎么做>" --why "<为什么>" --files "<patterns>" --human "<their words>"`. When the report lists cards under 「等你点头共用」, ask the human. On a yes, run `grow-loop lesson share --id <ID> --human "<their words>"`. Retire a rule with `grow-loop lesson disable --id <ID> --reason "<why>"`. [Rules](docs/LOOP-RULES.md#5-lessons)
 
 ### Step 6 — Apply approved changes during the loop
 

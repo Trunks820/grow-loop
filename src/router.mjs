@@ -8,7 +8,8 @@ import { packFillSteps, packNeeds } from './handoff.mjs';
 import { parseBlockedParts, taskBriefWarnings } from './task-builder.mjs';
 import { getVerificationCommands } from './verify.mjs';
 import { ALLOWED_GATE_REASONS, createGate, PREFLIGHT_GATE_REASONS } from './gate.mjs';
-import { addLesson, closeLessonsForPack, deferInRoundTechDebt, recordReviewTechDebt, removeLesson, selectLessonsForPack } from './lessons.mjs';
+import { deferInRoundTechDebt, recordReviewTechDebt } from './tech-debt.mjs';
+import { addProjectCard, deleteProjectCard, describeCard, selectCards } from './lesson-cards.mjs';
 import { getBlockingReviewSeverities } from './review-report.mjs';
 import { checkExternalCommits, differencesFromReviewed, existedAtCommit, readCommitFiles, readGitPosition, readPackageAddedLines, readWorktreeSnapshot, scanCommitScope, scanOutOfScopeChanges, snapshotReviewedTree } from './git-watch.mjs';
 import { EXECUTABLE_NOT_FOUND, infraErrorLabel, writeRunResult } from './adapters/base.mjs';
@@ -319,8 +320,7 @@ export function buildNextDirective(ctx, pack, packDef) {
     title: pack.title,
     warnings: taskBriefWarnings(packDef, config, ctx.state.repo_dir)
   };
-  const injectedLessons = () => selectLessonsForPack(stateDir, packDef)
-    .map(({ id, summary, rule, scope, scope_tags }) => ({ id, summary, rule, scope, scope_tags }));
+  const injectedLessons = (role, instance) => selectCards(ctx, packDef, { role, instance }).map(describeCard);
   // Commands without --pack act on the active package, so a directive for another one names it.
   const packArg = /^[\w.-]+$/.test(pack.id) ? pack.id : JSON.stringify(pack.id);
   const forPack = (command) => pack.id === ctx.state.active_pack_id ? command : `${command} --pack ${packArg}`;
@@ -352,7 +352,7 @@ export function buildNextDirective(ctx, pack, packDef) {
         tier2_max: tierRepairLimit(pack, 'tier2', budgets)
       },
       new_tests_policy: config?.verification?.new_tests || 'optional',
-      injected_lessons: injectedLessons(),
+      injected_lessons: injectedLessons('dev', pack.active_instance || resolveTierInstance(config, pack.current_tier || 'tier1')),
       pending_blocking_findings: pack.pending_blocking_findings || [],
       next_command: `${forPack(NEXT_COMMANDS.dryRun)} (then ${forPack(NEXT_COMMANDS.dispatch)})`
     };
@@ -389,7 +389,7 @@ export function buildNextDirective(ctx, pack, packDef) {
       max_review_rounds: tierReviewLimit(pack, pack.current_tier, budgets),
       non_divergent_closure_only: isClosureReview(pack, budgets),
       blocking_severities: [...budgets.blockingSeverities],
-      injected_lessons: injectedLessons(),
+      injected_lessons: injectedLessons('review', reviewerInstance),
       reviewer_instance: reviewerInstance,
       read_only: true,
       previous_blocking_findings: pack.pending_blocking_findings || [],
@@ -534,13 +534,32 @@ function pauseForHuman(ctx, pack, gate, event = {}) {
   saveState(ctx.stateDir, ctx.state);
 }
 
-function recordFailureLesson(ctx, pack, input) {
-  return addLesson(ctx.stateDir, ctx.config, {
-    ...input,
-    pack_id: pack.id,
-    tags: getPackDef(ctx.manifest, pack.id)?.tags,
-    repair_rounds: getRepairRounds(pack)
-  });
+// A blocking finding whose reviewer wrote what to do next time becomes a project card at once.
+function recordReviewCard(ctx, pack, finding, { tier, tierRound, reviewer, reviewerModel, reportPath }) {
+  const rule = typeof finding.rule === 'string' ? finding.rule.trim() : '';
+  if (!rule) return null;
+  const packDef = getPackDef(ctx.manifest, pack.id) ?? {};
+  const locator = typeof finding.locator === 'string' && !finding.locator.startsWith('acceptance:')
+    ? finding.locator.split('#')[0].replace(/:\d+(?:[-:]\d+)?$/, '').trim() : '';
+  const relative = locator ? repoRelativePath(locator, ctx.state.repo_dir)?.replace(/\\/g, '/') : null;
+  const directory = relative ? path.posix.dirname(relative) : null;
+  // Match the finding's directory, else the package's tags, else its scope; a card nothing matches is not written.
+  const located = relative ? [directory === '.' ? relative : `${directory}/**`] : [];
+  const tags = located.length ? [] : (packDef.tags ?? []).map(String);
+  const files = located.length || tags.length ? located : (packDef.scope_files ?? []).map(String);
+  if (!files.length && !tags.length) return null;
+  const report = reportPath ? (repoRelativePath(reportPath, ctx.state.repo_dir) ?? reportPath) : null;
+  const source = [`${pack.id} ${TIER_LABELS[tier] ?? tier}第 ${tierRound} 次审查`,
+    `${reviewer}${reviewerModel ? `（${reviewerModel}）` : ''}`, report].filter(Boolean).join(' · ');
+  return addProjectCard(ctx, {
+    title: finding.title || '挡住的问题（没写标题）',
+    do: rule,
+    why: finding.detail || '',
+    files,
+    tags,
+    for: ['dev', 'review'],
+    source
+  }, { pack_id: pack.id, review_round: pack.review_rounds, by: reviewer }).id;
 }
 
 /**
@@ -836,13 +855,6 @@ export function recordImplementOutcome(ctx, payload) {
     return { outcome: 'ready_for_verify', status: pack.status, ...scan.notices };
   }
 
-  recordFailureLesson(ctx, pack, {
-    stage: 'IMPLEMENT',
-    severity: 'HIGH',
-    summary: payload.summary || '开发失败（执行者没写原因）',
-    rule: payload.rule || '',
-    discovered_by: 'executor'
-  });
   return applyRepairLadder(ctx, pack, 'IMPLEMENT', payload.summary || '开发失败（执行者没写原因）');
 }
 
@@ -863,8 +875,6 @@ export function markVerificationEnvironment(ctx, packId, reason) {
     throw new Error(`Pack ${pack.id} has no verification failure eligible for --mark-env. Use it before dispatching the repair.`);
   }
 
-  removeLesson(stateDir, undo.lesson_id);
-
   Object.assign(pack, undo.fields, { status: 'VERIFY' });
   delete lastVerify.repair_undo;
   const redactor = buildRedactor(config?.redaction?.extra_patterns || []);
@@ -874,8 +884,7 @@ export function markVerificationEnvironment(ctx, packId, reason) {
     type: 'verify_marked_environment',
     pack_id: pack.id,
     reason: lastVerify.environment_reason,
-    run_dirs: lastVerify.run_dirs ?? [],
-    removed_lesson_id: undo.lesson_id
+    run_dirs: lastVerify.run_dirs ?? []
   });
   saveState(stateDir, state);
   return lastVerify;
@@ -940,16 +949,7 @@ export function recordVerifyOutcome(ctx, payload) {
     }
     const fields = Object.fromEntries(verifyRepairFields.map((field) => [field, pack[field]]));
     fields.repair_rounds = getRepairRounds(pack);
-    const lesson = recordFailureLesson(ctx, pack, {
-      stage: 'VERIFY',
-      severity: 'HIGH',
-      summary: payload.summary || '测试没过',
-      root_cause: payload.rootCause || '',
-      rule: payload.rule || '',
-      locator: payload.locator || '',
-      discovered_by: 'machine_verify'
-    });
-    pack.last_verify.repair_undo = { fields, lesson_id: lesson.id };
+    pack.last_verify.repair_undo = { fields };
     return applyRepairLadder(ctx, pack, 'VERIFY', payload.summary || '测试没过');
   }
 
@@ -1104,15 +1104,9 @@ export function recordReviewOutcome(ctx, payload) {
     non_blocking: redactor.redactValue(nonBlocking)
   };
   for (const bf of blocking) {
-    pack.last_review.repair_undo.lesson_ids.push(recordFailureLesson(ctx, pack, {
-      stage: `REVIEW_R${pack.review_rounds}`,
-      severity: bf.severity,
-      summary: bf.title || bf.summary || '挡住的问题（没写标题）',
-      root_cause: bf.detail || '',
-      rule: bf.rule || '',
-      locator: bf.locator || '',
-      discovered_by: `review:${pack.last_review.reviewer}`
-    }).id);
+    pack.last_review.repair_undo.lesson_ids.push(recordReviewCard(ctx, pack, bf, {
+      tier, tierRound, reviewer: pack.last_review.reviewer, reviewerModel: pack.last_review.reviewer_model, reportPath: payload.reportPath
+    }));
   }
 
   // This tier used its reviews: escalate to tier2, which brings its own reviews, or ask the human.
@@ -1243,9 +1237,9 @@ export function withdrawFinding(ctx, { packId, index, reason, missingLocator, qu
   };
   pack.withdrawn_findings = [...(pack.withdrawn_findings ?? []), withdrawn];
   pack.pending_blocking_findings = findings.filter((_, position) => position !== index - 1);
-  // The lesson drafted for a wrong finding goes with it.
+  // The card written for a wrong finding goes with it.
   const [lessonId] = undo.lesson_ids?.splice(index - 1, 1) ?? [];
-  if (lessonId) removeLesson(stateDir, lessonId);
+  if (lessonId) deleteProjectCard(ctx, lessonId, { pack_id: pack.id, reason: 'finding_withdrawn' });
   appendEvent(stateDir, config, { type: 'finding_withdrawn', pack_id: pack.id, ...withdrawn });
 
   if (pack.pending_blocking_findings.length) {
@@ -1305,13 +1299,6 @@ export function recordCommitOutcome(ctx, payload) {
   pack.completed_at = new Date().toISOString();
   pack.gate = null;
 
-  closeLessonsForPack(
-    stateDir,
-    config,
-    pack.id,
-    getRepairRounds(pack),
-    pack.last_verify?.summary || `commit:${payload.sha?.slice(0, 9)}`
-  );
   deferInRoundTechDebt(stateDir, pack.id);
 
   appendEvent(stateDir, config, {

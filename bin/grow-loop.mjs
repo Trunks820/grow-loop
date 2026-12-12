@@ -30,7 +30,6 @@ import {
   buildNextDirective,
   getBudgets,
   getPackDef,
-  getRepairRounds,
   getTierReviews,
   pauseForReviewer,
   recordCommitOutcome,
@@ -51,7 +50,7 @@ import { describeToolFailure, EXECUTABLE_NOT_FOUND, reportsToolProblem, SOFT_INF
 import { getAdapter } from '../src/adapters/index.mjs';
 import { probeAllInstances, probeDispatchVersion } from '../src/probe.mjs';
 import { buildTaskPrompt, completionSections, isScopeDirectory, parseCompletionNote, parseImplementBlockedReason, parseOutOfScopeItems, TASK_BRIEF_FORMAT, taskBriefWarnings } from '../src/task-builder.mjs';
-import { addLesson, loadLessons, updateLesson } from '../src/lessons.mjs';
+import { addProjectCard, describeCard, disableCard, legacyLessonNotice, loadCards, selectCards, shareCard } from '../src/lesson-cards.mjs';
 import { generateEvidencePack } from '../src/evidence.mjs';
 import { buildProgressReport } from '../src/report.mjs';
 import { buildRedactor } from '../src/redact.mjs';
@@ -118,17 +117,17 @@ Usage:
   grow-loop todo add --pack <ID> --text "<text>" --reason "<text>"
   grow-loop todo list
   grow-loop todo dismiss --todo <ID> --reason "<text>"
-  grow-loop lesson confirm --id <ID> --rule "<text>" (--scope global | --scope tags [--tags a,b]) [--root-cause "<text>"]
+  grow-loop lesson add --title "<什么情况>" --do "<要怎么做>" [--why "<为什么>"] [--files a,b] [--tags a,b] [--tool <tool>] [--for dev,review] --human "<人的原话>"
   grow-loop lesson disable --id <ID> --reason "<text>"
-  grow-loop lesson list [--status draft|confirmed|disabled]
+  grow-loop lesson share --id <ID> --human "<人的原话>"
+  grow-loop lesson list
   grow-loop next      [--repo <dir>] [--state-dir <dir>]
   grow-loop dispatch  [--repo <dir>] [--state-dir <dir>] [--stage implement|review] [--dry-run] [--resume [<session-id>]] [--task-file <path>]
   grow-loop verify    [--repo <dir>] [--state-dir <dir>] [--pack <id>] [--timeout <sec>] [--mark-env "<reason>" | --record-baseline]
-  grow-loop record    <implement|verify|review|commit|external|lesson> [flags]
+  grow-loop record    <implement|verify|review|commit|external> [flags]
   grow-loop record implement (--passed [--note-file <final.md>] | --blocked "<reason>") [--executor-tool <tool>] [--executor-model <model>] [--executor-effort <effort>]
   grow-loop record review --report <report.md> [--reviewer <instance>] [--executor-tool <tool>] [--executor-model <model>] [--executor-effort <effort>]
   grow-loop record external --pack <ID> --note "<what was completed outside the loop>"
-  grow-loop record lesson --summary "<text>" [--pack <ID>] [--rule "<text>"] [--scope global|tags] [--tags a,b]
   grow-loop review withdraw --finding <n> --reason "<text>" (--missing-locator | --diff-quote <file>) [--pack <ID>]
   grow-loop resume    [--decision "<text>"] [--action approve|repair|continue|retry|commit|switch_instance|expand|revert|ignore|abort] [--instance <id>]
   grow-loop evidence  [--repo <dir>] [--state-dir <dir>] [--out <path>]
@@ -324,7 +323,7 @@ function cmdStatus(flags) {
     active_pack_id: ctx.state.active_pack_id,
     packs: summary,
     open_todos: (ctx.state.todos || []).filter((todo) => todo.status === 'open'),
-    ...lessonDraftNotice(ctx.stateDir),
+    ...lessonWarnings(ctx),
     ...(ctx.manifestChange ? { manifest_change_pending: ctx.manifestChange } : {})
   });
 }
@@ -532,47 +531,66 @@ function cmdTodo(sub, flags) {
 function cmdNext(flags) {
   const ctx = loadWorkspace(flags.repo, flags['state-dir']);
   const directive = startOrAdvanceActivePack(ctx);
-  outJson({ ...directive, ...lessonDraftNotice(ctx.stateDir) });
+  const notice = legacyLessonNotice(ctx);
+  if (notice) saveState(ctx.stateDir, ctx.state);
+  const { warnings } = lessonWarnings(ctx);
+  outJson({
+    ...directive,
+    ...(warnings && { warnings: [...(directive.warnings ?? []), ...warnings] }),
+    ...(notice && { lesson_notice: notice })
+  });
 }
 
-function lessonDraftNotice(stateDir) {
-  const drafts = loadLessons(stateDir).items
-    .filter(({ status }) => status === 'draft')
-    .map(({ id, summary }) => ({ id, summary }));
-  return drafts.length ? {
-    lesson_draft_notice: `有 ${drafts.length} 条教训草稿待确认`,
-    lesson_drafts: drafts
-  } : {};
+function lessonWarnings(ctx) {
+  const { warnings } = loadCards(ctx);
+  return warnings.length ? { warnings } : {};
 }
 
-function parseLessonTags(value) {
-  return value === undefined ? undefined : requireText(value, 'tags').split(',').map((tag) => tag.trim()).filter(Boolean);
+function parseLessonList(value, name) {
+  return value === undefined ? [] : requireText(value, name).split(/[,，]/).map((item) => item.trim()).filter(Boolean);
 }
+
+const LESSON_ROLES = ['dev', 'review'];
 
 function cmdLesson(sub, flags) {
   const ctx = loadWorkspace(flags.repo, flags['state-dir'], { allowPendingManifest: sub === 'list' });
   if (sub === 'list') {
-    const status = flags.status;
-    if (status !== undefined && !['draft', 'confirmed', 'disabled'].includes(status)) {
-      throw new Error('Specify --status draft, confirmed, or disabled.');
-    }
-    const items = loadLessons(ctx.stateDir).items.filter((item) => status === undefined || item.status === status);
-    appendEvent(ctx.stateDir, ctx.config, { type: 'lesson_listed', status: status ?? null, count: items.length });
-    outJson({ items });
-  } else if (sub === 'confirm') {
-    const id = requireText(flags.id, 'id');
-    const rule = requireText(flags.rule, 'rule');
-    const scope = requireText(flags.scope, 'scope');
-    if (scope === 'global' && flags.tags !== undefined) throw new Error('Use --tags with --scope tags.');
-    const tags = parseLessonTags(flags.tags);
-    const rootCause = flags['root-cause'] === undefined ? undefined : requireText(flags['root-cause'], 'root-cause');
-    outJson(updateLesson(ctx.stateDir, ctx.config, id, { status: 'confirmed', rule, scope, tags, rootCause }));
+    const { project, shared, warnings, projectRel, sharedDir } = loadCards(ctx);
+    appendEvent(ctx.stateDir, ctx.config, { type: 'lesson_listed', count: project.length + shared.length });
+    outJson({
+      project_dir: projectRel,
+      shared_dir: sharedDir,
+      project: project.map(describeCard),
+      shared: shared.map(describeCard),
+      ...(!project.length && { project_notice: '本项目还没有卡片' }),
+      ...(warnings.length && { warnings })
+    });
+  } else if (sub === 'add') {
+    const roles = flags.for === undefined ? LESSON_ROLES : parseLessonList(flags.for, 'for');
+    const unknown = roles.filter((role) => !LESSON_ROLES.includes(role));
+    if (unknown.length || !roles.length) throw new Error('--for 只能写 dev、review，或者 dev,review。');
+    const card = addProjectCard(ctx, {
+      title: requireText(flags.title, 'title'),
+      do: requireText(flags.do, 'do'),
+      why: flags.why === undefined ? '' : requireText(flags.why, 'why'),
+      files: parseLessonList(flags.files, 'files'),
+      tags: parseLessonList(flags.tags, 'tags'),
+      tool: flags.tool === undefined ? null : requireText(flags.tool, 'tool').toLowerCase(),
+      for: roles,
+      human: requireText(flags.human, 'human'),
+      source: `${ctx.state.active_pack_id ?? '项目'} · 人工记录`
+    }, { pack_id: ctx.state.active_pack_id ?? null, by: 'human' });
+    outJson({ ok: true, card: describeCard({ ...card, scope: 'project' }) });
   } else if (sub === 'disable') {
-    const id = requireText(flags.id, 'id');
-    const reason = requireText(flags.reason, 'reason');
-    outJson(updateLesson(ctx.stateDir, ctx.config, id, { status: 'disabled', reason }));
+    const card = disableCard(ctx, requireText(flags.id, 'id'), requireText(flags.reason, 'reason'));
+    outJson({ ok: true, card: describeCard(card) });
+  } else if (sub === 'share') {
+    const card = shareCard(ctx, requireText(flags.id, 'id'), flags.human === undefined ? '' : String(flags.human));
+    outJson({ ok: true, card: describeCard(card) });
+  } else if (sub === 'confirm') {
+    throw new Error('0.3.0 起没有草稿了：审查员写了「下次怎么做」就直接成卡片。要手动记一条用 grow-loop lesson add。');
   } else {
-    throw new Error('Unknown lesson subcommand. Use: confirm | disable | list.');
+    throw new Error('Unknown lesson subcommand. Use: add | disable | share | list.');
   }
 }
 
@@ -610,7 +628,7 @@ function recordReviewReport(ctx, { packId, reportPath, reviewer, reviewerModel, 
   return recordReviewOutcome(ctx, { ...report, packId, reportPath, reviewer, reviewerModel, reviewRound, runId, executor, dispatch });
 }
 
-function taskFingerprint(ctx, pack, stage) {
+function taskFingerprint(ctx, pack, packDef, stage, instanceId) {
   const { paths } = ctx;
   const inputs = {
     status: pack.status,
@@ -633,7 +651,11 @@ function taskFingerprint(ctx, pack, stage) {
     config: ctx.config
   };
   const hash = createHash('sha256').update(JSON.stringify(inputs));
-  const files = [paths.manifestSnapshotPath, paths.lessonsJsonPath, paths.techDebtJsonPath];
+  // The cards picked for this brief: editing a card file changes the brief.
+  const role = stage === 'review' ? 'review' : 'dev';
+  hash.update(JSON.stringify(selectCards(ctx, packDef, { role, instance: instanceId })
+    .map(({ id, title, do: action, why, path: file }) => [id, title, action, why, file])));
+  const files = [paths.manifestSnapshotPath, paths.techDebtJsonPath];
   if (stage === 'implement' && ctx.config?.verification?.baseline) files.push(paths.baselinePath);
   for (const file of files) {
     hash.update('\0');
@@ -657,14 +679,20 @@ function prepareDispatch(ctx, pack, packDef, stage, instanceId, suppliedTask) {
     : fs.mkdtempSync(path.join(runsDir, [stamp, stage, encodeURIComponent(instanceId), ''].join('-')));
   ensureDir(runDir);
   ensureDir(path.join(ctx.paths.artifactsDir, pack.id));
-  const fingerprint = taskFingerprint(ctx, pack, stage);
+  const fingerprint = taskFingerprint(ctx, pack, packDef, stage, instanceId);
   const generatedTask = path.join(runDir, 'task.md');
   let taskFile = suppliedTask;
   if (!taskFile) {
     taskFile = reusable && prepared.task_file === generatedTask && prepared.fingerprint === fingerprint && fs.existsSync(generatedTask)
-      ? generatedTask : buildTaskPrompt(ctx, { pack, packDef, stage, runDir });
+      ? generatedTask : buildTaskPrompt(ctx, { pack, packDef, stage, runDir, instance: instanceId });
   }
-  return { run_id: path.basename(runDir), run_dir: runDir, task_file: taskFile, stage, instance: instanceId, fingerprint };
+  // A brief someone else wrote carries no cards that grow-loop knows of.
+  const lessonsUsed = suppliedTask ? null
+    : selectCards(ctx, packDef, { role: stage === 'review' ? 'review' : 'dev', instance: instanceId }).map(({ id }) => id);
+  return {
+    run_id: path.basename(runDir), run_dir: runDir, task_file: taskFile, stage, instance: instanceId, fingerprint,
+    lessons_used: lessonsUsed
+  };
 }
 
 function savedSession(pack, stage, instanceId) {
@@ -745,7 +773,7 @@ async function cmdDispatch(flags) {
   else if (flags.resume !== undefined) resumeSessionId = requireText(flags.resume, 'resume');
   if (useSavedSession && !resumeSessionId) warnings.push('当前阶段和执行实例没有可续的会话，本次会启动新会话。');
   const prepared = prepareDispatch(ctx, pack, packDef, stage, instanceId, suppliedTask);
-  const { run_id: runId, run_dir: runDir, task_file: taskFilePath } = prepared;
+  const { run_id: runId, run_dir: runDir, task_file: taskFilePath, lessons_used: lessonsUsed } = prepared;
   const adapterInput = {
     instanceId, cfg: instanceCfg, repoDir: ctx.state.repo_dir, runDir, taskFilePath,
     stage, readOnly, resumeSessionId, redactor
@@ -760,7 +788,8 @@ async function cmdDispatch(flags) {
       pack_id: pack.id,
       stage,
       instance: instanceId,
-      run_id: runId
+      run_id: runId,
+      lessons_used: lessonsUsed
     });
     outJson({ run_id: runId, run_dir: runDir, dry_run: receipt, warnings: [...warnings, ...(receipt.warnings ?? [])], ...gitCheck });
     return;
@@ -797,7 +826,7 @@ async function cmdDispatch(flags) {
     }
     appendEvent(ctx.stateDir, ctx.config, {
       type: 'dispatch_started', pack_id: pack.id, stage, instance: instanceId, read_only: readOnly,
-      run_id: runId, started_at: startedAt, resumed_session: resumeSessionId || null, ...executable
+      run_id: runId, started_at: startedAt, resumed_session: resumeSessionId || null, lessons_used: lessonsUsed, ...executable
     });
     if (change) {
       appendEvent(ctx.stateDir, ctx.config, {
@@ -1014,8 +1043,7 @@ function cmdRecord(sub, flags) {
       sessionId: flags['session-id'] || null,
       runId: flags['run-id'] || null,
       executor: executorFlags(flags),
-      summary: flags.summary || '',
-      rule: flags.rule || ''
+      summary: flags.summary || ''
     });
     const warning = !passed || 'blocked' in flags ? null
       : completionNote ? (completionNote.missing.length ? completionWarning(completionNote) : null)
@@ -1038,10 +1066,7 @@ function cmdRecord(sub, flags) {
       packId,
       passed: Boolean(flags.passed) && !flags.failed,
       command: flags.command || null,
-      summary: flags.summary || '',
-      rootCause: flags['root-cause'] || '',
-      rule: flags.rule || '',
-      locator: flags.locator || ''
+      summary: flags.summary || ''
     });
     outJson({ ...res, ...gitCheck });
     return;
@@ -1115,25 +1140,8 @@ function cmdRecord(sub, flags) {
     return;
   }
 
-  if (sub === 'lesson') {
-    const entry = addLesson(ctx.stateDir, ctx.config, {
-      pack_id: packId || 'GLOBAL',
-      stage: flags.stage || 'MANUAL',
-      severity: flags.severity || 'HIGH',
-      summary: flags.summary || '',
-      root_cause: flags['root-cause'] || '',
-      rule: flags.rule === undefined ? '' : requireText(flags.rule, 'rule'),
-      locator: flags.locator || '',
-      tags: parseLessonTags(flags.tags) ?? getPackDef(ctx.manifest, packId)?.tags,
-      scope: flags.scope,
-      repair_rounds: pack ? getRepairRounds(pack) : 0,
-      discovered_by: 'manual'
-    });
-    outJson(entry);
-    return;
-  }
-
-  throw new Error(`Unknown record subcommand "${sub}". Use: implement | verify | review | commit | external | lesson`);
+  if (sub === 'lesson') throw new Error('0.3.0 起 record lesson 改成了 grow-loop lesson add，要附上人的原话（--human）。');
+  throw new Error(`Unknown record subcommand "${sub}". Use: implement | verify | review | commit | external`);
 }
 
 async function cmdVerify(flags) {

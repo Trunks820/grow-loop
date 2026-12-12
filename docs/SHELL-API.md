@@ -58,9 +58,18 @@
 | 字段 | 类型 | 含义 |
 | --- | --- | --- |
 | `manifest_change` | 对象或 `null` | 待确认的清单差异，含 `changes` 和原有的 `ack_command`。 |
-| `lesson_drafts` | 整数 | 待确认的教训草稿数。 |
+| `lesson_drafts` | 整数 | 固定为 `0`。0.3.0 起错题本没有草稿，这个字段留给还在读它的壳。 |
 | `open_todos` | 整数 | 仍为 `open` 的待办数。 |
 | `in_round_tech_debt` | 整数 | 工作区仍标为“本轮一起修”的技术债数。 |
+
+### `lessons`
+
+| 字段 | 类型 | 含义 |
+| --- | --- | --- |
+| `project_dir` | 字符串 | 项目错题本文件夹，相对仓库根目录，默认 `loop-lessons`。 |
+| `active` | 整数 | 项目里「在用」的卡片数。 |
+| `added` | 整数 | 这个状态目录里新加、现在还在的卡片数。 |
+| `pending_share` | 整数 | 标了「建议共用」、在等人点头的项目卡片数。 |
 
 `manifest_change.changes` 含新增、移除的包号数组 `added_packs`、`removed_packs`，顺序变化标记 `order_changed`，以及 `changed_packs` 和 `manifest_fields`。顺序改变时带包号数组 `old_order` 和 `new_order`。`changed_packs` 的每项含 `id` 和 `fields`。`fields` 与 `manifest_fields` 的每项含字段名 `field`、变动前后的值 `old_value` 和 `new_value`。某侧原本没有该字段时，其值为 `null`，并附 `old_missing: true` 或 `new_missing: true`。值沿用清单差异的脱敏规则。
 

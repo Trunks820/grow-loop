@@ -4,7 +4,7 @@
 [![Node.js >= 18](https://img.shields.io/badge/node-%3E%3D18-brightgreen.svg)](https://nodejs.org/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-`grow-loop` 帮助 Codex、Claude Code、DeepSeek Harness 等宿主按工作包完成代码交付。总控按 CLI 返回的动作派活，由 CLI 运行本机验证，再由审查者关包，总控登记本地提交。CLI 管理修复预算、人工门禁、教训和证据，其他宿主可以接着同一状态目录继续执行。[0.2.7 变更记录](CHANGELOG.md)
+`grow-loop` 帮助 Codex、Claude Code、DeepSeek Harness 等宿主按工作包完成代码交付。总控按 CLI 返回的动作派活，由 CLI 运行本机验证，再由审查者关包，总控登记本地提交。CLI 管理修复预算、人工门禁、教训和证据，其他宿主可以接着同一状态目录继续执行。[0.3.0 变更记录](CHANGELOG.md)
 
 ## 快速开始
 
@@ -53,7 +53,7 @@ node /path/to/grow-loop/bin/grow-loop.mjs next
 | 登记结果 | `grow-loop record implement`、`grow-loop record verify`、`grow-loop record review`、`grow-loop record commit` | [总控执行协议](SKILL.md#coordinator-execution-protocol-mode-a) |
 | 外部收口 | `grow-loop record external --pack <ID> --note "<在外面做了什么>"` | 登记已在 loop 外完成的包，解锁依赖它的后续包。 |
 | 中途改动 | `grow-loop pack insert`、`grow-loop pack tier`、`grow-loop pack scope`、`grow-loop forward`、`grow-loop todo add`、`grow-loop todo list`、`grow-loop todo dismiss` | [中途改动示例](#中途改动) |
-| 沉淀教训 | `grow-loop lesson list`、`grow-loop lesson confirm`、`grow-loop lesson disable`、`grow-loop record lesson` | [确认草稿与选择适用范围](SKILL.md#step-5--confirm-and-scope-lesson-drafts) |
+| 错题本 | `grow-loop lesson list`、`grow-loop lesson add`、`grow-loop lesson disable`、`grow-loop lesson share` | 一条一张卡片，项目的放 `loop-lessons/`，跟代码一起提交。[错题本](SKILL.md#step-5--keep-the-lesson-book) |
 | 回填决定 | `grow-loop status --format shell`、`grow-loop answer`、`grow-loop resume` | [壳接口](docs/SHELL-API.md) |
 | 汇报进度 | `grow-loop report` | 从台账算出的中文战报，汇报时贴原文 |
 | 导出证据 | `grow-loop evidence` | [本地提交与证据](SKILL.md#step-8--commit-locally-and-generate-evidence) |
@@ -105,7 +105,8 @@ grow-loop/
 │   ├── verify.mjs            # 本机验证与日志
 │   ├── review-report.mjs     # Markdown 审查报告解析
 │   ├── git-watch.mjs         # 外部提交与文件范围检查
-│   ├── lessons.mjs           # 教训与技术债
+│   ├── lesson-cards.mjs      # 错题卡片的读写和挑选
+│   ├── tech-debt.mjs         # 技术债
 │   ├── shell-api.mjs         # 壳状态和人工回填
 │   ├── evidence.mjs          # 交付证据包
 │   └── redact.mjs            # 脱敏和残留扫描

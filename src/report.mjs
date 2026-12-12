@@ -3,6 +3,7 @@ import { buildRedactor } from './redact.mjs';
 import { checkDependencies, selectActivePack } from './schedule.mjs';
 import { buildShellStatus } from './shell-api.mjs';
 import { getPackDef, getRepairRounds, getTierReviews, passedByLabel } from './router.mjs';
+import { summarizeLessons } from './lesson-cards.mjs';
 
 const PHASE_LABELS = {
   PENDING: '没开始',
@@ -29,7 +30,7 @@ const IMPLEMENTED = new Set(['VERIFY', 'REVIEW', 'READY_TO_COMMIT']);
 
 /**
  * Build the progress report a coordinator pastes to the human. Every number comes from the
- * ledger: state.json, events.jsonl, the acknowledged manifest snapshot, lessons and tech debt.
+ * ledger: state.json, events.jsonl, the acknowledged manifest snapshot, lesson cards and tech debt.
  * Per-package counts use the cumulative counters in state.json, so they never go backwards.
  */
 export function buildProgressReport(ctx) {
@@ -107,7 +108,7 @@ export function buildProgressReport(ctx) {
     `- 返工：共 ${totalReworks} 次（loop 让执行者回头修的轮数）；审查共 ${totalReviews} 轮`,
     `- 机器验证：${verifyLine}`,
     `- 完成说明缺段：${notes.length ? notes.join('、') : '无'}`,
-    `- 待办 ${shell.pending.open_todos} 条，没修的技术债 ${techDebt} 条（本轮一起修 ${shell.pending.in_round_tech_debt} 条），教训草稿 ${shell.pending.lesson_drafts} 条`,
+    `- 待办 ${shell.pending.open_todos} 条，没修的技术债 ${techDebt} 条（本轮一起修 ${shell.pending.in_round_tech_debt} 条）`,
     `- 丢弃的旧派单结果：${staleDrops ? `${staleDrops} 次（派单已被取代，结果没记）` : '无'}`,
     ...packs.filter((pack) => pack.withdrawn_findings?.length).map((pack) =>
       `- ${show(pack.id)} 撤回 ${pack.withdrawn_findings.length} 条审查意见：${pack.withdrawn_findings.map(({ finding, reason }) => `「${show(finding.title)}」（${show(reason)}）`).join('；')}`),
@@ -116,7 +117,29 @@ export function buildProgressReport(ctx) {
     '|---|---|---|---|---|---|---|',
     ...packs.map((pack) => `| ${show(pack.id)} | ${statusLabel(pack)} | ${getRepairRounds(pack)} | 一档审 ${getTierReviews(pack, 'tier1')} 次，二档审 ${getTierReviews(pack, 'tier2')} 次 | ${waits(pack.id)} 次 | ${pack.status === 'COMMITTED' ? cell(passedByLabel(pack.passed_by)) : '—'} | ${pack.commit?.sha?.slice(0, 7) ?? '—'} |`),
     '',
-    '以上数字由 `grow-loop report` 从 state.json、events.jsonl、manifest.snapshot.json、lessons.json 和 tech-debt.json 算出。'
+    ...lessonLines(ctx, events, show),
+    '',
+    `以上数字由 \`grow-loop report\` 从 state.json、events.jsonl、manifest.snapshot.json、${show(shell.lessons.project_dir)}/ 里的卡片和 tech-debt.json 算出。`
   ];
   return lines.join('\n') + '\n';
+}
+
+function lessonLines(ctx, events, show) {
+  const book = summarizeLessons(ctx, events);
+  const list = (items) => items.length ? items.join('；') : '无';
+  const titles = new Map([...book.project, ...book.shared].map(({ id, title }) => [id, title]));
+  const added = book.added.map(({ id, title, pack_id: packId, by, shared_as: sharedAs }) =>
+    `${show(id)}「${show(title)}」（${[packId && show(packId), by === 'human' ? '人工记录' : by && `${show(by)} 审查写的`].filter(Boolean).join(' · ')}${sharedAs ? `，已共用为 ${show(sharedAs)}` : ''}）`);
+  const used = [...book.used].filter(([, ids]) => ids.size)
+    .map(([packId, ids]) => `${show(packId)} 用了 ${[...ids].map(show).join('、')}`);
+  return [
+    '### 错题本',
+    '',
+    `- 本子：\`${show(book.projectRel)}/\`（本项目在用 ${book.active} 条）；共用：\`${show(book.sharedDir)}\`（在用 ${book.activeShared} 条）`,
+    `- 这次新加：${list(added)}`,
+    `- 每包用了哪几条：${list(used)}`,
+    `- 等你点头共用：${list(book.pendingShare.map(({ id, title }) => `${show(id)}「${show(title)}」`))}${book.pendingShare.length ? '。同意就回「同意 <编号> 共用」' : ''}`,
+    `- 这次停用：${list(book.disabled.map(({ id, reason }) => `${show(id)}${titles.has(id) ? `「${show(titles.get(id))}」` : ''}（${show(reason)}）`))}`,
+    ...(book.warnings.length ? [`- 跳过的卡片：${book.warnings.map(show).join('；')}`] : [])
+  ];
 }

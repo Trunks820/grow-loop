@@ -1,13 +1,13 @@
 import { createHash } from 'node:crypto';
 import { statSync } from 'node:fs';
 import { packNeeds } from './handoff.mjs';
-import { loadLessons } from './lessons.mjs';
+import { summarizeLessons } from './lesson-cards.mjs';
 import { buildRedactor } from './redact.mjs';
 import { EXECUTABLE_NOT_FOUND, infraErrorLabel, TOOL_SILENT_EXIT } from './adapters/base.mjs';
 import { getBudgets, getPackDef, getTierReviews, resumeFromGate, reviewerProblem, TIER_LABELS, tierKey } from './router.mjs';
 import { parseBlockedParts } from './task-builder.mjs';
 import { checkDependencies, explainBlock, selectActivePack } from './schedule.mjs';
-import { readJsonSafe, readManifest, syncManifestIntoState, writeManifestWithReason } from './state.mjs';
+import { readEvents, readJsonSafe, readManifest, syncManifestIntoState, writeManifestWithReason } from './state.mjs';
 
 export const NEXT_COMMANDS = Object.freeze({
   next: 'grow-loop next',
@@ -401,10 +401,11 @@ function currentStop(ctx, pack, question) {
 }
 
 export function buildShellStatus(ctx) {
-  const { state, stateDir, config, manifest, paths } = ctx;
+  const { state, config, manifest, paths } = ctx;
   const activeId = state.active_pack_id ?? selectActivePack(state, manifest);
   const activePack = state.packs[activeId];
   const question = buildQuestion(ctx, activePack);
+  const lessons = summarizeLessons(ctx, readEvents(paths.eventsPath));
   const redactor = buildRedactor(config?.redaction?.extra_patterns || []);
   const packDefs = new Map(manifest.packs.map((pack) => [pack.id, pack]));
   const packs = state.pack_order.map((id) => {
@@ -437,9 +438,16 @@ export function buildShellStatus(ctx) {
     packs,
     pending: {
       manifest_change: ctx.manifestChange ?? null,
-      lesson_drafts: loadLessons(stateDir).items.filter(({ status }) => status === 'draft').length,
+      // Lessons have no drafts since 0.3.0; the field stays for shells that read it.
+      lesson_drafts: 0,
       open_todos: (state.todos ?? []).filter(({ status }) => status === 'open').length,
       in_round_tech_debt: readJsonSafe(paths.techDebtJsonPath, { items: [] }).items.filter(({ status }) => status === 'IN_ROUND').length
+    },
+    lessons: {
+      project_dir: lessons.projectRel,
+      active: lessons.active,
+      added: lessons.added.length,
+      pending_share: lessons.pendingShare.length
     },
     question
   };
