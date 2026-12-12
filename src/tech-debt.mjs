@@ -18,13 +18,22 @@ function renderTechDebtMarkdown(filePath, store) {
     const { severity, title, locator, detail } = item.finding;
     const entry = `**[${severity}]** ${title}${locator ? ` (\`${locator}\`)` : ''}${detail ? `: ${detail}` : ''}`.replace(/[\r\n]+/g, ' ');
     const origin = `${item.pack_id} · Review Round ${item.review_round}`;
-    if (item.status === 'FIXED') lines.push(`- ~~${entry}~~ — 已修（在 ${item.fixed_in_pack} 修掉） · ${origin}`);
-    else lines.push(`- ${entry} — ${item.status === 'IN_ROUND' ? '本轮一起修' : '待办'} · ${origin}`);
+    if (item.status === 'FIXED') {
+      lines.push(`- ~~${entry}~~ — 已修（${item.confirmed_by ? `${item.confirmed_by}确认` : `在 ${item.fixed_in_pack} 修掉`}） · ${origin}`);
+    } else {
+      const state = item.status === 'IN_ROUND' ? '本轮一起修' : item.not_raised ? '待办（审查没再提，不算已修）' : '待办';
+      lines.push(`- ${entry} — ${state} · ${origin}`);
+    }
   }
   fs.writeFileSync(filePath, lines.join('\n') + '\n', 'utf8');
 }
 
-export function recordReviewTechDebt(stateDir, config, packId, reviewRound, findings, passed) {
+/**
+ * Record a review's non-blocking findings. `prior` maps the titles of the earlier in-round items to the
+ * reviewer's verdict: only `fixed` marks one fixed, with `confirmedBy` naming the review that said so.
+ * An item the review does not mention stays open; a passing review moves it to the backlog as not raised.
+ */
+export function recordReviewTechDebt(stateDir, config, packId, reviewRound, findings, passed, { prior = null, confirmedBy = null } = {}) {
   const { techDebtJsonPath, techDebtMdPath } = getStatePaths(stateDir);
   let store = readJsonSafe(techDebtJsonPath);
   if (!store) {
@@ -52,12 +61,15 @@ export function recordReviewTechDebt(stateDir, config, packId, reviewRound, find
       delete item.fixed_in_pack;
     }
   }
-  if (passed) {
-    for (const item of previous) {
-      if (item.status !== 'IN_ROUND') continue;
-      item.status = 'FIXED';
-      item.fixed_in_pack = packId;
-      item.last_reported_round = reviewRound;
+  for (const item of previous) {
+    if (item.status !== 'IN_ROUND') continue;
+    const verdict = prior?.get(item.finding.title);
+    if (verdict === 'fixed') {
+      Object.assign(item, { status: 'FIXED', fixed_in_pack: packId, last_reported_round: reviewRound });
+      if (confirmedBy) item.confirmed_by = redactor.redactString(confirmedBy);
+    } else if (passed) {
+      Object.assign(item, { status: 'PENDING', last_reported_round: reviewRound });
+      if (verdict !== 'open') item.not_raised = true;
     }
   }
 

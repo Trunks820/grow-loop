@@ -32,6 +32,7 @@ import {
   getPackDef,
   getTierReviews,
   pauseForReviewer,
+  priorReviewItems,
   recordCommitOutcome,
   recordExternalCompletion,
   recordInfraFailure,
@@ -608,7 +609,10 @@ function recordReviewReport(ctx, { packId, reportPath, reviewer, reviewerModel, 
     report = { errors: [`Report file: cannot read Markdown${error.code ? ` (${error.code})` : ''}.`] };
   }
   const acceptanceIds = reviewedAcceptance(getPackDef(ctx.manifest, packId || ctx.state.active_pack_id)).map(({ id }) => id);
-  report ??= parseReviewReport(markdown, getBudgets(ctx.config).blockingSeverities, { acceptanceIds });
+  // A review after the first gives a verdict on each problem the last one left.
+  const priorTitles = pack ? priorReviewItems(ctx, pack).map(({ title }) => title) : [];
+  report ??= parseReviewReport(markdown, getBudgets(ctx.config).blockingSeverities,
+    { acceptanceIds, priorTitles: priorTitles.length ? priorTitles : null });
   if (report.errors) {
     const redactor = buildRedactor(ctx.config?.redaction?.extra_patterns || []);
     const invalid = {

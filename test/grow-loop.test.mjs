@@ -29,6 +29,7 @@ import {
   recordCommitOutcome,
   recordImplementOutcome,
   recordReviewOutcome,
+  priorReviewItems,
   recordVerifyOutcome,
   resumeFromGate,
   startOrAdvanceActivePack
@@ -185,9 +186,9 @@ process.on('exit', () => fs.rmSync(REVIEW_REPORTS, { recursive: true, force: tru
 let reviewReportCount = 0;
 
 // Record a review the supported way: a report from a qualifying reviewer with a result for AC1.
-function reviewArgs(verdict, findings = [], reviewer = 'reviewer-cli', acceptance) {
+function reviewArgs(verdict, findings = [], reviewer = 'reviewer-cli', acceptance, prior) {
   const file = path.join(REVIEW_REPORTS, `review-${++reviewReportCount}.md`);
-  fs.writeFileSync(file, reviewMarkdown(verdict, findings, acceptance));
+  fs.writeFileSync(file, reviewMarkdown(verdict, findings, acceptance, prior));
   return ['record', 'review', '--report', file, '--reviewer', reviewer];
 }
 
@@ -3201,8 +3202,8 @@ process.exitCode = 5;
 });
 
 // Fixture packages have one criterion, AC1, which the reviewer passes unless a test says otherwise.
-function reviewMarkdown(verdict, findings, acceptance = [{ id: 'AC1', result: 'pass', evidence: 'fixture' }]) {
-  return `VERDICT: ${verdict.toUpperCase()}\n\n\`\`\`json\n${JSON.stringify({ verdict, summary: 'Review complete', findings, acceptance }, null, 2)}\n\`\`\`\n`;
+function reviewMarkdown(verdict, findings, acceptance = [{ id: 'AC1', result: 'pass', evidence: 'fixture' }], prior) {
+  return `VERDICT: ${verdict.toUpperCase()}\n\n\`\`\`json\n${JSON.stringify({ verdict, summary: 'Review complete', findings, acceptance, ...(prior && { prior }) }, null, 2)}\n\`\`\`\n`;
 }
 
 test('review reports validate the conclusion, JSON fence and findings with locations', () => {
@@ -3330,9 +3331,22 @@ test('dispatch records valid reviews, rejects invalid reports and self-reviews, 
     const reviewTask = fs.readFileSync(path.join(roundTwo.run_dir, 'task.md'), 'utf8');
     assert.match(reviewTask, /Round 2\/2/);
     assert.match(reviewTask, /Verify ONLY the listed prior findings and any new `BLOCKER` or `HIGH` regressions introduced by the repair/);
-    assert.match(reviewTask, /## 顺手一起修（不阻断）\s+只核对下列条目。仍未修好的按原 `title` 再报一次，已修好的省略。\s+- .*Clarify retry log/);
+    assert.match(reviewTask, /## Prior Round Blocking Findings to Verify Closed\s+每条在 `prior` 里按原 `title` 给结论/);
+    assert.match(reviewTask, /## 顺手一起修（不阻断）\s+只核对下列条目，每条在 `prior` 里按原 `title` 给 `fixed` 或 `open`。只有写了 `fixed` 的才记成已修。\s+- .*Clarify retry log/);
+    assert.match(reviewTask, /"prior": \[\{"title":"Retry skips verification","result":"fixed"\},\{"title":"Clarify retry log","result":"fixed"\},\{"title":"Forward elapsed time","result":"fixed"\}\]/);
 
-    fs.writeFileSync(report, reviewMarkdown('pass', [findings[2]]));
+    // A later review must give a verdict on each problem the last one left; a report missing one uses no review.
+    fs.writeFileSync(report, reviewMarkdown('pass', [findings[2]], undefined, [{ title: 'Retry skips verification', result: 'fixed' }]));
+    const missing = JSON.parse(fail('record', 'review', '--report', report, '--reviewer', 'reviewer-cli').stdout).errors;
+    assert.deepEqual(missing.filter((error) => error.startsWith('prior:')), [
+      'prior: 漏了「Clarify retry log」的结论（上一轮留下的每个问题都要给 fixed 或 open）。',
+      'prior: 漏了「Forward elapsed time」的结论（上一轮留下的每个问题都要给 fixed 或 open）。'
+    ]);
+    assert.equal(readPack().review_rounds, 1);
+    fs.writeFileSync(report, reviewMarkdown('pass', [findings[2]], undefined, [
+      { title: 'Retry skips verification', result: 'fixed' }, { title: 'Clarify retry log', result: 'fixed' },
+      { title: 'Forward elapsed time', result: 'open' }
+    ]));
     // The coordinator's own report is refused and uses no review.
     const selfReview = fail('record', 'review', '--report', report);
     assert.match(JSON.parse(selfReview.stdout).errors.join('\n'), /审查员不能是总控自己（「self」）/);
@@ -3344,12 +3358,13 @@ test('dispatch records valid reviews, rejects invalid reports and self-reviews, 
     assert.equal(readPack().last_review.reviewer_model, 'review-model');
     const debt = readJsonSafe(ctx.paths.techDebtJsonPath);
     assert.equal(debt.legacy_markdown, legacy);
-    assert.deepEqual(debt.items.map(({ finding, status, fixed_in_pack }) => [finding.title, status, fixed_in_pack]), [
-      ['Clarify retry log', 'FIXED', 'W5'], ['Forward elapsed time', 'PENDING', undefined]
+    assert.deepEqual(debt.items.map(({ finding, status, fixed_in_pack, confirmed_by }) => [finding.title, status, fixed_in_pack, confirmed_by]), [
+      ['Clarify retry log', 'FIXED', 'W5', 'W5 一档第 2 次审查'], ['Forward elapsed time', 'PENDING', undefined, undefined]
     ]);
     const rendered = fs.readFileSync(ctx.paths.techDebtMdPath, 'utf8');
     assert.ok(rendered.includes(`## 旧记录\n\n${legacy}`));
-    assert.match(rendered, /~~\*\*\[LOW\]\*\* Clarify retry log: Include the attempt number~~ — 已修（在 W5 修掉）/);
+    assert.match(rendered, /~~\*\*\[LOW\]\*\* Clarify retry log: Include the attempt number~~ — 已修（W5 一档第 2 次审查确认）/);
+    assert.deepEqual(readPack().last_review.prior.map(({ result }) => result), ['fixed', 'fixed', 'open']);
     assert.match(rendered, /\[MEDIUM\].*Forward elapsed time — 待办/);
     const outcomes = readEvents(ctx.paths.eventsPath).filter(({ type }) => type === 'review_recorded');
     assert.deepEqual(outcomes.map(({ reviewer: instance, reviewer_model: model, verdict }) => [instance, model, verdict]), [
@@ -3358,6 +3373,52 @@ test('dispatch records valid reviews, rejects invalid reports and self-reviews, 
   } finally {
     fs.rmSync(repoDir, { recursive: true, force: true });
   }
+});
+
+test('「已修」要审查员明说: only a fixed verdict settles an earlier problem, and an open one blocks again', () => {
+  const { ctx } = setupCtx([{ id: 'W', title: 'Prior verdicts' }]);
+  const pack = () => ctx.state.packs.W;
+  const debt = () => readJsonSafe(ctx.paths.techDebtJsonPath).items.map(({ finding, status, not_raised: notRaised, confirmed_by: by }) =>
+    [finding.title, status, notRaised ?? false, by ?? null]);
+  startOrAdvanceActivePack(ctx);
+  recordImplementOutcome(ctx, { passed: true });
+  recordVerifyOutcome(ctx, { passed: true, summary: 'ok' });
+  recordReviewOutcome(ctx, { verdict: 'fail', findings: [
+    { severity: 'HIGH', title: 'Lost write', locator: 'src/a.mjs' },
+    { severity: 'MEDIUM', title: 'Vague log' },
+    { severity: 'LOW', title: 'Old comment' }
+  ] });
+  assert.deepEqual(priorReviewItems(ctx, pack()).map(({ title, blocking }) => [title, blocking]),
+    [['Lost write', true], ['Vague log', false], ['Old comment', false]]);
+
+  // Unknown or repeated titles are sent back with the missing ones.
+  const parsed = parseReviewReport(reviewMarkdown('pass', [], undefined, [
+    { title: 'Lost write', result: 'fixed' }, { title: 'Lost write', result: 'open' }, { title: 'Made up', result: 'fixed' }
+  ]), undefined, { priorTitles: ['Lost write', 'Vague log', 'Old comment'] });
+  assert.deepEqual(parsed.errors, [
+    'prior: 漏了「Vague log」的结论（上一轮留下的每个问题都要给 fixed 或 open）。',
+    'prior: 漏了「Old comment」的结论（上一轮留下的每个问题都要给 fixed 或 open）。',
+    'prior: 「Lost write」给了不止一次结论。',
+    'prior: 「Made up」不是上一轮留下的问题。'
+  ]);
+  assert.match(parseReviewReport(reviewMarkdown('pass', [], undefined, [{ title: 'Lost write', result: 'done' }])).errors.join('\n'), /result: expected fixed or open/);
+
+  // An earlier blocking problem said to be open blocks again without being written twice.
+  recordImplementOutcome(ctx, { passed: true });
+  recordVerifyOutcome(ctx, { passed: true, summary: 'ok' });
+  const reopened = recordReviewOutcome(ctx, { verdict: 'pass', findings: [], prior: [
+    { title: 'Lost write', result: 'open' }, { title: 'Vague log', result: 'fixed' }, { title: 'Old comment', result: 'open' }
+  ] });
+  assert.equal(reopened.outcome, 'escalated_tier2_on_review_cap');
+  assert.deepEqual(pack().pending_blocking_findings.map(({ title }) => title), ['Lost write']);
+  assert.deepEqual(debt(), [['Vague log', 'FIXED', false, 'W 一档第 2 次审查'], ['Old comment', 'IN_ROUND', false, null]]);
+
+  // A review that gives no verdict (the old way) leaves an earlier item open: not raised is not fixed.
+  recordImplementOutcome(ctx, { passed: true });
+  recordVerifyOutcome(ctx, { passed: true, summary: 'ok' });
+  assert.equal(recordReviewOutcome(ctx, { verdict: 'pass', findings: [] }).outcome, 'review_passed');
+  assert.deepEqual(debt(), [['Vague log', 'FIXED', false, 'W 一档第 2 次审查'], ['Old comment', 'PENDING', true, null]]);
+  assert.match(fs.readFileSync(ctx.paths.techDebtMdPath, 'utf8'), /Old comment — 待办（审查没再提，不算已修）/);
 });
 
 test('review severity floor overrides fail on MEDIUM/LOW only, and 2-round review cap stops adversarial loops', () => {
@@ -3500,7 +3561,7 @@ test('review report validation, routing and task briefs share configured blockin
       [['P001', 'active', medium.rule, [], ['retry']]]);
     cli('record', 'implement', '--passed');
     cli('record', 'verify', '--passed');
-    fs.writeFileSync(report, reviewMarkdown('pass', [high]));
+    fs.writeFileSync(report, reviewMarkdown('pass', [high], undefined, [{ title: medium.title, result: 'fixed' }, { title: high.title, result: 'open' }]));
     assert.equal(cli('record', 'review', '--report', report, '--reviewer', 'reviewer-cli').outcome, 'review_passed');
     assert.equal(readJsonSafe(ctx.paths.techDebtJsonPath).items[0].status, 'PENDING');
   } finally {
@@ -4090,7 +4151,8 @@ test('a review card goes into the package commit without counting as out of scop
     fs.writeFileSync(path.join(repoDir, 'src', 'app.mjs'), 'export const a = 3;\n');
     assert.equal(cli('record', 'implement', '--passed').outcome, 'ready_for_verify');
     cli('record', 'verify', '--passed');
-    assert.equal(cli(...reviewArgs('pass')).outcome, 'review_passed');
+    assert.equal(cli(...reviewArgs('pass', [], 'reviewer-cli', undefined,
+      [{ title: finding.title, result: 'fixed' }, { title: once.title, result: 'fixed' }])).outcome, 'review_passed');
     fixtureCommit(repoDir, 'W', 'src/app.mjs', 'loop-lessons');
     assert.equal(cli('record', 'commit', '--from-git').outcome, 'committed');
     const pack = readJsonSafe(ctx.paths.statePath).packs.W;
@@ -6162,8 +6224,9 @@ test('withdrawing every finding keeps the reviewed version and settles in-round 
     cli(...reviewArgs('fail', [{ severity: 'HIGH', title: 'real issue', locator: 'src/app.txt' }, { severity: 'MEDIUM', title: 'tidy names' }]));
     cli('record', 'implement', '--passed');
     cli('record', 'verify', '--passed', '--allow-self-report');
-    // Round two leaves out the fixed MEDIUM and reports only a wrong HIGH.
-    cli(...reviewArgs('fail', [{ severity: 'HIGH', title: 'ghost', locator: 'src/ghost.txt' }]));
+    // Round two says the MEDIUM is fixed and reports only a wrong HIGH.
+    cli(...reviewArgs('fail', [{ severity: 'HIGH', title: 'ghost', locator: 'src/ghost.txt' }], 'reviewer-cli', undefined,
+      [{ title: 'real issue', result: 'fixed' }, { title: 'tidy names', result: 'fixed' }]));
     fs.writeFileSync(path.join(repoDir, 'src/app.txt'), 'edited after the review\n');
     assert.equal(cli('review', 'withdraw', '--finding', '1', '--missing-locator', '--reason', '文件不存在').outcome, 'review_passed');
     assert.deepEqual(readJsonSafe(ctx.paths.techDebtJsonPath).items.map(({ finding, status }) => [finding.title, status]), [['tidy names', 'FIXED']]);

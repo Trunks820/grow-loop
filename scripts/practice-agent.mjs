@@ -26,7 +26,17 @@ if (role === 'review') {
   const acceptance = step.acceptance ?? (scenario.acceptance ?? []).map((criterion) => ({
     id: criterion.split(' · ')[0], result: 'pass', evidence: '执行者完成说明里那一行，和 src/app.txt 对得上'
   }));
-  const report = { verdict: step.verdict, summary: step.summary ?? `剧本第 ${index + 1} 次审查`, findings: step.findings ?? [], acceptance };
+  // The brief's example lists the problems left from the last review. Without a scripted verdict, one
+  // reported again is still open and the others are fixed.
+  const example = fs.readFileSync(value('--task'), 'utf8').split(/\r?\n/).find((line) => line.startsWith('{ "verdict":'));
+  const findings = step.findings ?? [];
+  const reported = new Set(findings.map(({ title }) => title));
+  const prior = step.prior ?? (example ? JSON.parse(example).prior ?? [] : [])
+    .map(({ title }) => ({ title, result: reported.has(title) ? 'open' : 'fixed' }));
+  const report = {
+    verdict: step.verdict, summary: step.summary ?? `剧本第 ${index + 1} 次审查`, findings, acceptance,
+    ...(prior.length && { prior })
+  };
   console.log(`VERDICT: ${step.verdict.toUpperCase()}\n\n\`\`\`json\n${JSON.stringify(report, null, 2)}\n\`\`\``);
   process.exit(0);
 }

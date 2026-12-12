@@ -4,7 +4,7 @@ import { ensureDir, getStatePaths, readVerificationBaseline } from './state.mjs'
 import { inRoundTechDebt } from './tech-debt.mjs';
 import { lessonDirs, relatedProjectCards, selectCards } from './lesson-cards.mjs';
 import { buildRedactor } from './redact.mjs';
-import { getBudgets, getRepairRounds, getTierReviews, isClosureReview, tierKey, tierReviewLimit } from './router.mjs';
+import { getBudgets, getRepairRounds, getTierReviews, isClosureReview, priorReviewItems, tierKey, tierReviewLimit } from './router.mjs';
 import { getVerificationPlan } from './verify.mjs';
 import { evidenceLabel, findVerifyGuide, packAcceptance } from './acceptance.mjs';
 import { namesCode, scanReferences } from './ref-scan.mjs';
@@ -374,10 +374,14 @@ export function buildTaskPrompt(ctx, { pack, packDef, stage, runDir, instance })
     addCompletionCheck(lines, pack);
     addArtifactDirectory(lines, stateDir, pack.id);
 
-    addReviewFindings(lines, 'Prior Round Blocking Findings to Verify Closed', pack.pending_blocking_findings);
+    const priorItems = priorReviewItems(ctx, pack);
+    addReviewFindings(lines, 'Prior Round Blocking Findings to Verify Closed', pack.pending_blocking_findings,
+      priorItems.some(({ blocking: isBlocking }) => isBlocking)
+        ? '每条在 `prior` 里按原 `title` 给结论：修好了写 `fixed`，没修好写 `open`（`acceptance:` 开头的照 `acceptance` 给结论）。写了 `open` 的会自动算成挡住的问题，不用再写进 `findings`。'
+        : undefined);
     if (pack.review_rounds >= 1) {
       addReviewFindings(lines, '顺手一起修（不阻断）', inRoundTechDebt(stateDir, pack.id),
-        '只核对下列条目。仍未修好的按原 `title` 再报一次，已修好的省略。');
+        '只核对下列条目，每条在 `prior` 里按原 `title` 给 `fixed` 或 `open`。只有写了 `fixed` 的才记成已修。');
     }
 
     lines.push('## Required Output Format');
@@ -392,8 +396,12 @@ export function buildTaskPrompt(ctx, { pack, packDef, stage, runDir, instance })
       : [];
     const acceptance = packAcceptance(packDef).filter(({ checker }) => checker !== 'human')
       .map(({ id }) => ({ id, result: 'pass', evidence: '在哪核对到的', note: '' }));
-    lines.push(`{ "verdict": "pass", "summary": "...", "findings": ${JSON.stringify(exampleFindings)}${acceptance.length ? `, "acceptance": ${JSON.stringify(acceptance)}` : ''} }`);
+    const prior = priorItems.map(({ title }) => ({ title, result: 'fixed' }));
+    lines.push(`{ "verdict": "pass", "summary": "...", "findings": ${JSON.stringify(exampleFindings)}${acceptance.length ? `, "acceptance": ${JSON.stringify(acceptance)}` : ''}${prior.length ? `, "prior": ${JSON.stringify(prior)}` : ''} }`);
     lines.push('```');
+    if (prior.length) {
+      lines.push('', '`prior` 要包含上一轮留下的每个问题，按原 `title` 写，漏一条报告会被退回。');
+    }
     if (acceptance.length) {
       lines.push('', '`acceptance` 要包含「验收标准」里每一条不是人验的验收，漏一条报告会被退回。`fail` 和 `no_evidence` 会自动算成挡住的问题，不用再写进 `findings`。');
     }

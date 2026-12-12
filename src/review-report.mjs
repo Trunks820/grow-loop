@@ -2,6 +2,8 @@ import { ACCEPTANCE_RESULTS } from './acceptance.mjs';
 
 export const BLOCKING_REVIEW_SEVERITIES = ['BLOCKER', 'HIGH'];
 const REVIEW_SEVERITIES = ['BLOCKER', 'HIGH', 'MEDIUM', 'LOW'];
+// What a later review says about each problem left from the review before it.
+export const PRIOR_RESULTS = ['fixed', 'open'];
 
 export function getBlockingReviewSeverities(config) {
   const configured = config?.review?.blocking_severities ?? BLOCKING_REVIEW_SEVERITIES;
@@ -58,9 +60,9 @@ function locateInvalidJson(json) {
 
 /**
  * Parse the Markdown format emitted by the closing review task. With `acceptanceIds`, the report must
- * give a result for each of those criteria.
+ * give a result for each of those criteria; with `priorTitles`, one for each problem left from the last review.
  */
-export function parseReviewReport(markdown, blockingSeverities = getBlockingReviewSeverities(), { acceptanceIds = null } = {}) {
+export function parseReviewReport(markdown, blockingSeverities = getBlockingReviewSeverities(), { acceptanceIds = null, priorTitles = null } = {}) {
   const lines = markdown.split(/\r\n|\n|\r/);
   const verdictLines = [];
   const jsonBlocks = [];
@@ -173,9 +175,39 @@ export function parseReviewReport(markdown, blockingSeverities = getBlockingRevi
     }
   }
 
+  let prior = null;
+  if (data.prior !== undefined) {
+    if (!Array.isArray(data.prior)) errors.push(`${location}, prior: expected an array.`);
+    else {
+      prior = data.prior.map((item, index) => {
+        const fieldLocation = `${location}, prior ${index + 1}`;
+        const title = typeof item?.title === 'string' ? item.title.trim() : '';
+        const result = typeof item?.result === 'string' ? item.result.toLowerCase() : null;
+        if (!title) errors.push(`${fieldLocation}, title: expected the title of a problem from the last review.`);
+        if (!PRIOR_RESULTS.includes(result)) errors.push(`${fieldLocation}, result: expected fixed or open.`);
+        const normalized = { title, result };
+        if (item?.note !== undefined) {
+          if (typeof item.note === 'string') normalized.note = item.note;
+          else errors.push(`${fieldLocation}, note: expected a string.`);
+        }
+        return normalized;
+      });
+    }
+  }
+  if (priorTitles) {
+    const given = (prior ?? []).map(({ title }) => title);
+    for (const title of priorTitles.filter((expected) => !given.includes(expected))) {
+      errors.push(`prior: 漏了「${title}」的结论（上一轮留下的每个问题都要给 fixed 或 open）。`);
+    }
+    for (const title of new Set(given.filter((item, index) => item && (given.indexOf(item) !== index || !priorTitles.includes(item))))) {
+      errors.push(`prior: 「${title}」${priorTitles.includes(title) ? '给了不止一次结论' : '不是上一轮留下的问题'}。`);
+    }
+  }
+
   const blocking = new Set(blockingSeverities);
   const blockingIndex = findings.findIndex(({ severity }) => blocking.has(severity));
-  const acceptanceBlocks = (acceptance ?? []).some(({ result }) => result && result !== 'pass');
+  const acceptanceBlocks = (acceptance ?? []).some(({ result }) => result && result !== 'pass')
+    || (prior ?? []).some(({ result }) => result === 'open');
   if (verdict === 'FAIL' && blockingIndex === -1 && !acceptanceBlocks) {
     const blockingLabels = [...blocking].join(', ') || 'none';
     errors.push(`${location}, findings: FAIL requires at least one configured blocking finding or a criterion that did not pass (blocking severities: ${blockingLabels}).`);
@@ -183,5 +215,5 @@ export function parseReviewReport(markdown, blockingSeverities = getBlockingRevi
   if (verdict === 'PASS' && blockingIndex !== -1) {
     errors.push(`${location}, finding ${blockingIndex + 1}, severity: PASS cannot include ${findings[blockingIndex].severity} when it is configured to block.`);
   }
-  return errors.length ? { errors } : { verdict, summary: data.summary ?? '', findings, ...(acceptance && { acceptance }) };
+  return errors.length ? { errors } : { verdict, summary: data.summary ?? '', findings, ...(acceptance && { acceptance }), ...(prior && { prior }) };
 }

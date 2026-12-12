@@ -8,7 +8,7 @@ import { packFillSteps, packNeeds } from './handoff.mjs';
 import { parseBlockedParts, taskBriefWarnings } from './task-builder.mjs';
 import { getVerificationCommands } from './verify.mjs';
 import { ALLOWED_GATE_REASONS, createGate, PREFLIGHT_GATE_REASONS } from './gate.mjs';
-import { deferInRoundTechDebt, recordReviewTechDebt } from './tech-debt.mjs';
+import { deferInRoundTechDebt, inRoundTechDebt, recordReviewTechDebt } from './tech-debt.mjs';
 import { addProjectCard, deleteProjectCard, describeCard, selectCards, textBlock } from './lesson-cards.mjs';
 import { getBlockingReviewSeverities } from './review-report.mjs';
 import { checkExternalCommits, differencesFromReviewed, existedAtCommit, readCommitFiles, readGitPosition, readPackageAddedLines, readWorktreeSnapshot, scanCommitScope, scanOutOfScopeChanges, snapshotReviewedTree } from './git-watch.mjs';
@@ -471,6 +471,18 @@ export function tierKey(tier) {
 }
 
 export const TIER_LABELS = { tier1: '一档', tier2: '二档' };
+
+// The problems a later review gives a verdict on: the last review's blocking findings, except criteria,
+// which the acceptance results cover, and the non-blocking items to fix in this round.
+export function priorReviewItems(ctx, pack) {
+  if (!((pack.review_rounds ?? 0) >= 1)) return [];
+  const blocking = (pack.pending_blocking_findings || [])
+    .filter(({ locator }) => !String(locator ?? '').startsWith('acceptance:'))
+    .map((finding) => ({ ...finding, blocking: true }));
+  const inRound = inRoundTechDebt(ctx.stateDir, pack.id).map((finding) => ({ ...finding, blocking: false }));
+  const seen = new Set();
+  return [...blocking, ...inRound].filter(({ title }) => title && !seen.has(title) && seen.add(title));
+}
 
 // After the first review, later reviews (tier2's included) check only open and newly introduced issues.
 export function isClosureReview(pack, budgets) {
@@ -1030,9 +1042,16 @@ export function recordReviewOutcome(ctx, payload) {
     }
   }
 
+  // A blocking finding from the last review that the reviewer says is still open blocks again.
+  const prior = Array.isArray(payload.prior) ? redactor.redactValue(payload.prior) : null;
+  const reopened = (prior ?? []).filter(({ result }) => result === 'open')
+    .map(({ title }) => (pack.pending_blocking_findings || []).find((finding) => finding.title === title))
+    .filter((finding) => finding && !blocking.some(({ title }) => title === finding.title));
+  blocking.push(...reopened);
+
   // A legacy --verdict fail without findings still needs a configured blocking severity.
   const rawVerdictLower = String(payload.verdict || '').toLowerCase();
-  if (rawVerdictLower === 'fail' && findings.length === 0 && !acceptanceFindings.length && blockingSeverities.size) {
+  if (rawVerdictLower === 'fail' && findings.length === 0 && !acceptanceFindings.length && !reopened.length && blockingSeverities.size) {
     blocking.push({
       severity: blockingSeverities.has('HIGH') ? 'HIGH' : blockingSeverities.values().next().value,
       title: summary || `第 ${pack.review_rounds} 次审查没过，审查员没写具体问题`,
@@ -1044,7 +1063,11 @@ export function recordReviewOutcome(ctx, payload) {
   // What the reviewer saw, so a commit that differs from it is not reported as simply reviewed.
   const reviewedTree = snapshotReviewedTree(state.repo_dir, stateDir);
   const verdictNormalized = effectivePass ? 'PASS' : 'FAIL';
-  const debtCount = recordReviewTechDebt(stateDir, config, pack.id, pack.review_rounds, nonBlocking, effectivePass);
+  // Only the reviewer's own word marks an earlier item fixed, and the record says which review gave it.
+  const priorVerdicts = prior && prior.map(({ title, result }) => [title, result]);
+  const confirmedBy = `${pack.id} ${TIER_LABELS[tier] ?? tier}第 ${tierRound} 次审查`;
+  const debtCount = recordReviewTechDebt(stateDir, config, pack.id, pack.review_rounds, nonBlocking, effectivePass,
+    { prior: priorVerdicts && new Map(priorVerdicts), confirmedBy });
 
   const reviewRunId = payload.runId || selfRunId || null;
   pack.last_review = {
@@ -1060,6 +1083,7 @@ export function recordReviewOutcome(ctx, payload) {
     non_blocking_count: nonBlocking.length,
     summary,
     ...(acceptance && { acceptance }),
+    ...(prior && { prior }),
     at: new Date().toISOString()
   };
 
@@ -1080,7 +1104,8 @@ export function recordReviewOutcome(ctx, payload) {
     non_blocking_count: nonBlocking.length,
     tech_debt_recorded: debtCount,
     summary,
-    ...(acceptance && { acceptance })
+    ...(acceptance && { acceptance }),
+    ...(prior && { prior })
   });
 
   if (effectivePass) {
@@ -1101,7 +1126,9 @@ export function recordReviewOutcome(ctx, payload) {
   const undoFields = Object.fromEntries(verifyRepairFields.map((field) => [field, pack[field]]));
   pack.last_review.repair_undo = {
     fields: { ...undoFields, repair_rounds: getRepairRounds(pack) }, lesson_ids: [], reviewed_tree: reviewedTree,
-    non_blocking: redactor.redactValue(nonBlocking)
+    non_blocking: redactor.redactValue(nonBlocking),
+    prior: priorVerdicts,
+    confirmed_by: confirmedBy
   };
   for (const bf of blocking) {
     pack.last_review.repair_undo.lesson_ids.push(recordReviewCard(ctx, pack, bf, {
@@ -1257,7 +1284,8 @@ export function withdrawFinding(ctx, { packId, index, reason, missingLocator, qu
     review_run_id: pack.last_review.run_id ?? null, implement_run_id: pack.last_run_id ?? null
   };
   pack.reviewed_tree = undo.reviewed_tree ?? null;
-  recordReviewTechDebt(stateDir, config, pack.id, pack.last_review.round, undo.non_blocking ?? [], true);
+  recordReviewTechDebt(stateDir, config, pack.id, pack.last_review.round, undo.non_blocking ?? [], true,
+    { prior: undo.prior ? new Map(undo.prior) : null, confirmedBy: undo.confirmed_by ?? null });
   appendEvent(stateDir, config, { type: 'review_passed_after_withdrawal', pack_id: pack.id, round: pack.last_review.round, withdrawn: count });
   saveState(stateDir, state);
   return { outcome: 'review_passed', pack_id: pack.id, withdrawn: count };
