@@ -3331,8 +3331,8 @@ test('dispatch records valid reviews, rejects invalid reports and self-reviews, 
     const reviewTask = fs.readFileSync(path.join(roundTwo.run_dir, 'task.md'), 'utf8');
     assert.match(reviewTask, /Round 2\/2/);
     assert.match(reviewTask, /Verify ONLY the listed prior findings and any new `BLOCKER` or `HIGH` regressions introduced by the repair/);
-    assert.match(reviewTask, /## Prior Round Blocking Findings to Verify Closed\s+每条在 `prior` 里按原 `title` 给结论/);
-    assert.match(reviewTask, /## 顺手一起修（不阻断）\s+只核对下列条目，每条在 `prior` 里按原 `title` 给 `fixed` 或 `open`。只有写了 `fixed` 的才记成已修。\s+- .*Clarify retry log/);
+    assert.match(reviewTask, /## Prior Round Blocking Findings to Verify Closed\s+每条在 `prior` 里按下面示例里的 `title` 给结论（同名的问题带着位置）/);
+    assert.match(reviewTask, /## 顺手一起修（不阻断）\s+只核对下列条目，每条在 `prior` 里按下面示例里的 `title` 给 `fixed` 或 `open`。只有写了 `fixed` 的才记成已修。\s+- .*Clarify retry log/);
     assert.match(reviewTask, /"prior": \[\{"title":"Retry skips verification","result":"fixed"\},\{"title":"Clarify retry log","result":"fixed"\},\{"title":"Forward elapsed time","result":"fixed"\}\]/);
 
     // A later review must give a verdict on each problem the last one left; a report missing one uses no review.
@@ -3384,12 +3384,15 @@ test('「已修」要审查员明说: only a fixed verdict settles an earlier pr
   recordImplementOutcome(ctx, { passed: true });
   recordVerifyOutcome(ctx, { passed: true, summary: 'ok' });
   recordReviewOutcome(ctx, { verdict: 'fail', findings: [
-    { severity: 'HIGH', title: 'Lost write', locator: 'src/a.mjs' },
+    { severity: 'HIGH', title: 'Lost write', locator: 'src/a.mjs', rule: '下次写盘后读回来核对' },
+    { severity: 'HIGH', title: 'Lost write', locator: 'src/b.mjs' },
     { severity: 'MEDIUM', title: 'Vague log' },
     { severity: 'LOW', title: 'Old comment' }
   ] });
-  assert.deepEqual(priorReviewItems(ctx, pack()).map(({ title, blocking }) => [title, blocking]),
-    [['Lost write', true], ['Vague log', false], ['Old comment', false]]);
+  // Two problems with one title are told apart by their location.
+  assert.deepEqual(priorReviewItems(ctx, pack()).map(({ key, blocking }) => [key, blocking]),
+    [['Lost write（src/a.mjs）', true], ['Lost write（src/b.mjs）', true], ['Vague log', false], ['Old comment', false]]);
+  assert.equal(loadCards(ctx).project.length, 1);
 
   // Unknown or repeated titles are sent back with the missing ones.
   const parsed = parseReviewReport(reviewMarkdown('pass', [], undefined, [
@@ -3407,10 +3410,13 @@ test('「已修」要审查员明说: only a fixed verdict settles an earlier pr
   recordImplementOutcome(ctx, { passed: true });
   recordVerifyOutcome(ctx, { passed: true, summary: 'ok' });
   const reopened = recordReviewOutcome(ctx, { verdict: 'pass', findings: [], prior: [
-    { title: 'Lost write', result: 'open' }, { title: 'Vague log', result: 'fixed' }, { title: 'Old comment', result: 'open' }
+    { title: 'Lost write（src/a.mjs）', result: 'open' }, { title: 'Lost write（src/b.mjs）', result: 'fixed' },
+    { title: 'Vague log', result: 'fixed' }, { title: 'Old comment', result: 'open' }
   ] });
   assert.equal(reopened.outcome, 'escalated_tier2_on_review_cap');
-  assert.deepEqual(pack().pending_blocking_findings.map(({ title }) => title), ['Lost write']);
+  assert.deepEqual(pack().pending_blocking_findings.map(({ title, locator }) => [title, locator]), [['Lost write', 'src/a.mjs']]);
+  // Carrying a problem over as open writes no second card for its rule.
+  assert.equal(loadCards(ctx).project.length, 1);
   assert.deepEqual(debt(), [['Vague log', 'FIXED', false, 'W 一档第 2 次审查'], ['Old comment', 'IN_ROUND', false, null]]);
 
   // A review that gives no verdict (the old way) leaves an earlier item open: not raised is not fixed.
@@ -3422,16 +3428,22 @@ test('「已修」要审查员明说: only a fixed verdict settles an earlier pr
 });
 
 test('要你定: a reviewer\'s choices must be complete, or the report is sent back', () => {
-  const choice = (fields) => ({ title: '算不算完工', detail: '两种都说得通。', options: [{ id: 'a', label: '算' }, { id: 'b', label: '不算' }], ...fields });
+  const choice = (fields) => ({ title: '算不算完工', detail: '两种都说得通。', options: [{ id: 'a', label: '算' }, { id: 'b', label: '不算' }], recommended: 'a', ...fields });
   const parse = (choices) => parseReviewReport(`VERDICT: PASS\n\n\`\`\`json\n${JSON.stringify({
     verdict: 'pass', summary: 's', findings: [], choices
   })}\n\`\`\`\n`);
   assert.deepEqual(parse([choice({ current: 'a', recommended: 'b' })]).choices, [choice({ current: 'a', recommended: 'b' })]);
+  // Option IDs are kept in lower case, the way they are answered.
+  assert.deepEqual(parse([choice({ options: [{ id: 'A', label: '算' }, { id: 'B', label: '不算' }], current: 'A', recommended: 'B' })]).choices,
+    [choice({ current: 'a', recommended: 'b' })]);
   assert.deepEqual(parse([choice({ options: [{ id: 'a', label: '算' }] })]).errors, ['JSON block at line 3, choice 1, options: 要 2–3 个选项，现在是 1 个。']);
   assert.deepEqual(parse([choice({ recommended: 'c' })]).errors, ['JSON block at line 3, choice 1, recommended: 「c」不在选项里。']);
+  assert.deepEqual(parse([choice({ recommended: undefined })]).errors, ['JSON block at line 3, choice 1, recommended: 要写你建议哪个选项。']);
   assert.deepEqual(parse([choice({ detail: ' ' })]).errors, ['JSON block at line 3, choice 1, detail: 要写为什么这件事要人定。']);
-  assert.deepEqual(parse([choice({ options: [{ id: 'other', label: '别的' }, { id: 'b', label: '不算' }] })]).errors,
-    ['JSON block at line 3, choice 1, options: 选项 id 不能重复，也不能叫 other。']);
+  for (const reserved of ['other', 'abort']) {
+    assert.deepEqual(parse([choice({ options: [{ id: reserved, label: '别的' }, { id: 'b', label: '不算' }], recommended: 'b' })]).errors,
+      ['JSON block at line 3, choice 1, options: 选项 id 只用小写字母、数字、- 和 _，不能重复，也不能叫 other、abort。']);
+  }
 });
 
 test('要你定: the loop stops for each choice, an answer is not a repair, and the briefs carry it', () => {
@@ -3440,7 +3452,7 @@ test('要你定: the loop stops for each choice, an answer is not a repair, and 
   const brief = (result) => fs.readFileSync(path.join(result.run_dir, 'task.md'), 'utf8');
   const pack = () => readJsonSafe(ctx.paths.statePath).packs.W;
   const done = { title: '删掉方案后算不算完工', detail: '现在算完工，也可以要求先处理放弃的包。', options: [{ id: 'a', label: '算完工' }, { id: 'b', label: '不算完工' }], current: 'a', recommended: 'a' };
-  const pass = { title: '取消最后一栋后能不能放行', detail: '两种都说得通。', options: [{ id: 'keep', label: '还能放行' }, { id: 'stop', label: '不能放行' }] };
+  const pass = { title: '取消最后一栋后能不能放行', detail: '两种都说得通。', options: [{ id: 'keep', label: '还能放行' }, { id: 'stop', label: '不能放行' }], recommended: 'stop' };
   const report = (verdict, findings, choices) => {
     const file = path.join(REVIEW_REPORTS, `choice-${++reviewReportCount}.md`);
     fs.writeFileSync(file, `VERDICT: ${verdict.toUpperCase()}\n\n\`\`\`json\n${JSON.stringify({
@@ -3460,16 +3472,19 @@ test('要你定: the loop stops for each choice, an answer is not a repair, and 
     assert.match(question.body, /为什么停：审查员认为这是做法上的取舍，不是代码写错了，要你拿主意。\n现在什么情况：\n现在算完工，也可以要求先处理放弃的包。\n现在的做法是「算完工」。\n这次审查一共有 2 条要你定，这是第 1 条。\n怎么选：\n- 「算完工」：现在就是这样，选它不用再改。\n- 「不算完工」：执行者照这个改一版，再审。\n- 「另一种」：写你想要的做法，执行者照你的话改一版，再审。\n这一版不算修复次数，这一档多给一次审查。\n建议：「算完工」（审查员建议）。$/);
     assert.deepEqual(question.options.map(({ id, needs_text: text }) => [id, text]), [['a', false], ['b', false], ['other', true]]);
     assert.equal(question.recommended, 'a');
-    // Without an answer the loop keeps asking the same question.
+    // Without an answer the loop keeps asking the same question, and the report and evidence pack say it waits.
     assert.equal(cli('next').question.id, question.id);
     assert.equal(cli('next').question.id, question.id);
+    assert.match(runCliText(['report'], repoDir), /\| W \| 要你定 \|/);
+    cli('evidence');
+    assert.match(fs.readFileSync(path.join(repoDir, '.loop', 'evidence.md'), 'utf8'), /\| W \| 第 1 次 \| 删掉方案后算不算完工 \| 还没答 \|/);
     assert.match(runCliFailure(['answer', '--question', question.id, '--option', 'other'], repoDir).stderr, /--text/);
 
     // The first answer brings the second choice; the last one sends the package back to be built.
     assert.equal(cli('answer', '--question', question.id, '--option', 'b', '--text', '放弃的包也得有个交代').outcome, 'choice_answered');
     const second = cli('status', '--format', 'shell').question;
     assert.equal(second.title, '要你定：取消最后一栋后能不能放行');
-    assert.equal(second.recommended, null);
+    assert.equal(second.recommended, 'stop');
     assert.equal(cli('answer', '--question', second.id, '--option', 'other', '--text', '弹窗问一次再放行').outcome, 'resumed_implement');
     assert.deepEqual([pack().status, pack().tier1_repairs, pack().tier1_reviews, pack().tier1_review_limit], ['IMPLEMENT', 0, 1, 3]);
     assert.equal(pack().passed_by, undefined);
@@ -3511,11 +3526,36 @@ test('要你定: the loop stops for each choice, an answer is not a repair, and 
       assert.deepEqual([state.status, state.tier1_repairs], ['IMPLEMENT', 1]);
       const repair = brief(run('dispatch', '--dry-run'));
       assert.match(repair, /## 你定的[\s\S]*你选：不算完工[\s\S]*## 要修的问题\n- .*保存丢数据/);
+      // Withdrawing the only blocking finding makes it a pass: the repair charge goes, and the chosen way still gets built.
+      const withdrawn = run('review', 'withdraw', '--finding', '1', '--missing-locator', '--reason', '文件不存在');
+      assert.equal(withdrawn.outcome, 'resumed_implement');
+      const after = readJsonSafe(failed.ctx.paths.statePath).packs.W;
+      assert.deepEqual([after.status, after.tier1_repairs, after.tier1_review_limit], ['IMPLEMENT', 0, 3]);
     } finally {
       fs.rmSync(failed.repoDir, { recursive: true, force: true });
     }
   } finally {
     fs.rmSync(kept.repoDir, { recursive: true, force: true });
+  }
+});
+
+test('a review after the first needs a report with prior verdicts, also without criteria for the reviewer', () => {
+  const { repoDir } = setupCtx([{
+    id: 'W', acceptance_criteria: ['AC1 · 人看一眼'], acceptance_details: [{ id: 'AC1', evidence: [], checker: 'human' }]
+  }], { verification: { commands: [] } });
+  const cli = (...args) => runCli(args, repoDir);
+  try {
+    cli('next');
+    cli('record', 'implement', '--passed');
+    cli('record', 'verify', '--passed');
+    assert.equal(cli('record', 'review', '--reviewer', 'reviewer-cli', '--verdict', 'fail',
+      '--findings', JSON.stringify([{ severity: 'HIGH', title: 'Lost write', locator: 'src/a.mjs' }])).outcome, 'repair_tier1');
+    cli('record', 'implement', '--passed');
+    cli('record', 'verify', '--passed');
+    assert.match(runCliFailure(['record', 'review', '--reviewer', 'reviewer-cli', '--verdict', 'pass'], repoDir).stderr,
+      /上一轮还有问题，审查结果要用审查报告登记/);
+  } finally {
+    fs.rmSync(repoDir, { recursive: true, force: true });
   }
 });
 
@@ -4041,7 +4081,16 @@ test('core ideas from the plan go into every dev and review brief and change onl
     assert.doesNotMatch(next, /不自动销账/);
     assert.deepEqual(cli('status', '--format', 'shell').core_ideas, { version: 2, confirmed: false, stale_packs: ['W1'] });
     assert.match(runCliText(['report'], repoDir),
-      /### 核心想法\n\n- 现在用第 2 版，共 3 条（AI 归纳，你还没看过）\n- 最近一次改：\d{4}-\d\d-\d\d，「不自动销账」挪到错题本的规矩里\n- 按旧版做完的包：W1（第 1 版），要不要返工由你定\n/);
+      /### 核心想法\n\n- 现在用第 2 版，共 3 条（AI 归纳，你还没看过）\n- 最近一次改：\d{4}-\d\d-\d\d，「不自动销账」挪到错题本的规矩里；去掉「不自动销账。」\n- 按旧版做完的包：W1（第 1 版），要不要返工由你定\n/);
+
+    // A package records the version it was built under, even when the ideas change before its commit.
+    cli('record', 'implement', '--passed');
+    cli('ideas', '--handoff', plan(['只留一条想法。', '再加一条。', '第三条。']), '--reason', '又改了');
+    cli('record', 'verify', '--passed');
+    cli(...reviewArgs('pass'));
+    cli('record', 'commit', '--sha', '222222222222');
+    assert.equal(readJsonSafe(ctx.paths.statePath).packs.W2.core_ideas_version, 2);
+    assert.deepEqual(cli('status', '--format', 'shell').core_ideas.stale_packs, ['W1', 'W2']);
   } finally {
     fs.rmSync(repoDir, { recursive: true, force: true });
   }

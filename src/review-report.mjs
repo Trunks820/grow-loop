@@ -4,6 +4,8 @@ export const BLOCKING_REVIEW_SEVERITIES = ['BLOCKER', 'HIGH'];
 const REVIEW_SEVERITIES = ['BLOCKER', 'HIGH', 'MEDIUM', 'LOW'];
 // What a later review says about each problem left from the review before it.
 export const PRIOR_RESULTS = ['fixed', 'open'];
+// Answers the loop keeps for itself at a choice stop.
+const RESERVED_CHOICE_IDS = ['other', 'abort'];
 
 export function getBlockingReviewSeverities(config) {
   const configured = config?.review?.blocking_severities ?? BLOCKING_REVIEW_SEVERITIES;
@@ -186,20 +188,24 @@ export function parseReviewReport(markdown, blockingSeverities = getBlockingRevi
         const detail = typeof item?.detail === 'string' ? item.detail.trim() : '';
         if (!title) errors.push(`${fieldLocation}, title: 要写这条取舍是什么。`);
         if (!detail) errors.push(`${fieldLocation}, detail: 要写为什么这件事要人定。`);
+        // Option IDs are answered as given, so they are lower case and never one of the loop's own answers.
+        const optionId = (value) => typeof value === 'string' ? value.trim().toLowerCase() : '';
         const options = Array.isArray(item?.options) ? item.options.map((choice) => ({
-          id: typeof choice?.id === 'string' ? choice.id.trim() : '',
+          id: optionId(choice?.id),
           label: typeof choice?.label === 'string' ? choice.label.trim() : ''
         })) : [];
         const ids = options.map(({ id }) => id);
         if (options.length < 2 || options.length > 3) errors.push(`${fieldLocation}, options: 要 2–3 个选项，现在是 ${options.length} 个。`);
         if (options.some(({ id, label }) => !id || !label)) errors.push(`${fieldLocation}, options: 每个选项都要有 id 和 label。`);
-        if (new Set(ids).size !== ids.length || ids.includes('other')) errors.push(`${fieldLocation}, options: 选项 id 不能重复，也不能叫 other。`);
+        if (new Set(ids).size !== ids.length || ids.some((id) => RESERVED_CHOICE_IDS.includes(id)) || ids.some((id) => id && !/^[a-z0-9_-]+$/.test(id))) {
+          errors.push(`${fieldLocation}, options: 选项 id 只用小写字母、数字、- 和 _，不能重复，也不能叫 ${RESERVED_CHOICE_IDS.join('、')}。`);
+        }
         const normalized = { title, detail, options };
+        if (item?.recommended === undefined || item.recommended === null) errors.push(`${fieldLocation}, recommended: 要写你建议哪个选项。`);
         for (const field of ['current', 'recommended']) {
           if (item?.[field] === undefined || item[field] === null) continue;
-          if (typeof item[field] !== 'string' || !ids.includes(item[field])) {
-            errors.push(`${fieldLocation}, ${field}: 「${item[field]}」不在选项里。`);
-          } else normalized[field] = item[field];
+          if (!ids.includes(optionId(item[field]))) errors.push(`${fieldLocation}, ${field}: 「${item[field]}」不在选项里。`);
+          else normalized[field] = optionId(item[field]);
         }
         return normalized;
       });

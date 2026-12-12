@@ -474,14 +474,18 @@ export const TIER_LABELS = { tier1: '一档', tier2: '二档' };
 
 // The problems a later review gives a verdict on: the last review's blocking findings, except criteria,
 // which the acceptance results cover, and the non-blocking items to fix in this round.
+// Each item has the `key` the report answers it by: its title, with the location added when two share a title.
 export function priorReviewItems(ctx, pack) {
   if (!((pack.review_rounds ?? 0) >= 1)) return [];
   const blocking = (pack.pending_blocking_findings || [])
     .filter(({ locator }) => !String(locator ?? '').startsWith('acceptance:'))
     .map((finding) => ({ ...finding, blocking: true }));
   const inRound = inRoundTechDebt(ctx.stateDir, pack.id).map((finding) => ({ ...finding, blocking: false }));
+  const items = [...blocking, ...inRound].filter(({ title }) => title);
+  const shared = new Set(items.map(({ title }) => title).filter((title, index, all) => all.indexOf(title) !== index));
   const seen = new Set();
-  return [...blocking, ...inRound].filter(({ title }) => title && !seen.has(title) && seen.add(title));
+  return items.map((item) => ({ ...item, key: shared.has(item.title) && item.locator ? `${item.title}（${item.locator}）` : item.title }))
+    .filter(({ key }) => !seen.has(key) && seen.add(key));
 }
 
 // After the first review, later reviews (tier2's included) check only open and newly introduced issues.
@@ -861,6 +865,8 @@ export function recordImplementOutcome(ctx, payload) {
       summary: payload.summary || 'Implementation completed',
       ...(completion && { completion_note: completion })
     });
+    // The core ideas this version was built under, recorded on the package when it is committed.
+    if (ctx.manifest.core_ideas) pack.core_ideas_version_used = ctx.manifest.core_ideas.version ?? 1;
     if (scan.files?.length || (scan.files === null && scan.git_expected)) return outOfScopeOutcome(ctx, pack, 'VERIFY', scan);
     pack.status = 'VERIFY';
     saveState(stateDir, state);
@@ -1053,20 +1059,33 @@ function answerChoice(ctx, pack, act, decision) {
   const next = askChoice(ctx, pack, resumeStatus);
   if (next) return { ...next, outcome: 'choice_answered', pack_id: pack.id };
 
-  const answers = pack.choice_answers.filter(({ review_round: round }) => round === choice.review_round);
   delete pack.pending_choices;
-  if (resumeStatus === 'READY_TO_COMMIT' && answers.every(({ keeps_current: kept }) => kept)) {
+  if (resumeStatus === 'READY_TO_COMMIT') {
     pack.status = 'READY_TO_COMMIT';
+    const settled = settleChoicesOnPass(ctx, pack, choice.review_round);
+    if (settled) return settled;
     saveState(ctx.stateDir, ctx.state);
     return { outcome: 'ready_to_commit', pack_id: pack.id, kept_current: true };
   }
-  if (resumeStatus === 'READY_TO_COMMIT') {
-    // Another way was chosen after a pass: one more version and review on this tier, not a repair.
-    const key = tierKey(pack.current_tier);
-    pack[`${key}_review_limit`] = tierReviewLimit(pack, key, getBudgets(ctx.config)) + 1;
-    delete pack.passed_by;
-    delete pack.reviewed_tree;
-  }
+  pack.status = 'IMPLEMENT';
+  saveState(ctx.stateDir, ctx.state);
+  return { outcome: 'resumed_implement', pack_id: pack.id, active_instance: pack.active_instance };
+}
+
+/**
+ * For a package that passed its review: ask a trade-off still open, or, when an answer of that review
+ * chose another way, send it back for one more version and review on this tier, not a repair.
+ * Returns null when it can go to commit.
+ */
+function settleChoicesOnPass(ctx, pack, round) {
+  const asked = askChoice(ctx, pack, 'READY_TO_COMMIT');
+  if (asked) return asked;
+  const answers = (pack.choice_answers ?? []).filter(({ review_round: answered }) => answered === round);
+  if (answers.every(({ keeps_current: kept }) => kept)) return null;
+  const key = tierKey(pack.current_tier);
+  pack[`${key}_review_limit`] = tierReviewLimit(pack, key, getBudgets(ctx.config)) + 1;
+  delete pack.passed_by;
+  delete pack.reviewed_tree;
   pack.status = 'IMPLEMENT';
   saveState(ctx.stateDir, ctx.state);
   return { outcome: 'resumed_implement', pack_id: pack.id, active_instance: pack.active_instance };
@@ -1079,6 +1098,8 @@ function recordReviewResult(ctx, payload) {
     return buildNextDirective(ctx, pack, getPackDef(ctx.manifest, pack.id));
   }
   const budgets = getBudgets(config);
+  // The problems this review answers in prior, read before the review changes them.
+  const priorItems = priorReviewItems(ctx, pack);
   if (payload.reportPath && (pack.status !== 'REVIEW' ||
     (payload.reviewRound !== undefined && payload.reviewRound !== pack.review_rounds + 1))) {
     throw new Error(`Pack ${pack.id} is no longer awaiting this review. Check "grow-loop next" before recording a report.`);
@@ -1130,14 +1151,16 @@ function recordReviewResult(ctx, payload) {
 
   // A blocking finding from the last review that the reviewer says is still open blocks again.
   const prior = Array.isArray(payload.prior) ? redactor.redactValue(payload.prior) : null;
+  const priorByKey = new Map(priorItems.map((item) => [item.key, item]));
   const reopened = (prior ?? []).filter(({ result }) => result === 'open')
-    .map(({ title }) => (pack.pending_blocking_findings || []).find((finding) => finding.title === title))
-    .filter((finding) => finding && !blocking.some(({ title }) => title === finding.title));
+    .map(({ title }) => priorByKey.get(title))
+    .filter((item) => item?.blocking && !blocking.some(({ title, locator }) => title === item.title && locator === item.locator))
+    .map(({ blocking: _blocking, key: _key, ...finding }) => finding);
   blocking.push(...reopened);
 
   // A legacy --verdict fail without findings still needs a configured blocking severity.
   const rawVerdictLower = String(payload.verdict || '').toLowerCase();
-  if (rawVerdictLower === 'fail' && findings.length === 0 && !acceptanceFindings.length && !reopened.length && blockingSeverities.size) {
+  if (rawVerdictLower === 'fail' && findings.length === 0 && !acceptanceFindings.length && !prior && blockingSeverities.size) {
     blocking.push({
       severity: blockingSeverities.has('HIGH') ? 'HIGH' : blockingSeverities.values().next().value,
       title: summary || `第 ${pack.review_rounds} 次审查没过，审查员没写具体问题`,
@@ -1150,7 +1173,7 @@ function recordReviewResult(ctx, payload) {
   const reviewedTree = snapshotReviewedTree(state.repo_dir, stateDir);
   const verdictNormalized = effectivePass ? 'PASS' : 'FAIL';
   // Only the reviewer's own word marks an earlier item fixed, and the record says which review gave it.
-  const priorVerdicts = prior && prior.map(({ title, result }) => [title, result]);
+  const priorVerdicts = prior && prior.map(({ title, result }) => [priorByKey.get(title)?.title ?? title, result]);
   const confirmedBy = `${pack.id} ${TIER_LABELS[tier] ?? tier}第 ${tierRound} 次审查`;
   const debtCount = recordReviewTechDebt(stateDir, config, pack.id, pack.review_rounds, nonBlocking, effectivePass,
     { prior: priorVerdicts && new Map(priorVerdicts), confirmedBy });
@@ -1217,7 +1240,8 @@ function recordReviewResult(ctx, payload) {
     confirmed_by: confirmedBy
   };
   for (const bf of blocking) {
-    pack.last_review.repair_undo.lesson_ids.push(recordReviewCard(ctx, pack, bf, {
+    // A problem only carried over as still open already has its card from the review that found it.
+    pack.last_review.repair_undo.lesson_ids.push(reopened.includes(bf) ? null : recordReviewCard(ctx, pack, bf, {
       tier, tierRound, reviewer: pack.last_review.reviewer, reviewerModel: pack.last_review.reviewer_model, reportPath: payload.reportPath
     }));
   }
@@ -1373,6 +1397,9 @@ export function withdrawFinding(ctx, { packId, index, reason, missingLocator, qu
   recordReviewTechDebt(stateDir, config, pack.id, pack.last_review.round, undo.non_blocking ?? [], true,
     { prior: undo.prior ? new Map(undo.prior) : null, confirmedBy: undo.confirmed_by ?? null });
   appendEvent(stateDir, config, { type: 'review_passed_after_withdrawal', pack_id: pack.id, round: pack.last_review.round, withdrawn: count });
+  // The review now counts as passed, so its trade-offs are settled the way a pass settles them.
+  const settled = settleChoicesOnPass(ctx, pack, pack.last_review.round);
+  if (settled) return { ...settled, withdrawn: count };
   saveState(stateDir, state);
   return { outcome: 'review_passed', pack_id: pack.id, withdrawn: count };
 }
@@ -1412,8 +1439,8 @@ export function recordCommitOutcome(ctx, payload) {
   pack.status = 'COMMITTED';
   pack.completed_at = new Date().toISOString();
   pack.gate = null;
-  // Which version of the core ideas the package was finished under, for the report after a change.
-  if (ctx.manifest.core_ideas) pack.core_ideas_version = ctx.manifest.core_ideas.version ?? 1;
+  // Which version of the core ideas the package was built under (its last implementation), for the report after a change.
+  if (ctx.manifest.core_ideas) pack.core_ideas_version = pack.core_ideas_version_used ?? ctx.manifest.core_ideas.version ?? 1;
 
   deferInRoundTechDebt(stateDir, pack.id);
 

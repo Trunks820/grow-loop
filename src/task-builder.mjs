@@ -404,11 +404,11 @@ export function buildTaskPrompt(ctx, { pack, packDef, stage, runDir, instance })
     const priorItems = priorReviewItems(ctx, pack);
     addReviewFindings(lines, 'Prior Round Blocking Findings to Verify Closed', pack.pending_blocking_findings,
       priorItems.some(({ blocking: isBlocking }) => isBlocking)
-        ? '每条在 `prior` 里按原 `title` 给结论：修好了写 `fixed`，没修好写 `open`（`acceptance:` 开头的照 `acceptance` 给结论）。写了 `open` 的会自动算成挡住的问题，不用再写进 `findings`。'
+        ? '每条在 `prior` 里按下面示例里的 `title` 给结论（同名的问题带着位置）：修好了写 `fixed`，没修好写 `open`（`acceptance:` 开头的照 `acceptance` 给结论）。写了 `open` 的会自动算成挡住的问题，不用再写进 `findings`。'
         : undefined);
     if (pack.review_rounds >= 1) {
       addReviewFindings(lines, '顺手一起修（不阻断）', inRoundTechDebt(stateDir, pack.id),
-        '只核对下列条目，每条在 `prior` 里按原 `title` 给 `fixed` 或 `open`。只有写了 `fixed` 的才记成已修。');
+        '只核对下列条目，每条在 `prior` 里按下面示例里的 `title` 给 `fixed` 或 `open`。只有写了 `fixed` 的才记成已修。');
     }
 
     lines.push('## Required Output Format');
@@ -423,17 +423,17 @@ export function buildTaskPrompt(ctx, { pack, packDef, stage, runDir, instance })
       : [];
     const acceptance = packAcceptance(packDef).filter(({ checker }) => checker !== 'human')
       .map(({ id }) => ({ id, result: 'pass', evidence: '在哪核对到的', note: '' }));
-    const prior = priorItems.map(({ title }) => ({ title, result: 'fixed' }));
+    const prior = priorItems.map(({ key }) => ({ title: key, result: 'fixed' }));
     lines.push(`{ "verdict": "pass", "summary": "...", "findings": ${JSON.stringify(exampleFindings)}${acceptance.length ? `, "acceptance": ${JSON.stringify(acceptance)}` : ''}${prior.length ? `, "prior": ${JSON.stringify(prior)}` : ''} }`);
     lines.push('```');
     if (prior.length) {
-      lines.push('', '`prior` 要包含上一轮留下的每个问题，按原 `title` 写，漏一条报告会被退回。');
+      lines.push('', '`prior` 要包含上一轮留下的每个问题，`title` 照示例写，漏一条报告会被退回。');
     }
     if (acceptance.length) {
       lines.push('', '`acceptance` 要包含「验收标准」里每一条不是人验的验收，漏一条报告会被退回。`fail` 和 `no_evidence` 会自动算成挡住的问题，不用再写进 `findings`。');
     }
     addRuleGuidance(lines, ctx, packDef);
-    lines.push('', '两种做法都说得通、要看用户想要哪种的地方，是取舍，不是毛病：不要写进 `findings`，写进 `choices`，loop 会停下来问用户。每条写 `title`（要定的是什么）、`detail`（为什么要用户定）、`options`（2–3 个，每个 `{ "id": "a", "label": "..." }`）、`current`（现在的代码是哪个选项，可以不写）和 `recommended`（你建议哪个，可以不写）。');
+    lines.push('', '两种做法都说得通、要看用户想要哪种的地方，是取舍，不是毛病：不要写进 `findings`，写进 `choices`，loop 会停下来问用户。每条写 `title`（要定的是什么）、`detail`（为什么要用户定）、`options`（2–3 个，每个 `{ "id": "a", "label": "..." }`，id 用小写字母或数字）、`recommended`（你建议哪个，必填）和 `current`（现在的代码是哪个选项，看得出来就写）。');
   } else {
     const continuation = pack.continue_pending;
     const isRepair = getRepairRounds(pack) > 0;

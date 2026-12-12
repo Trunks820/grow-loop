@@ -300,7 +300,9 @@ function cmdIdeas(flags) {
     return;
   }
   const next = {
-    ...incoming, version: (current?.version ?? 0) + 1, changed_at: new Date().toISOString(), reason: redactor.redactString(reason)
+    ...incoming, version: (current?.version ?? 0) + 1, changed_at: new Date().toISOString(), reason: redactor.redactString(reason),
+    // The lines before the change, so the report can say what went out and what came in.
+    ...(current && { previous_items: current.items.map(({ text }) => text) })
   };
   writeManifestWithReason(ctx, { ...ctx.manifest, core_ideas: next }, reason, 'core_ideas_change');
   appendEvent(ctx.stateDir, ctx.config, {
@@ -639,7 +641,7 @@ function recordReviewReport(ctx, { packId, reportPath, reviewer, reviewerModel, 
   }
   const acceptanceIds = reviewedAcceptance(getPackDef(ctx.manifest, packId || ctx.state.active_pack_id)).map(({ id }) => id);
   // A review after the first gives a verdict on each problem the last one left.
-  const priorTitles = pack ? priorReviewItems(ctx, pack).map(({ title }) => title) : [];
+  const priorTitles = pack ? priorReviewItems(ctx, pack).map(({ key }) => key) : [];
   report ??= parseReviewReport(markdown, getBudgets(ctx.config).blockingSeverities,
     { acceptanceIds, priorTitles: priorTitles.length ? priorTitles : null });
   if (report.errors) {
@@ -1135,6 +1137,9 @@ function cmdRecord(sub, flags) {
     if (Object.keys(executorFlags(flags)).length) throw new Error('Use --report to record the self-review executor.');
     if (reviewedAcceptance(packDef).length) {
       throw new Error('审查结果要用审查报告登记：grow-loop record review --report <report.md> --reviewer <审查员>，报告里逐条给验收结论。');
+    }
+    if (pack && priorReviewItems(ctx, pack).length) {
+      throw new Error('上一轮还有问题，审查结果要用审查报告登记：grow-loop record review --report <report.md> --reviewer <审查员>，在 prior 里逐条给 fixed 或 open。');
     }
     let findings = [];
     if (flags['findings-file']) {

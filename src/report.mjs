@@ -91,6 +91,7 @@ export function buildProgressReport(ctx) {
     if (packKind === 'external') return 'loop 外完成';
     if (packKind === 'stopped') return label('ABORTED');
     if (packKind === 'active' && pack.status === 'PENDING') return '已派活';
+    if (pack.status === 'PAUSED_FOR_HUMAN' && pack.gate?.reason === 'CHOICE_NEEDED') return '要你定';
     return label(pack.status);
   };
   const phase = shell.question ? label(shell.now.phase) : current ? statusLabel(current) : label(shell.now.phase);
@@ -127,6 +128,16 @@ export function buildProgressReport(ctx) {
   return lines.join('\n') + '\n';
 }
 
+// Which lines a change of the core ideas took out and put in.
+function ideaChange(ideas, show) {
+  if (!Array.isArray(ideas.previous_items)) return '';
+  const now = ideas.items.map(({ text }) => text);
+  const removed = ideas.previous_items.filter((text) => !now.includes(text));
+  const added = now.filter((text) => !ideas.previous_items.includes(text));
+  const quote = (lines) => lines.map((text) => `「${show(text)}」`).join('');
+  return [removed.length && `；去掉${quote(removed)}`, added.length && `；新加${quote(added)}`].filter(Boolean).join('');
+}
+
 // After a change of the core ideas, the packages finished under an earlier version are listed for the human.
 function coreIdeaLines(manifest, packs, show) {
   const ideas = manifest.core_ideas;
@@ -138,7 +149,7 @@ function coreIdeaLines(manifest, packs, show) {
     '### 核心想法',
     '',
     `- 现在用第 ${version} 版，共 ${ideas.items.length} 条${ideas.confirmed === false ? '（AI 归纳，你还没看过）' : ''}`,
-    `- 最近一次改：${ideas.changed_at ? `${show(ideas.changed_at.slice(0, 10))}，${show(ideas.reason)}` : '还没改过'}`,
+    `- 最近一次改：${ideas.changed_at ? `${show(ideas.changed_at.slice(0, 10))}，${show(ideas.reason)}${ideaChange(ideas, show)}` : '还没改过'}`,
     `- 按旧版做完的包：${stale.length ? `${stale.join('、')}，要不要返工由你定` : '无'}`,
     ''
   ];

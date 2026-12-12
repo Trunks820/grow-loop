@@ -297,7 +297,12 @@ export function generateEvidencePack(ctx, outputPath) {
 
   // 9. Trade-offs the reviewers left to the human, with the answer and the human's words.
   lines.push('### 9. 要你定的取舍', '');
-  const answered = state.pack_order.flatMap((id) => (state.packs[id].choice_answers ?? []).map((answer) => ({ id, ...answer })));
+  const answered = state.pack_order.flatMap((id) => [
+    ...(state.packs[id].choice_answers ?? []).map((answer) => ({ id, ...answer })),
+    // Asked and still waiting for the human.
+    ...(state.packs[id].pending_choices ?? []).filter(({ answer }) => !answer)
+      .map(({ title, review_round: round }) => ({ id, review_round: round, title, label: '还没答', decision: '' }))
+  ]);
   if (!answered.length) {
     lines.push('_审查员没有提要你定的取舍。_', '');
   } else {
