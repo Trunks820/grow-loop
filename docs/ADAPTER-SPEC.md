@@ -64,6 +64,34 @@ For `custom-cmd`, `{{model}}` expands to the configured `model` in `args`, `read
 
 ---
 
+### Local reviewer selection
+
+Use the standalone mode before there is a workspace. It reads the current process environment and checks known commands on its PATH. It never loads a project profile, accepts executable arguments, sends a prompt or writes Loop state. Regular `grow-loop probe` still checks configured instances and records its cache and event.
+
+```sh
+grow-loop probe --local
+grow-loop probe --local --request <request-id> --reviewer <tool> --instance <instance-id> --reviewer-model <model>
+grow-loop probe --local --request <request-id> --reviewer <tool> --instance <instance-id> --reviewer-model <model> --reuse <fingerprint>
+```
+
+1. Identify the host first. A single [Codex](https://github.com/openai/codex/blob/main/codex-rs/protocol/src/shell_environment.rs), [Claude Code](https://code.claude.com/docs/en/env-vars), [DSH](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/shell/shell-env/README.md) or [Grok](https://github.com/xai-org/grok-build/blob/main/crates/codegen/xai-grok-pager/docs/user-guide/10-hooks.md) session signal is a hint. With missing, inherited or conflicting signals, ask the user to confirm `--host`. Use `--host-instance` for a known instance (default `self`) and `--host-model` only for a known model label. Keep those flags consistent across calls. No session ID is printed.
+2. Present `candidates` with their entries in `tools`. Discovery covers `agy`, `claude`, `codex`, `dsh` and `grok`. The current tool, aliases resolving to the same executable, missing commands, failed version checks and known sign-outs are excluded. A successful version check establishes only CLI startup. Only Codex and Claude have built-in login status checks and read-only review arguments. DSH's default driver does not enforce a read-only profile. AGY and Grok use only the version check from `custom-cmd`. Explain these limits before asking the user to choose.
+3. Supply the chosen tool and a short opaque request ID. Never pass a brief, account, session ID or secret. The proposed instance defaults to the tool name. A requested model is optional for selection. Explicitly matching host and reviewer model labels require a new decision. Different labels can refer to the same model. The probe always returns `cross_model_verified: false`.
+4. Keep the flags and `selection.fingerprint` in the caller's current request. Repeat the choice with `--reuse` immediately before each use. The digest binds the request, host, available session identity, selected executable and status, instance and model declarations. Changing the choice means asking the user again and starting a new selection without `--reuse`. Discard the choice when the request ends.
+5. Inspect `action` even when the command succeeds. On `selected`, retain the choice only. On `ask_user`, stop and resolve the reason. A recheck with outstanding `pending` items asks the user and gives no executor. Only `rechecked` gives an `executor` suggestion. A fingerprint grants no authority to call a model. A CLI login says nothing about quota or access to the requested model.
+
+For a workspace review, match the user's choice to the actual configured instance, tool, executable and model. Check the read-only arguments with `grow-loop dispatch --stage review --dry-run`. Stop on any mismatch, wrapper or extra argument you cannot verify. Never substitute another route. Normal dispatch and report checks still apply, including exclusion of all implementers of the package. Discovery never changes routing, review limits or report formats.
+
+### Implementation references
+
+| Concern | T3 Code | Orca | Loop |
+| --- | --- | --- | --- |
+| Identity | [The registry resolves an adapter by instance ID](https://github.com/pingdotgg/t3code/blob/2a5a659c7c934acf137b49438db393f09d539eaa/apps/server/src/orchestration-v2/ProviderAdapterRegistry.ts#L78-L97) | [A conversation key includes execution host, agent and provider session](https://github.com/stablyai/orca/blob/f565f1128debbcd2453607265862d6ddd193cde2/src/main/agent-hooks/identity/agent-provider-key.ts#L3-L24) | The calling shell supplies hints. The coordinator confirms the host when needed. |
+| Discovery | [Platform-specific PATH and executable lookup](https://github.com/pingdotgg/t3code/blob/2a5a659c7c934acf137b49438db393f09d539eaa/packages/shared/src/shell.ts#L918-L1010) | [Known commands and overrides are deduplicated on the target host](https://github.com/stablyai/orca/blob/f565f1128debbcd2453607265862d6ddd193cde2/src/main/preflight/installed-agent-detection.ts#L103-L138) | Only absolute PATH directories on this host. No login shell, installer, other WSL distro or home-directory crawl. |
+| Invocation | [The Codex driver binds an instance to its adapter](https://github.com/pingdotgg/t3code/blob/2a5a659c7c934acf137b49438db393f09d539eaa/apps/server/src/provider/Drivers/CodexDriver.ts#L165-L241) | [The CLI catalog distinguishes detection, launch and prompt handling](https://github.com/stablyai/orca/blob/f565f1128debbcd2453607265862d6ddd193cde2/src/shared/agent-launch/catalog/tui-agent-config.ts#L298-L326) | Reuse the registered adapter's resolver and probe. Only normal workspace dispatch runs a task. |
+| Readiness | [Account and optional model discovery have separate deadlines](https://github.com/pingdotgg/t3code/blob/2a5a659c7c934acf137b49438db393f09d539eaa/apps/server/src/provider/CodexProvider.ts#L759-L813) | [A model catalog can be unavailable, signed out or timed out](https://github.com/stablyai/orca/blob/f565f1128debbcd2453607265862d6ddd193cde2/src/cli/agents/agent-models.ts#L105-L130) | Bound local commands only. Never infer an actual model from a catalog, CLI name or label. |
+| Reuse | [An unregistered adapter raises a lookup error](https://github.com/pingdotgg/t3code/blob/2a5a659c7c934acf137b49438db393f09d539eaa/apps/server/src/orchestration-v2/ProviderAdapterRegistry.ts#L188-L197) | [The command resolver tracks file metadata for selected Git tools](https://github.com/stablyai/orca/blob/f565f1128debbcd2453607265862d6ddd193cde2/src/main/ipc/command-path/command-path-resolver.ts#L83-L130) | Recheck the selected CLI for this request. Return failures to the user. |
+
 ## 2. Five Zero-Custody Auth Red Lines
 
 Every built-in and community adapter must implement the [Approval Envelope and Zero-Custody red lines](../SKILL.md#mandatory-security--governance-red-lines). Apply them in the driver as follows.

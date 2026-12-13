@@ -32,6 +32,19 @@ node /path/to/grow-loop/bin/grow-loop.mjs next
 
 `next` 返回本包当前动作。按总控协议依次派发实现、运行验证、完成审查、登记本地提交，再读下一步。全部包完成后生成脱敏证据。外部操作遵守 [Approval Envelope 和 Zero-Custody 红线](SKILL.md#mandatory-security--governance-red-lines)。
 
+## 先选本机审查者
+
+在任意目录运行 `node "/path/to/grow-loop/bin/grow-loop.mjs" probe --local`。无需初始化项目。Loop 从当前进程识别宿主，列出 PATH 中其他可启动的工具，由你决定这次需求交给谁复核。宿主不明时先确认，再传 `--host <工具名>`。
+
+| 结果 | 可以确认的事 |
+| --- | --- |
+| `found` 和 `cli_status` | 找到命令、版本检查成功是两步。当前工具会被排除。 |
+| `auth_status` | 仅 `verified_by_cli` 表示 CLI 自报已登录。额度、目标模型权限仍未知。 |
+| `adapter_read_only` | 当前适配器是否提供只读派审参数。AGY 和 Grok 可发现，DSH 有执行适配器，三者仍需确认只读接入方式。 |
+| `cross_model_verified` | 本机探测不运行模型，始终为 `false`。不同工具可能调用同一个模型。 |
+
+选定后，总控用本次需求编号和选择指纹在每次使用前复核。你可以随时改选。失效时重新询问。这个命令不派活、不写 `.loop`、不扣审查次数。已配置工作区仍用原有的 `probe` 和 `dispatch`。[选择和复核参数](docs/ADAPTER-SPEC.md#local-reviewer-selection)
+
 ## 包的开工顺序
 
 `next` 按依赖挑包。清单顺序只在几个包都能开工时决定先后。
@@ -103,6 +116,7 @@ grow-loop/
 │   ├── ref-scan.mjs          # 联改引用搜索
 │   ├── scope-paths.mjs       # 路径规整与范围通配符匹配
 │   ├── probe.mjs             # 本机执行器探活
+│   ├── reviewer.mjs          # 审查实例校验和本次需求的选择复核
 │   ├── verify.mjs            # 本机验证与日志
 │   ├── review-report.mjs     # Markdown 审查报告解析
 │   ├── git-watch.mjs         # 外部提交与文件范围检查

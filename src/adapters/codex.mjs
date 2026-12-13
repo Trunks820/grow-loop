@@ -79,10 +79,10 @@ export const codexAdapter = {
     const loginOut = `${login.stdout}\n${login.stderr}`.trim();
     let authStatus = 'configured_unverified';
     let accountHint = cfg.label || cfg.model || 'codex-cli';
-    if (login.ok && /logged in|authenticated|active/i.test(loginOut)) {
-      authStatus = 'verified_by_cli';
-    } else if (/not logged in|no credentials|unauthenticated/i.test(loginOut)) {
+    if (!login.timedOut && /not logged in|no credentials|unauthenticated|not authenticated/i.test(loginOut)) {
       authStatus = 'missing';
+    } else if (login.ok && /^(?:logged in|authenticated)\b/im.test(loginOut)) {
+      authStatus = 'verified_by_cli';
     }
 
     return {

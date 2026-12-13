@@ -56,22 +56,24 @@ function parseClaudeJson(stdoutPath) {
 }
 
 function parseClaudeAuthStatus(auth) {
+  if (auth.timedOut) return 'configured_unverified';
   const stdout = String(auth.stdout || '').trim();
   if (stdout.startsWith('{')) {
     try {
       const parsed = JSON.parse(stdout);
       if (typeof parsed?.loggedIn === 'boolean') {
-        return parsed.loggedIn ? 'verified_by_cli' : 'missing';
+        if (!parsed.loggedIn) return 'missing';
+        return auth.ok ? 'verified_by_cli' : 'configured_unverified';
       }
     } catch {
       // fall through to text heuristics
     }
   }
   const combined = `${stdout}\n${auth.stderr || ''}`.trim();
-  if (/not logged in|unauthenticated|missing credentials/i.test(combined)) {
+  if (/not logged in|unauthenticated|not authenticated|missing credentials/i.test(combined)) {
     return 'missing';
   }
-  if (auth.ok && /logged in|authenticated/i.test(combined)) {
+  if (auth.ok && /^(?:logged in|authenticated)\b/im.test(combined)) {
     return 'verified_by_cli';
   }
   return 'configured_unverified';

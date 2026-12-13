@@ -23,3 +23,13 @@ export function getAdapter(kind) {
 export function listAdapterKinds() {
   return [...REGISTRY.keys()];
 }
+
+// Only fixed, known version commands may be run without a workspace. The generic
+// driver can probe a binary but cannot infer its read-only invocation.
+export const LOCAL_TOOLS = [
+  { tool: 'agy', kind: 'custom-cmd', aliases: ['antigravity'] },
+  { tool: 'claude', kind: 'claude', aliases: ['claude-code'] },
+  { tool: 'codex', kind: 'codex', aliases: ['codex-cli'] },
+  { tool: 'dsh', kind: 'dsh', aliases: ['deepseek-harness'] },
+  { tool: 'grok', kind: 'custom-cmd', aliases: ['grok-build'] }
+];

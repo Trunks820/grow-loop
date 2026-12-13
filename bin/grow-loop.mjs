@@ -49,7 +49,7 @@ import {
 } from '../src/router.mjs';
 import { describeToolFailure, EXECUTABLE_NOT_FOUND, reportsToolProblem, SOFT_INFRA_ERRORS, TOOL_REPORTED_ERROR, TOOL_SILENT_EXIT } from '../src/adapters/base.mjs';
 import { getAdapter } from '../src/adapters/index.mjs';
-import { probeAllInstances, probeDispatchVersion } from '../src/probe.mjs';
+import { probeAllInstances, probeDispatchVersion, probeLocalReview } from '../src/probe.mjs';
 import { buildTaskPrompt, completionSections, isScopeDirectory, parseCompletionNote, parseImplementBlockedReason, parseOutOfScopeItems, TASK_BRIEF_FORMAT, taskBriefWarnings } from '../src/task-builder.mjs';
 import { addProjectCard, describeCard, disableCard, legacyLessonNotice, loadCards, relatedProjectCards, selectCards, shareCard, textBlock } from '../src/lesson-cards.mjs';
 import { generateEvidencePack } from '../src/evidence.mjs';
@@ -109,6 +109,7 @@ Usage:
   grow-loop import    --handoff <file> --reason "<text>" [--repo <dir>] [--state-dir <dir>]
   grow-loop ideas     --handoff <file> --reason "<人的原话>" [--repo <dir>] [--state-dir <dir>]
   grow-loop probe     [--repo <dir>] [--state-dir <dir>] [--timeout <ms>]
+  grow-loop probe --local [--host <tool>] [--host-instance <id>] [--host-model <model>] [--timeout <ms>] [--request <id> --reviewer <tool> [--instance <id>] [--reviewer-model <model>] [--reuse <fingerprint>]]
   grow-loop status    [--format shell] [--repo <dir>] [--state-dir <dir>]
   grow-loop answer    --question <id> --option <id> [--text "<text>"] [--repo <dir>] [--state-dir <dir>]
   grow-loop manifest-ack --reason "<text>" [--repo <dir>] [--state-dir <dir>]
@@ -312,6 +313,19 @@ function cmdIdeas(flags) {
 }
 
 async function cmdProbe(flags) {
+  if (flags.local !== undefined) {
+    if (flags.local !== true) throw new Error('请单独使用 --local。');
+    const allowed = ['local', 'host', 'host-instance', 'host-model', 'request', 'reviewer', 'instance', 'reviewer-model', 'reuse', 'timeout'];
+    if (Object.keys(flags).some((key) => !allowed.includes(key))) throw new Error('本机探测只接受 probe --local 列出的选项。');
+    const result = await probeLocalReview({
+      host: flags.host, hostInstance: flags['host-instance'], hostModel: flags['host-model'],
+      request: flags.request, reviewer: flags.reviewer, instance: flags.instance,
+      reviewerModel: flags['reviewer-model'], reuse: flags.reuse,
+      timeoutMs: flags.timeout === undefined ? undefined : Number(String(flags.timeout))
+    });
+    outJson(result);
+    return;
+  }
   const ctx = loadWorkspace(flags.repo, flags['state-dir']);
   const report = await probeAllInstances(ctx, {
     timeoutMs: flags.timeout ? Number(flags.timeout) : undefined

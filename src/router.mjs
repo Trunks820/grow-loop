@@ -11,6 +11,7 @@ import { ALLOWED_GATE_REASONS, createGate, PREFLIGHT_GATE_REASONS } from './gate
 import { deferInRoundTechDebt, inRoundTechDebt, recordReviewTechDebt } from './tech-debt.mjs';
 import { addProjectCard, deleteProjectCard, describeCard, selectCards, textBlock } from './lesson-cards.mjs';
 import { getBlockingReviewSeverities } from './review-report.mjs';
+import { reviewerConfigProblem } from './reviewer.mjs';
 import { checkExternalCommits, differencesFromReviewed, existedAtCommit, readCommitFiles, readGitPosition, readPackageAddedLines, readWorktreeSnapshot, scanCommitScope, scanOutOfScopeChanges, snapshotReviewedTree } from './git-watch.mjs';
 import { EXECUTABLE_NOT_FOUND, infraErrorLabel, writeRunResult } from './adapters/base.mjs';
 import { buildQuestion, dispatchStillRunning, NEXT_COMMANDS } from './shell-api.mjs';
@@ -47,14 +48,7 @@ export function resolveTierInstance(config, tier, pack) {
 // config, so the record says who reviewed with what. Returns the problem in words, or null.
 export function reviewerProblem(ctx, pack, reviewer) {
   const cfg = ctx.config?.executors?.[reviewer];
-  // An entry without a kind runs on the self adapter, so it is the coordinator too.
-  if (reviewer === 'self' || (cfg && String(cfg.kind ?? 'self').toLowerCase() === 'self')) return `审查员不能是总控自己（「${reviewer}」）。`;
-  if (pack && packImplementers(ctx, pack).has(reviewer)) return `审查员「${reviewer}」写过这个包的代码，不能审自己写的。`;
-  if (!cfg) return `审查员「${reviewer}」不在配置的 executors 里。`;
-  if (typeof cfg.model !== 'string' || !cfg.model.trim()) {
-    return `审查员「${reviewer}」没在配置里登记模型：在 ${ctx.paths?.configPath ?? 'config.json'} 的 executors.${reviewer} 里写上 "model"。`;
-  }
-  return null;
+  return reviewerConfigProblem(reviewer, cfg, pack && packImplementers(ctx, pack), ctx.paths?.configPath);
 }
 
 function packImplementers(ctx, pack) {

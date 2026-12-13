@@ -2667,7 +2667,8 @@ test('live dispatch records executor versions, warns on change, and proceeds whe
     checkDispatch(cli('dispatch'), null);
     assert.equal(fs.readFileSync(probeCalls, 'utf8'), 'probe\n'.repeat(3));
   } finally {
-    fs.rmSync(repoDir, { recursive: true, force: true });
+    // On Windows taskkill can still hold the probe's working directory just after timeout.
+    fs.rmSync(repoDir, { recursive: true, force: true, maxRetries: 5 });
   }
 });
 
@@ -6701,6 +6702,8 @@ test('a same-size edit that keeps the old file time is still what the reviewer s
     cli('record', 'implement', '--passed');
     cli('record', 'verify', '--passed', '--allow-self-report');
     cli(...reviewArgs('pass'));
+    // Only after review, make the fixture's real index see v2 even if Git trusts the cached stat.
+    fixtureGit(repoDir, 'add', '--renormalize', '--', 'app.txt');
     fixtureCommit(repoDir, 'W', 'app.txt');
     cli('record', 'commit', '--from-git');
     assert.equal(readJsonSafe(ctx.paths.statePath).packs.W.passed_by.changed_after_review, undefined);
