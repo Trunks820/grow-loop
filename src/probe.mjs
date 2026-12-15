@@ -5,29 +5,11 @@ import { probeExecutable, runBoundedCommand, versionFromProbe } from './adapters
 import { appendEvent, getStatePaths, writeJsonAtomic } from './state.mjs';
 import { buildRedactor, defaultRedactor } from './redact.mjs';
 import { localReviewDecision } from './reviewer.mjs';
+import { identifyHost } from './host.mjs';
 
 function toolName(name) {
   const id = name?.toLowerCase().replace(/\.(exe|com|cmd|bat)$/, '');
   return LOCAL_TOOLS.find(({ tool, aliases }) => tool === id || aliases.includes(id))?.tool;
-}
-
-function identifyHost({ host, hostInstance = 'self', hostModel = null }) {
-  // An installed CLI, a home directory or a configured provider does not identify the caller.
-  const sessions = {
-    codex: process.env.CODEX_THREAD_ID, claude: process.env.CLAUDE_CODE_SESSION_ID,
-    dsh: process.env.DSH_SESSION_ID, grok: process.env.GROK_SESSION_ID
-  };
-  const signals = Object.keys(sessions).filter((tool) => sessions[tool]
-    || (tool === 'claude' && process.env.CLAUDECODE === '1')
-    || (tool === 'dsh' && process.env.DSH_SHELL === '1'));
-  const tool = host === undefined ? (signals.length === 1 ? signals[0] : null) : toolName(host);
-  return {
-    session: sessions[tool],
-    host: {
-      tool: tool ?? null, source: !tool ? 'unknown' : host ? 'explicit' : 'environment',
-      signals, instance_id: hostInstance, model: hostModel, model_source: hostModel ? 'declared' : 'unknown'
-    }
-  };
 }
 
 function localFile(command) {
@@ -43,10 +25,14 @@ function localFile(command) {
 }
 
 // Only return a version number. Neither CLI diagnostics nor account details belong in a choice.
-async function inspectLocalTool(entry, command, timeoutMs) {
+// Models are listed for discovery only, so a catalog change never alters a fingerprint.
+async function inspectLocalTool(entry, command, timeoutMs, withModels) {
   try {
     const adapter = getAdapter(entry.adapter);
-    const probe = await adapter.probe(entry.tool, { executable: command }, { timeoutMs });
+    const [probe, models] = await Promise.all([
+      adapter.probe(entry.tool, { executable: command }, { timeoutMs }),
+      withModels && adapter.listModels ? adapter.listModels({ executable: command }, { timeoutMs }) : null
+    ]);
     const version = probe.cli_version?.match(/\b(\d+\.\d+\.\d+(?:-(?:alpha|beta|rc|dev)\.?\d*)?)\b/i)?.[1];
     if (!version) {
       entry.cli_status = probe.error === 'probe_timeout' ? 'timeout' : 'failed';
@@ -55,6 +41,7 @@ async function inspectLocalTool(entry, command, timeoutMs) {
     }
     entry.cli_status = 'ok';
     entry.version = version;
+    entry.models = models;
     entry.auth_status = probe.auth_status === 'configured_unverified' ? 'unknown' : probe.auth_status;
     entry.adapter_read_only = probe.capabilities.read_only;
     if (entry.auth_status === 'missing') entry.excluded = 'not_logged_in';
@@ -81,7 +68,7 @@ export async function probeLocalReview(options = {}) {
     throw new Error('选择或复核时请同时指定 --request 和 --reviewer。');
   }
 
-  const { host, session } = identifyHost(options);
+  const { host, session } = await identifyHost(options);
   const selected = toolName(reviewer) ?? reviewer;
   const cwd = process.cwd();
   // Resolve exactly as dispatch would. A relative or project-local command shadowing
@@ -99,7 +86,7 @@ export async function probeLocalReview(options = {}) {
     const instance = tool === selected ? options.instance ?? tool : tool;
     const entry = {
       tool, adapter: kind, found: Boolean(file), cli_status: 'unchecked', version: null,
-      auth_status: 'unknown', adapter_read_only: null, actual_model: null, excluded: null
+      auth_status: 'unknown', adapter_read_only: null, actual_model: null, models: null, excluded: null
     };
     if (!host.tool) entry.excluded = 'host_unknown';
     else if (tool === host.tool || (file && file.id === hostFile?.id)) entry.excluded = 'current_host';
@@ -114,7 +101,7 @@ export async function probeLocalReview(options = {}) {
   await Promise.all(tools.map(async (entry, index) => {
     if (entry.excluded) return;
     const { command, file } = resolved[index];
-    await inspectLocalTool(entry, command, timeoutMs);
+    await inspectLocalTool(entry, command, timeoutMs, !selected);
     if (localFile(command)?.stamp !== file.stamp) entry.excluded = 'executable_changed';
   }));
   // Bind to a session where the host supplies one. Never return its ID or a local path.

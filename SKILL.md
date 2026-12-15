@@ -15,7 +15,7 @@ Run `node "<this-skill-dir>/bin/grow-loop.mjs" <command> [flags]`, or `grow-loop
 
 When the user needs an independent reviewer and has not already chosen one for this request, run `grow-loop probe --local` before setup. This also works outside a workspace. Follow the [local selection protocol](docs/ADAPTER-SPEC.md#local-reviewer-selection).
 
-1. Check the current tool, instance and model separately. If the detected host is unclear or conflicts with the session, ask the user and pass the confirmed `--host`. Never guess from installed commands.
+1. Check the current tool, instance and model separately. The probe settles the host from one session signal, or else from the closest known AI tool in the process chain (`host.source` says which). If `host.tool` is still null or conflicts with the session, ask the user and pass the confirmed `--host`. Never guess from installed commands.
 2. Show only the other candidates, including login status and which need a read-only adapter. Ask even for a single option. With none, pause for a decision. Never pick a vendor, switch silently, disable review or use yourself as a substitute.
 3. Keep the user's choice and fingerprint in this request only. Recheck with `--reuse` before each use. A change, failure or unresolved requirement goes back to the user. A new choice replaces the old one. A choice alone never authorizes sending a brief.
 4. A separate instance, a different CLI or two different model labels cannot establish cross-model verification. When it matters, report whether the actual models are known. A same-model subagent counts only as a separate instance.
@@ -61,7 +61,7 @@ grow-loop init --manifest delivery.json --profile standard-test   # or --handoff
 grow-loop import --handoff followup.json --reason "Append the approved follow-up packages"
 ```
 
-In the state directory's `config.json`, map `routing.tier1`, `routing.tier2`, and `routing.reviewer` to [executors](docs/ADAPTER-SPEC.md#1-executor-instances), with a reviewer model different from the implementer's. The reviewer cannot be `self` or one of the package's implementers and needs a `model` in its executor entry. Otherwise the review pauses at `REVIEWER_INVALID`. Set `review.mode` to `none` only if the user explicitly chooses to skip review. The commit record then says no review ran. Set the [verification commands](docs/UPSTREAM-BRIDGE.md#verification-settings). If `verification.baseline` is configured, run `grow-loop verify --record-baseline` before the first package. Run `grow-loop probe`.
+In the state directory's `config.json`, map `routing.tier1`, `routing.tier2`, and `routing.reviewer` to [executors](docs/ADAPTER-SPEC.md#1-executor-instances), with a reviewer model different from the implementer's. The reviewer cannot be `self` or one of the package's implementers and needs a `model` in its executor entry. `"model": "default"` registers the CLI's own default: dispatch passes no `--model`, and the record says `default`. Otherwise the review pauses at `REVIEWER_INVALID`. Set `review.mode` to `none` only if the user explicitly chooses to skip review. The commit record then says no review ran. Set the [verification commands](docs/UPSTREAM-BRIDGE.md#verification-settings). If `verification.baseline` is configured, run `grow-loop verify --record-baseline` before the first package. Run `grow-loop probe`.
 
 ### Step 1 — Read the code and complete the package brief
 

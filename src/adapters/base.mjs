@@ -28,6 +28,12 @@ export const TOOL_REPORTED_ERROR = 'INFRA_TOOL_REPORTED';
 export const TOOL_SILENT_EXIT = 'INFRA_NO_OUTPUT';
 export const SOFT_INFRA_ERRORS = new Set([TOOL_REPORTED_ERROR, TOOL_SILENT_EXIT]);
 
+// A registered model of "default" leaves the choice to the CLI, so no --model is passed.
+export const DEFAULT_MODEL = 'default';
+export function modelArgs(model) {
+  return model && model !== DEFAULT_MODEL ? ['--model', model] : [];
+}
+
 const INFRA_ERROR_LABELS = {
   INFRA_TIMEOUT: '超时',
   INFRA_QUOTA: '额度用完或被限流',
@@ -512,6 +518,7 @@ export function resolveSpawnSpec(command, args, forceShell = false, exactExecuta
  */
 export function runBoundedCommand(command, args, options = {}) {
   const timeoutMs = options.timeoutMs ?? 8000;
+  const maxOutput = options.maxOutputChars ?? 256 * 1024;
   const cwd = options.cwd || process.cwd();
   const startedAt = Date.now();
   const { spawnCommand, spawnArgs, shell, windowsVerbatimArguments } = resolveSpawnSpec(
@@ -530,10 +537,10 @@ export function runBoundedCommand(command, args, options = {}) {
       settled = true;
       clearTimeout(timer);
       for (const line of outDecoder.flush()) {
-        if (stdout.length < 256 * 1024) stdout += line;
+        if (stdout.length < maxOutput) stdout += line;
       }
       for (const line of errDecoder.flush()) {
-        if (stderr.length < 256 * 1024) stderr += line;
+        if (stderr.length < maxOutput) stderr += line;
       }
       resolve({
         ok: !timedOut && code === 0,
@@ -572,12 +579,12 @@ export function runBoundedCommand(command, args, options = {}) {
 
     child.stdout.on('data', (chunk) => {
       for (const line of outDecoder.push(chunk)) {
-        if (stdout.length < 256 * 1024) stdout += line;
+        if (stdout.length < maxOutput) stdout += line;
       }
     });
     child.stderr.on('data', (chunk) => {
       for (const line of errDecoder.push(chunk)) {
-        if (stderr.length < 256 * 1024) stderr += line;
+        if (stderr.length < maxOutput) stderr += line;
       }
     });
 

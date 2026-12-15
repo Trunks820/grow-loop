@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import {
   classifyInfraError,
+  modelArgs,
   probeExecutable,
   resolveExecutorCommand,
   runAdapterProcess,
@@ -87,6 +88,11 @@ export const claudeAdapter = {
   kind: 'claude',
   resolveCommand: resolveClaudeCommand,
 
+  // Claude Code has no model listing; these aliases name the newest model of each family.
+  async listModels() {
+    return ['fable', 'opus', 'sonnet', 'haiku'];
+  },
+
   async probe(instanceId, cfg = {}, opts = {}) {
     const command = resolveClaudeCommand(cfg, opts.cwd);
     const ver = await probeExecutable(command, opts);
@@ -137,7 +143,7 @@ export const claudeAdapter = {
     } else if (cfg.permission_mode) {
       args.push('--permission-mode', cfg.permission_mode);
     }
-    if (cfg.model) args.push('--model', cfg.model);
+    args.push(...modelArgs(cfg.model));
     if (resumeSessionId) args.push('--resume', resumeSessionId);
     if (Array.isArray(cfg.extra_args)) args.push(...cfg.extra_args);
     return { cmd, args };

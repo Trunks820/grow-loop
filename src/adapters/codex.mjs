@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   classifyInfraError,
+  modelArgs,
   probeExecutable,
   resolveExecutorCommand,
   runAdapterProcess,
@@ -52,6 +53,24 @@ function parseCodexJsonl(stdoutPath) {
 export const codexAdapter = {
   kind: 'codex',
   resolveCommand: resolveCodexCommand,
+
+  // The catalog behind Codex's own model picker, most recommended first. Reading it runs no model.
+  async listModels(cfg = {}, opts = {}) {
+    const command = resolveCodexCommand(cfg, opts.cwd);
+    const res = await runBoundedCommand(command.cmd, [...command.prefix, 'debug', 'models'], {
+      timeoutMs: opts.timeoutMs, cwd: opts.cwd, exactExecutable: true, maxOutputChars: 16 * 1024 * 1024
+    });
+    try {
+      if (!res.ok) return null;
+      return JSON.parse(res.stdout).models
+        .filter((m) => m.visibility === 'list' && /^[\w][\w.:+-]{0,95}$/.test(m.slug))
+        .sort((a, b) => a.priority - b.priority)
+        .map((m) => m.slug)
+        .slice(0, 20);
+    } catch {
+      return null;
+    }
+  },
 
   async probe(instanceId, cfg = {}, opts = {}) {
     const command = resolveCodexCommand(cfg, opts.cwd);
@@ -111,7 +130,7 @@ export const codexAdapter = {
       args.push('resume', resumeSessionId);
     }
     args.push('--json', '--output-last-message', finalMdPath);
-    if (cfg.model) args.push('--model', cfg.model);
+    args.push(...modelArgs(cfg.model));
     if (cfg.reasoning_effort) {
       args.push('-c', `model_reasoning_effort="${cfg.reasoning_effort}"`);
     }

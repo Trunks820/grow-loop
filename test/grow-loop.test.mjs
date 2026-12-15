@@ -48,7 +48,9 @@ import { getVerificationCommands } from '../src/verify.mjs';
 import { parseReviewReport } from '../src/review-report.mjs';
 import { scanReferences } from '../src/ref-scan.mjs';
 import { readGitHeadCommit, readGitPosition } from '../src/git-watch.mjs';
-import { probeAllInstances } from '../src/probe.mjs';
+import { probeAllInstances, probeLocalReview } from '../src/probe.mjs';
+import { identifyHost, nearestAiTool } from '../src/host.mjs';
+import { localReviewDecision, reviewerConfigProblem } from '../src/reviewer.mjs';
 import { hasGlob, repoRelativePath, scopeMatcher } from '../src/scope-paths.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -6709,5 +6711,92 @@ test('a same-size edit that keeps the old file time is still what the reviewer s
     assert.equal(readJsonSafe(ctx.paths.statePath).packs.W.passed_by.changed_after_review, undefined);
   } finally {
     fs.rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
+test('the closest known AI tool above the caller names the host, through shells, helpers and Node scripts', () => {
+  const chain = (...above) => [
+    { pid: 90, ppid: 80, name: 'node.exe', command: 'node check.mjs' },
+    { pid: 80, ppid: 70, name: 'pwsh.exe' },
+    ...above.map((row, i) => ({ pid: 70 - i * 10, ppid: 60 - i * 10, command: '', ...row }))
+  ];
+  assert.equal(nearestAiTool(chain({ name: 'language_server.exe' }, { name: 'Antigravity.exe' }), 90), 'agy');
+  assert.equal(nearestAiTool(chain({ name: '/opt/grok' }), 90), 'grok');
+  assert.equal(nearestAiTool(chain({ name: 'Cursor.exe' }), 90), 'cursor');
+  assert.equal(nearestAiTool(chain(
+    { name: 'node.exe', command: String.raw`node C:\npm\node_modules\@deepseek-ai\dsh\lib\bin.js` }, { name: 'claude.exe' }
+  ), 90), 'dsh');
+  assert.equal(nearestAiTool(chain({ name: 'claude.exe' }, { name: 'Antigravity.exe' }), 90), 'claude');
+  assert.equal(nearestAiTool(chain({ name: 'node', command: 'node /srv/other/app.js' }, { name: 'explorer.exe' }), 90), null);
+});
+
+test('one session signal names the host; none or several fall back to the process chain', async (t) => {
+  const keys = ['CODEX_THREAD_ID', 'CLAUDE_CODE_SESSION_ID', 'CLAUDECODE', 'DSH_SESSION_ID', 'DSH_SHELL', 'GROK_SESSION_ID', 'PATH'];
+  const saved = Object.fromEntries(keys.map((key) => [key, process.env[key]]));
+  t.after(() => {
+    for (const key of keys) if (saved[key] === undefined) delete process.env[key]; else process.env[key] = saved[key];
+  });
+  for (const key of keys) delete process.env[key];
+  const table = (name, command = '') => async () => [
+    { pid: process.pid, ppid: 50, name: 'node' }, { pid: 50, ppid: 1, name, command }
+  ];
+  const host = async (options) => (await identifyHost(options)).host;
+  assert.deepEqual(await host({ loadProcessTable: table('Antigravity.exe') }),
+    { tool: 'agy', source: 'parent_process', signals: [], instance_id: 'self', model: null, model_source: 'unknown' });
+  assert.equal((await host({ loadProcessTable: table('explorer.exe') })).source, 'unknown');
+  assert.equal((await host({ loadProcessTable: async () => { throw new Error('denied'); } })).tool, null);
+  assert.equal((await host({ host: 'codex', loadProcessTable: table('Antigravity.exe') })).source, 'explicit');
+  process.env.CLAUDECODE = '1';
+  assert.equal((await host({ loadProcessTable: table('Antigravity.exe') })).source, 'environment');
+  // DSH started inside a Claude Code terminal inherits CLAUDECODE.
+  process.env.DSH_SESSION_ID = 'dsh-session';
+  assert.equal((await host({ loadProcessTable: table('node', 'node /usr/lib/node_modules/@deepseek-ai/dsh/lib/bin.js') })).tool, 'dsh');
+
+  // Cursor hosts but is not a local reviewer, so no candidate is excluded as the current tool.
+  delete process.env.CLAUDECODE;
+  delete process.env.DSH_SESSION_ID;
+  const report = await probeLocalReview({ loadProcessTable: table('Cursor.exe') });
+  assert.equal(report.host.tool, 'cursor');
+  assert.ok(report.tools.every(({ excluded }) => excluded === 'not_found'));
+});
+
+test('a reviewer registered with model "default" runs without --model and names no model to compare', () => {
+  for (const adapter of [codexAdapter, getAdapter('claude')]) {
+    const built = (model) => adapter.buildArgs({ executable: 'cli', model }, { repoDir: '/repo', runDir: '/run', readOnly: true }).args;
+    assert.equal(built('default').includes('--model'), false);
+    assert.equal(built('m')[built('m').indexOf('--model') + 1], 'm');
+  }
+  assert.equal(reviewerConfigProblem('reviewer', { kind: 'codex', model: 'default' }), null);
+  const entry = { tool: 'codex', adapter: 'codex', excluded: null, auth_status: 'verified_by_cli', adapter_read_only: true };
+  const decide = (hostModel, reviewerModel) => localReviewDecision(
+    { tool: 'claude', model: hostModel }, [entry], { request: 'r', reviewer: 'codex', reviewerModel }, []
+  );
+  assert.equal(decide('default', 'default').action, 'selected');
+  assert.equal(decide('fable', 'default').selection.model_comparison, 'unknown');
+  assert.equal(decide('fable', 'gpt-6').selection.model_comparison, 'different_labels');
+});
+
+test('codex lists the models of its own picker, most recommended first, without running one', async () => {
+  const dir = makeTempDir('grow-loop-models-');
+  try {
+    const catalog = { models: [
+      { slug: 'second', visibility: 'list', priority: 2 },
+      { slug: 'hidden', visibility: 'hide', priority: 0, description: 'x'.repeat(300 * 1024) },
+      { slug: 'first', visibility: 'list', priority: 1 },
+      { slug: 'bad slug', visibility: 'list', priority: 3 }
+    ] };
+    const mock = path.join(dir, 'codex.mjs');
+    fs.writeFileSync(mock, `
+      const args = process.argv.slice(2);
+      if (args.join(' ') !== 'debug models') process.exit(2);
+      console.log(${JSON.stringify(JSON.stringify(catalog, null, 2))});
+    `);
+    // Pretty-printed and over 256 KB, as the real catalog is.
+    assert.deepEqual(await codexAdapter.listModels({ executable: process.execPath, prefix_args: [mock] }), ['first', 'second']);
+    const broken = path.join(dir, 'broken.mjs');
+    fs.writeFileSync(broken, 'process.exit(1);');
+    assert.equal(await codexAdapter.listModels({ executable: process.execPath, prefix_args: [broken] }), null);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });

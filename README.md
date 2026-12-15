@@ -34,7 +34,7 @@ node /path/to/grow-loop/bin/grow-loop.mjs next
 
 ## 先选本机审查者
 
-在任意目录运行 `node "/path/to/grow-loop/bin/grow-loop.mjs" probe --local`。无需初始化项目。Loop 从当前进程识别宿主，列出 PATH 中其他可启动的工具，由你决定这次需求交给谁复核。宿主不明时先确认，再传 `--host <工具名>`。
+在任意目录运行 `node "/path/to/grow-loop/bin/grow-loop.mjs" probe --local`。无需初始化项目。Loop 先看会话环境变量，认不出或冲突时沿父进程链找最近的 AI 工具（Antigravity、Claude Code、Codex、Cursor、DSH、Grok）来识别宿主，再列出 PATH 中其他可启动的工具和可选模型，由你决定这次需求交给谁复核。仍认不出时先确认，再传 `--host <工具名>`。审查员的 `model` 写 `default` 就用该 CLI 自己的默认模型。
 
 | 结果 | 可以确认的事 |
 | --- | --- |

@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { DEFAULT_MODEL } from './adapters/base.mjs';
 
 // The same instance checks apply to a proposed local route and a configured package review.
 // A model here is a declaration. It is never proof of the model that served a request.
@@ -15,6 +16,8 @@ export function reviewerConfigProblem(reviewer, cfg, implementers, configPath = 
 // The caller keeps the choice for one request. The digest detects changes, it cannot grant permission.
 export function localReviewDecision(host, tools, options, identity) {
   const { request, reviewer, instance = reviewer, reviewerModel = null, reuse } = options;
+  // "default" leaves the model to the CLI, so it names no model to compare.
+  const namedModel = reviewerModel === DEFAULT_MODEL ? null : reviewerModel;
   const candidates = tools.filter((entry) => !entry.excluded).map((entry) => entry.tool);
   const report = { host, tools, candidates, selection: null, cross_model_verified: false };
   const ask = (reason, message) => ({ ...report, action: 'ask_user', reason, message });
@@ -29,11 +32,11 @@ export function localReviewDecision(host, tools, options, identity) {
   if (!chosen || chosen.excluded) {
     return ask(chosen?.excluded ?? 'unknown_reviewer', '指定的审查者不符合条件，请重新运行 probe --local 后改选，或暂停。');
   }
-  if (host.model && reviewerModel && host.model.toLowerCase() === reviewerModel.toLowerCase()) {
+  if (host.model && namedModel && host.model.toLowerCase() === namedModel.toLowerCase()) {
     return ask('same_model', '双方声明了相同模型。独立实例可以另作复核，跨模型审查需要另选。');
   }
 
-  const modelComparison = host.model && reviewerModel ? 'different_labels' : 'unknown';
+  const modelComparison = host.model && namedModel ? 'different_labels' : 'unknown';
   const fingerprint = createHash('sha256').update(JSON.stringify([
     request, host, identity, chosen, instance, reviewerModel
   ])).digest('hex');
