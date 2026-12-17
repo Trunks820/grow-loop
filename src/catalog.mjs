@@ -1,15 +1,15 @@
 // Generated from packages/agent-core/catalog.mjs in Trunks820/grow. Run npm run sync.
 // The same data is used in the browser. No process access, secrets or user configuration.
 export const agents = [
-  { tool: 'codex', label: 'Codex', aliases: ['codex-cli'], kind: 'codex', digest: 'Codex CLI', gapCheck: true },
+  { tool: 'codex', label: 'Codex', aliases: ['codex-cli'], kind: 'codex', digest: 'Codex', gapCheck: true },
   { tool: 'claude', label: 'Claude Code', aliases: ['claude-code'], kind: 'claude', digest: 'Claude Code', gapCheck: true },
-  { tool: 'dsh', label: 'DeepSeek Harness', aliases: ['deepseek-harness'], kind: 'dsh', digest: 'DeepSeek Harness' },
-  { tool: 'agy', label: 'Antigravity', aliases: ['antigravity'], kind: 'custom-cmd', digest: 'Antigravity CLI' },
-  { tool: 'grok', label: 'Grok', aliases: ['grok-build'], kind: 'custom-cmd', digest: 'Grok Build' },
-  // An executable here is evidence of installation only. No automatic invocation.
-  { tool: 'gemini', label: 'Gemini CLI', aliases: ['gemini-cli'], kind: 'custom-cmd', digest: 'Gemini CLI', detectOnly: true },
-  { tool: 'kimi', label: 'Kimi Code', aliases: ['kimi-cli'], desktop: ['Kimi', 'Kimi Code'], kind: 'custom-cmd', detectOnly: true },
-  { tool: 'opencode', label: 'OpenCode', aliases: [], desktop: ['OpenCode'], kind: 'custom-cmd', detectOnly: true },
+  { tool: 'dsh', label: 'DeepSeek Harness', aliases: ['deepseek-harness'], kind: 'dsh', digest: 'DeepSeek Harness', gapCheck: true },
+  { tool: 'agy', label: 'Antigravity', aliases: ['antigravity'], kind: 'custom-cmd', digest: 'Antigravity', gapCheck: true },
+  { tool: 'grok', label: 'Grok', aliases: ['grok-build'], kind: 'custom-cmd', digest: 'Grok Build', gapCheck: true },
+  { tool: 'gemini', label: 'Gemini', aliases: ['gemini-cli'], kind: 'custom-cmd', digest: 'Gemini', gapCheck: true },
+  // Never start a desktop binary merely to inspect it. Check a selected CLI on demand.
+  { tool: 'kimi', label: 'Kimi Code', aliases: ['kimi-cli'], desktop: ['Kimi', 'Kimi Code'], kind: 'custom-cmd', detectOnly: true, gapCheck: true },
+  { tool: 'opencode', label: 'OpenCode', aliases: [], desktop: ['OpenCode'], kind: 'custom-cmd', detectOnly: true, gapCheck: true },
   { tool: 'zcode', label: 'ZCode', aliases: [], desktop: ['ZCode'], kind: 'custom-cmd', detectOnly: true },
   { tool: 'cursor', label: 'Cursor', aliases: ['cursor-agent'] }
 ];

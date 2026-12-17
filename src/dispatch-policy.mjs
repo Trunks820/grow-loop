@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 export function executorForPhase(cfg, phase, risk) {
   const levels = cfg.reasoning_effort_by_stage;
   if (levels == null) return cfg;
-  if (!['codex', 'claude', 'acp'].includes(cfg.kind) || typeof levels !== 'object' || Array.isArray(levels)) {
+  if (!['codex', 'claude', 'acp', 'auto'].includes(cfg.kind) || typeof levels !== 'object' || Array.isArray(levels)) {
     throw new Error('reasoning_effort_by_stage 只支持 Codex、Claude 和 ACP 实例，需填写分阶段的配置对象。');
   }
   for (const [key, value] of Object.entries(levels)) {
@@ -35,7 +35,7 @@ export function sessionPlan({ state, pack, stage, instance, cfg, command, phase,
   const retry = review ? phase === 'recheck' && pack.status === 'REVIEW'
     : phase === 'repair' && pack.status === 'IMPLEMENT';
   const persistent = !Array.isArray(cfg.extra_args) || !cfg.extra_args.some(arg => ['--ephemeral', '--no-session-persistence'].includes(arg));
-  const supported = persistent && ((cfg.kind === 'acp' && command?.resumable) ||
+  const supported = persistent && ((['acp', 'auto'].includes(cfg.kind) && command?.resumable) ||
     ['codex', 'claude'].includes(cfg.kind) || (cfg.kind === 'dsh' && !review) ||
     (cfg.kind === 'custom-cmd' && (!review || cfg.read_only_args?.length) && Array.isArray(cfg.resume_args) &&
       cfg.resume_args.some(arg => String(arg).includes('{{session_id}}'))));
@@ -60,7 +60,7 @@ export function sessionPlan({ state, pack, stage, instance, cfg, command, phase,
   if (!id && !flags.fresh && (flags.resume === true || (automatic && (continuing || saved)))) {
     warnings.push('当前阶段和执行实例没有可续的会话，本次会启动新会话。');
   }
-  if (id && cfg.kind === 'acp') {
+  if (id && ['acp', 'auto'].includes(cfg.kind)) {
     const active = pack.inflight_run;
     if (!(saved?.id === id && saved.key === key) &&
         !(active?.session_id === id && active.session_key === key && !active.route_changed)) {

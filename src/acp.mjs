@@ -70,10 +70,13 @@ function transport(command, cwd, env, timeoutMs, signal, update) {
     const { resolve, reject, method } = pending;
     pending = null;
     if (msg.error) {
-      const auth = msg.error.code === -32000;
+      const auth = msg.error.code === -32000 || /unauthenticated|not logged in|authentication required|invalid api key/i.test(msg.error.message);
+      const quota = /\b429\b|quota|rate.limit|out of credits/i.test(msg.error.message);
       const missing = ['session/resume', 'session/load'].includes(method) &&
         /not found|does not exist|expired|unknown session/i.test(String(msg.error.message));
       reject(auth ? fail('ACP_AUTH', '需要先在原工具登录。') :
+        quota ? fail('ACP_QUOTA', '工具的额度不足或请求被限流。') :
+        msg.error.code === -32601 ? fail('ACP_UNSUPPORTED', '当前版本没有所需接口。') :
         missing ? fail('ACP_RESUME', '原会话已失效。请核对改动后用 --fresh。') :
         fail('ACP_RPC', 'ACP ' + method + ' 失败。请检查工具登录、参数和版本。'));
     } else if (!msg.result || typeof msg.result !== 'object' || Array.isArray(msg.result)) {
@@ -207,7 +210,8 @@ export async function runAcp(command, options) {
       if (caps.sessionCapabilities?.close) await rpc.call('session/close', { sessionId: id });
       return meta;
     }
-    onSessionStarted?.(id);
+    options.beforePrompt?.();
+    onSessionStarted?.(id, resume);
     const result = await rpc.call('session/prompt', { sessionId: id, prompt: [{ type: 'text', text: prompt }] });
     if (result.stopReason !== 'end_turn' || !text.trim()) {
       throw fail(result.stopReason === 'cancelled' ? 'ACP_CANCELLED' : 'ACP_INCOMPLETE', 'ACP 本轮未正常完成或没有有效答复。');

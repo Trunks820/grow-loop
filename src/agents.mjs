@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { runAcp } from './acp.mjs';
+import { textAgents } from './run-agent.mjs';
 import { describeRegistration, saveRegistration, readRegistration, registrations, forgetRegistration } from './registry.mjs';
 
 function summary({ id, unavailable, acp, review }) {
@@ -11,6 +12,14 @@ function summary({ id, unavailable, acp, review }) {
 
 export async function agentCommand(argv) {
   const [action = 'list', id, executable, ...rest] = argv;
+  if (action === 'available') {
+    const found = textAgents().map(({ tool, label }) => ({ tool, label }));
+    for (const item of registrations()) {
+      if (item.acp && !item.review && !found.some(row => row.tool === item.id))
+        found.push({ tool: item.id, label: item.id, implementation_only: true });
+    }
+    return found;
+  }
   if (action === 'list') return registrations().map(summary);
   if (action === 'remove' && id && argv.length === 2) {
     forgetRegistration(id);

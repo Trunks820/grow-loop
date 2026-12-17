@@ -39,6 +39,11 @@ export function modelArgs(model) {
 
 const INFRA_ERROR_LABELS = {
   INFRA_TIMEOUT: '超时',
+  INFRA_PERMISSION: '权限不足',
+  INFRA_CHANGED: '工具发生变化',
+  INFRA_VERSION: '工具版本不兼容',
+  INFRA_AGENT: '未获得完整结果',
+  ACP_QUOTA: '额度不足或被限流',
   ACP_TIMEOUT: 'ACP 超时',
   ACP_AUTH: 'ACP 工具需要登录',
   ACP_PERMISSION: 'ACP 请求额外权限',

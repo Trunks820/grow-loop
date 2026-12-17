@@ -7,6 +7,8 @@ import { defaultRedactor } from './redact.mjs';
 import { localReviewDecision } from './reviewer.mjs';
 import { identifyHost } from './host.mjs';
 import { discoverInstalled } from './discovery.mjs';
+import { agentInfo } from './run-agent.mjs';
+import { canCheckGaps } from './catalog.mjs';
 
 function toolName(name) {
   const id = name?.toLowerCase().replace(/\.(exe|com|cmd|bat)$/, '');
@@ -128,6 +130,15 @@ export async function probeLocalReview(options = {}) {
       auth_status: 'unknown', adapter_read_only: null, actual_model: null, models: null, excluded: null
     };
     if (kind === 'acp') entry.adapter_read_only = review;
+    if (command && (!discovery || discovery === 'path') && canCheckGaps(tool) &&
+        !['codex','claude'].includes(tool) && agentInfo(tool)?.exe === command) {
+      // Selecting a tool authorizes a compatibility check, never a claim of login.
+      delete entry.detection_only;
+      entry.check_on_use = true;
+      if (tool === 'dsh' && !process.env.DEEPSEEK_API_KEY) entry.text_auth_required = true;
+      entry.adapter = 'auto';
+      entry.adapter_read_only = true;
+    }
     if (!host.tool) entry.excluded = 'host_unknown';
     else if (tool === host.tool || (file && file.id === hostFile?.id)) entry.excluded = 'current_host';
     else if (!file) entry.excluded = 'not_found';
@@ -139,7 +150,7 @@ export async function probeLocalReview(options = {}) {
     return entry;
   });
   await Promise.all(tools.map(async (entry, index) => {
-    if (entry.excluded || entry.detection_only || entry.adapter === 'acp') return;
+    if (entry.excluded || entry.detection_only || entry.adapter === 'acp' || entry.check_on_use) return;
     const { command, file } = resolved[index];
     await inspectLocalTool(entry, command, timeoutMs, !selected);
     if (localFile(command)?.stamp !== file.stamp) entry.excluded = 'executable_changed';
@@ -148,6 +159,15 @@ export async function probeLocalReview(options = {}) {
   const selectedFile = resolved.find(({ tool }) => tool === selected)?.file;
   const identity = [session, hostFile?.stamp, selectedFile?.stamp];
   const report = localReviewDecision(host, tools, { ...options, reviewer: selected }, identity);
+  const executor = report.selection?.executor;
+  if (executor && executor.kind !== 'acp') {
+    const info = agentInfo(selected);
+    if (!info || info.exe !== resolved.find(item => item.tool === selected)?.command ||
+        localFile(info.exe)?.stamp !== selectedFile?.stamp) {
+      return { ...report, selection: null, action: 'ask_user', reason: 'executable_changed' };
+    }
+    executor.agent_fingerprint = info.fingerprint;
+  }
   if (report.selection?.executor?.kind === 'acp') {
     report.selection.executor.registration_stamp = discovered.find(d => d.tool === selected).registration.stamp;
   }

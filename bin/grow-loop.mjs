@@ -53,6 +53,8 @@ import { describeToolFailure, EXECUTABLE_NOT_FOUND, reportsToolProblem, SOFT_INF
 import { getAdapter } from '../src/adapters/index.mjs';
 import { programIdentity } from '../src/registry.mjs';
 import { agentCommand } from '../src/agents.mjs';
+import { agentInfo } from '../src/run-agent.mjs';
+import { identifyHost } from '../src/host.mjs';
 import { probeAllInstances, probeDispatchVersion, probeLocalReview } from '../src/probe.mjs';
 import { buildTaskPrompt, completionSections, isScopeDirectory, parseCompletionNote, parseImplementBlockedReason, parseOutOfScopeItems, TASK_BRIEF_FORMAT, taskBriefWarnings } from '../src/task-builder.mjs';
 import { addProjectCard, describeCard, disableCard, legacyLessonNotice, loadCards, relatedProjectCards, selectCards, shareCard, textBlock } from '../src/lesson-cards.mjs';
@@ -114,6 +116,8 @@ Usage:
   grow-loop import    --handoff <file> --reason "<text>" [--repo <dir>] [--state-dir <dir>]
   grow-loop ideas     --handoff <file> --reason "<人的原话>" [--repo <dir>] [--state-dir <dir>]
   grow-loop probe     [--repo <dir>] [--state-dir <dir>] [--timeout <ms>]
+  grow-loop agents available
+  grow-loop use       [--tier1 <tool>] [--tier2 <tool>] [--reviewer <tool>] [--host <tool>]
   grow-loop agents list
   grow-loop agents add <id> <absolute-file> [--acp] [--review] [--replace] [-- args...]
   grow-loop agents check <id>
@@ -319,6 +323,45 @@ function cmdIdeas(flags) {
     type: 'core_ideas_changed', from_version: current?.version ?? null, to_version: next.version, reason: next.reason
   });
   outJson({ ok: true, changed: true, version: next.version, confirmed: next.confirmed, items: next.items.map(({ text }) => text) });
+}
+
+async function checkIndependent(info, flags, root) {
+  const { host } = await identifyHost({});
+  const tool = host.tool || (flags.host && (await identifyHost({ host: flags.host })).host.tool);
+  if (!tool) throw Error('请确认当前助手，用 --host 指定后再选审查员。');
+  const key = programIdentity(info.exe);
+  if (tool === info.tool || key && key === programIdentity(agentInfo(tool, root)?.exe))
+    throw Error('请排除当前助手，选择其他工具审查。');
+}
+
+// Only record the person's choices. Do not start agents or change existing custom executors.
+async function cmdUse(flags) {
+  const { config, paths, state } = loadWorkspace(flags.repo, flags['state-dir']);
+  if (Object.values(state.packs).some(pack => pack.inflight_run)) throw Error('有派单正在进行，请等它结束再更换工具。');
+  const roles = ['tier1', 'tier2', 'reviewer'].filter(role => flags[role] !== undefined);
+  if (!roles.length) throw Error('请指定 --tier1、--tier2 或 --reviewer。');
+  const selected = {};
+  for (const role of roles) {
+    const tool = flags[role];
+    const info = agentInfo(tool, state.repo_dir);
+    if (!info) throw Error('未找到所选工具，请运行 agents available 核对。');
+    if (role === 'reviewer') {
+      if (!info.review) throw Error('所选工具没有独立只读授权。');
+      await checkIndependent(info, flags, state.repo_dir);
+    }
+    const name = 'local-' + tool;
+    const previous = config.executors[name];
+    if (previous && previous.local_tool !== tool) throw Error('已有同名执行器，请保留原配置并改用其他名称。');
+    const kind = ['codex', 'claude'].includes(tool) ? tool : 'auto';
+    config.executors[name] = { ...previous, kind, local_tool: tool, model: previous?.model || 'default',
+      ...(kind === 'auto' && { agent: tool }), agent_fingerprint: info.fingerprint };
+    config.routing[role] = name;
+    selected[role] = tool;
+  }
+  if (config.routing.reviewer !== 'self' && [config.routing.tier1, config.routing.tier2].includes(config.routing.reviewer))
+    throw Error('同一工具不能既开发又审查，请另选审查员。');
+  writeJsonAtomic(paths.configPath, config);
+  outJson({ selected, dispatched: false });
 }
 
 async function cmdProbe(flags) {
@@ -787,6 +830,12 @@ async function cmdDispatch(flags) {
   const phase = readOnly ? (isClosureReview(pack, getBudgets(ctx.config)) ? 'recheck' : 'review')
     : (getRepairRounds(pack) > 0 ? 'repair' : 'implement');
   const configured = ctx.config?.executors?.[instanceId] || { kind: 'self' };
+  if (configured.local_tool) {
+    const info = agentInfo(configured.local_tool, ctx.state.repo_dir);
+    if (!info || info.fingerprint !== configured.agent_fingerprint)
+      throw Error('所选工具已更新或移动，请用 use 重新确认。');
+    if (readOnly) await checkIndependent(info, flags, ctx.state.repo_dir);
+  }
   const adapter = getAdapter(configured.kind || 'self');
   const instanceCfg = executorForPhase({ ...configured, kind: adapter.kind }, phase, packDef.risk);
   const redactor = buildRedactor(ctx.config?.redaction?.extra_patterns || []);
@@ -868,10 +917,11 @@ async function cmdDispatch(flags) {
   let startedSessionId;
   let transition = null;
   try {
-    const executorVersion = adapter.kind !== 'acp' && resolvedCommand?.cmd ? await probeDispatchVersion(ctx, resolvedCommand) : null;
+    const managed = ['acp', 'auto'].includes(adapter.kind);
+    const executorVersion = !managed && resolvedCommand?.cmd ? await probeDispatchVersion(ctx, resolvedCommand) : null;
     const executable = resolvedCommand && { executable_path: resolvedCommand.cmd, executor_version: executorVersion };
     let change;
-    if (resolvedCommand?.cmd && adapter.kind !== 'acp') {
+    if (resolvedCommand?.cmd && !managed) {
       // The version probe can finish after another command has updated the workspace state.
       const latest = readJsonSafe(ctx.paths.statePath);
       const current = latest.packs[packId];
@@ -921,7 +971,7 @@ async function cmdDispatch(flags) {
       warnings.push('custom-cmd 的 session_id_pattern 本次未匹配到会话号。');
     }
     if (result.status !== 'host_action_required') {
-      if (adapter.kind === 'acp' && result.executor_version && resolvedCommand?.cmd) {
+      if (managed && result.executor_version && resolvedCommand?.cmd) {
         const latest = readJsonSafe(ctx.paths.statePath);
         if (latest.packs[packId]?.inflight_run?.run_id === runId) {
           const observed = { executable_path: resolvedCommand.cmd, executor_version: result.executor_version };
@@ -935,7 +985,7 @@ async function cmdDispatch(flags) {
       appendEvent(ctx.stateDir, ctx.config, {
         type: 'dispatch_finished', run_id: runId, pack_id: pack.id, stage,
         elapsed_seconds: result.elapsed_seconds ?? null, status: result.status,
-        ...(adapter.kind === 'acp' && { executor_version: result.executor_version })
+        ...(managed && { executor_version: result.executor_version })
       });
       // An operator may have changed the route, scope, or todos while the adapter ran.
       ctx.state = readJsonSafe(ctx.paths.statePath);
@@ -963,7 +1013,7 @@ async function cmdDispatch(flags) {
           saveState(ctx.stateDir, ctx.state);
           transition = { outcome: 'resume_unavailable', stage, pack_id: packId, retry_flag: '--fresh' };
           warnings.push('工具未找到之前的会话，未扣修复或审查次数。核对当前文件后用 --fresh 重新派发。');
-        } else if (adapter.kind === 'acp' && result.infra_error) {
+        } else if (managed && result.infra_error) {
           transition = recordInfraFailure(ctx, current, {
             instance: instanceId, infraError: result.infra_error, summary: result.summary, stage
           });
@@ -1319,6 +1369,7 @@ async function main() {
 
   try {
     if (cmd === 'init') cmdInit(flags);
+    else if (cmd === 'use') await cmdUse(flags);
     else if (cmd === 'import') cmdImport(flags);
     else if (cmd === 'probe') await cmdProbe(flags);
     else if (cmd === 'status') cmdStatus(flags);

@@ -131,6 +131,37 @@ function workspace(rig, implement) {
   return files;
 }
 
+test('selecting by name needs no protocol, preserves configured routes and binds the implementation identity', t => {
+  const r = rig(t, 'impl');
+  r.cli(...r.registration);
+  assert.ok(r.cli('agents', 'available').some(item => item.tool === 'sky'));
+  const manifest = path.join(r.home, 'by-name.json');
+  fs.writeFileSync(manifest, JSON.stringify({project:'example',packs:[{
+    id:'selected',goal:'Test role selection',scope_files:['a.txt'],acceptance_criteria:['OK']
+  }]}));
+  const {files} = r.cli('init', '--manifest', manifest);
+  const before = r.calls();
+  const route = r.cli('use', '--tier1', 'sky');
+  assert.deepEqual(route.selected, {tier1:'sky'});
+  assert.equal(route.dispatched, false);
+  const config = JSON.parse(fs.readFileSync(files.config, 'utf8'));
+  assert.equal(config.executors['local-sky'].kind, 'auto');
+  assert.equal(config.routing.tier2, 'self');
+  assert.throws(() => r.cli('use', '--reviewer', 'sky', '--host', 'cursor'));
+  assert.deepEqual(JSON.parse(fs.readFileSync(files.config,'utf8')),config);
+  config.executors.other = {kind:'acp',agent:'sky',model:'default'};
+  config.routing.reviewer = 'other';
+  fs.writeFileSync(files.config, JSON.stringify(config));
+  r.cli('next');
+  assert.equal(r.cli('dispatch','--dry-run').dry_run.agent,'sky');
+  assert.equal(r.calls(),before);
+  const run = r.cli('dispatch');
+  assert.equal(run.result.session_id,'acp:fixture-session');
+  r.cli('record','verify','--passed','--allow-self-report');
+  assert.match(JSON.stringify(r.cli('next')), /REVIEWER_INVALID/);
+  assert.equal(r.calls().split('\n').filter(m=>m==='session/prompt').length,1);
+});
+
 test('Loop ACP returns a normal completion note and rejects an alias of the implementer at review',t=>{
   const r=rig(t,'impl');
   r.cli(...r.registration);
@@ -159,6 +190,21 @@ test('Loop checks a real ACP dispatch through the normal read-only review parser
   const run=r.cli('dispatch','--stage','review');
   assert.equal(run.result.read_only,true);
   assert.equal(run.transition.outcome,'review_passed',JSON.stringify(run.transition));
+});
+
+test('a reviewer selected by name cannot be replaced by a hand-written review', t => {
+  const r = rig(t,'review');
+  r.cli(...r.registration);
+  workspace(r,false);
+  r.cli('use','--reviewer','sky','--host','cursor');
+  r.cli('record','implement','--passed');
+  r.cli('record','verify','--passed','--allow-self-report');
+  const report = path.join(r.home,'hand.md');
+  fs.writeFileSync(report, 'VERDICT: PASS\n' + '~~~json\n{"verdict":"PASS","summary":"OK","findings":[],"acceptance":[{"id":"AC1","result":"pass","evidence":"verified"}]}\n~~~'.replaceAll('~',String.fromCharCode(96)));
+  assert.throws(() => r.cli('record','review','--reviewer','local-sky','--report',report), /只读派单/);
+  const run = r.cli('dispatch','--stage','review','--host','cursor');
+  assert.equal(run.result.read_only,true);
+  assert.equal(run.transition.outcome,'review_passed');
 });
 
 test('ACP permission and transport errors stop Loop without spending a repair',t=>{

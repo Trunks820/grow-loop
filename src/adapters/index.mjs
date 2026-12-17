@@ -1,5 +1,6 @@
 // Generated from packages/agent-core/adapters/index.mjs in Trunks820/grow. Run npm run sync.
 import { acpAdapter } from './acp.mjs';
+import { autoAdapter } from './auto.mjs';
 import { selfAdapter } from './self.mjs';
 import { codexAdapter } from './codex.mjs';
 import { claudeAdapter } from './claude.mjs';
@@ -12,7 +13,8 @@ const REGISTRY = new Map([
   ['claude', claudeAdapter],
   ['dsh', dshAdapter],
   ['custom-cmd', customCmdAdapter],
-  ['acp', acpAdapter]
+  ['acp', acpAdapter],
+  ['auto', autoAdapter]
 ]);
 
 export function getAdapter(kind) {

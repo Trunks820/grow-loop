@@ -57,9 +57,11 @@ export function reviewerProblem(ctx, pack, reviewer) {
   // Do not let a second config ID or a change from native CLI to ACP erase who wrote the code.
   const acp = String(cfg.kind).toLowerCase() === 'acp';
   const previous = [...(implementers ?? [])].map(name => ctx.config.executors[name]).filter(Boolean);
-  if (!acp && !actual.some(row => row.executor_tool === 'acp') && !previous.some(c => c.kind === 'acp')) return null;
+  if (!acp && cfg.kind !== 'auto' && !cfg.local_tool && !actual.some(row => ['acp','auto'].includes(row.executor_tool)) &&
+      !previous.some(c => c.local_tool || ['acp','auto'].includes(c.kind))) return null;
   const resolve = c => getAdapter(c.kind).resolveCommand?.(c, ctx.state.repo_dir);
   const route = resolve(cfg);
+  if (cfg.kind === 'auto' && !route?.review) return route?.error || '所选工具没有只读审查授权。';
   if (acp && !route?.review) return route?.error || '该 ACP 程序未通过只读登记，请改选独立审查员。';
   const key = programIdentity(route?.cmd);
   if (key && (actual.some(row => (row.program_identity || programIdentity(row.executable_path)) === key) ||
@@ -1135,9 +1137,10 @@ function recordReviewResult(ctx, payload) {
   const problem = reviewerProblem(ctx, pack, reviewer);
   if (problem) throw new Error(`审查结果没记：${problem}`);
   // The model on record is the one registered for this reviewer, not one typed in with the report.
-  if (String(config.executors[reviewer].kind).toLowerCase() === 'acp' &&
-      (!payload.dispatch || payload.executor?.executor_tool !== 'acp')) {
-    throw new Error('ACP 审查只接受本次只读派单产生的报告。');
+  const reviewerKind = String(config.executors[reviewer].kind).toLowerCase();
+  if ((['acp','auto'].includes(reviewerKind) || config.executors[reviewer].local_tool) &&
+      (!payload.dispatch || payload.executor?.executor_tool !== reviewerKind)) {
+    throw new Error('独立审查只接受本次只读派单产生的报告。');
   }
   const registeredModel = config.executors[reviewer].model;
   const claimedModel = payload.executor?.executor_model ?? payload.reviewerModel;

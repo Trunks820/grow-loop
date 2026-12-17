@@ -6,7 +6,7 @@
 [![Node.js >= 18](https://img.shields.io/badge/node-%3E%3D18-brightgreen.svg)](https://nodejs.org/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-`grow-loop` 帮助 Codex、Claude Code、DeepSeek Harness 等宿主按工作包完成代码交付。总控按 CLI 返回的动作派活，由 CLI 运行本机验证，再由审查者关包，总控登记本地提交。CLI 管理修复预算、人工门禁、教训和证据，其他宿主可以接着同一状态目录继续执行。[0.6.0 变更记录](CHANGELOG.md)
+`grow-loop` 帮助 Codex、Claude Code、DeepSeek Harness 等宿主按工作包完成代码交付。总控按 CLI 返回的动作派活，由 CLI 运行本机验证，再由审查者关包，总控登记本地提交。CLI 管理修复预算、人工门禁、教训和证据，其他宿主可以接着同一状态目录继续执行。[0.7.0 变更记录](CHANGELOG.md)
 
 ## 快速开始
 
@@ -34,6 +34,19 @@ node /path/to/grow-loop/bin/grow-loop.mjs next
 
 `next` 返回本包当前动作。按总控协议依次派发实现、运行验证、完成审查、登记本地提交，再读下一步。全部包完成后生成脱敏证据。外部操作遵守 [Approval Envelope 和 Zero-Custody 红线](SKILL.md#mandatory-security--governance-red-lines)。
 
+## 按名字分配角色
+
+初始化后直接告诉当前助手想用哪些工具，例如「一档用 Grok，二档用反重力，Claude 审查」。助手先列出能找到的本机工具。确认后运行下面的命令即可，无需手写启动参数。
+
+```sh
+grow-loop agents available
+grow-loop use --tier1 grok --tier2 agy --reviewer claude
+```
+
+可只指定一个角色。命令在当前工作区保存选择，不派单，不覆盖已有自定义命令。它会拒绝将同一个工具同时分配给开发和审查。正在进行的包仍沿用原执行实例。工具升级或移动后，用同一条命令重新确认。没有全局命令时，使用 `node bin/grow-loop.mjs` 替代 `grow-loop`。
+
+Codex 和 Claude Code 保留专用调用。Grok、Antigravity、DeepSeek Harness 可按任务选择可用入口。Kimi、OpenCode 和 Gemini 需由本机版本提供兼容接口。审查必须支持只读。只检查到程序不代表已经登录或有额度。任务发出后失败不会自动换工具或换协议重发。保留原有执行器配置方式和手工登记入口。
+
 ## 先选本机审查者
 
 在任意目录运行 `node "/path/to/grow-loop/bin/grow-loop.mjs" probe --local`。无需初始化项目。Loop 先看会话环境变量，认不出或冲突时沿父进程链找最近的 AI 工具（Antigravity、Claude Code、Codex、Cursor、DSH、Grok）来识别宿主，再列出 PATH 中其他可启动的工具和可选模型，由你决定这次需求交给谁复核。仍认不出时先确认，再传 `--host <工具名>`。审查员的 `model` 写 `default` 就用该 CLI 自己的默认模型。
@@ -43,7 +56,7 @@ node /path/to/grow-loop/bin/grow-loop.mjs next
 | `found` 和 `cli_status` | 找到命令、版本检查成功是两步。当前工具会被排除。 |
 | `detection_only` | 只发现了安装线索，未调用该程序，也不会把它放入审查候选。 |
 | `auth_status` | 仅 `verified_by_cli` 表示 CLI 自报已登录。额度、目标模型权限仍未知。 |
-| `adapter_read_only` | 当前适配器是否提供只读派审参数。AGY 和 Grok 可发现，DSH 有执行适配器，三者仍需确认只读接入方式。 |
+| `adapter_read_only` | 当前适配器是否提供只读派审参数。标记 `check_on_use` 时，真正派发前还会核对当前版本及权限能力。 |
 | `cross_model_verified` | 本机探测不运行模型，始终为 `false`。不同工具可能调用同一个模型。 |
 
 选定后，总控用本次需求编号和选择指纹在每次使用前复核。你可以随时改选。失效时重新询问。这个命令不派活、不写 `.loop`、不扣审查次数。已配置工作区仍用原有的 `probe` 和 `dispatch`。[选择和复核参数](docs/ADAPTER-SPEC.md#local-reviewer-selection)

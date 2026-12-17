@@ -66,7 +66,7 @@ test('documented grow-loop commands and options exist on the CLI', () => {
   const help = execFileSync(process.execPath, [CLI_PATH, '--help'], { encoding: 'utf8' });
   const commands = new Map();
   for (const [, command, subcommand, options] of help.matchAll(/^  grow-loop ([a-z][a-z-]*)(?: +([a-z][a-z-]*)(?= |$))?(.*)$/gm)) {
-    commands.set(subcommand ? `${command} ${subcommand}` : command, new Set(options.match(/--[a-z-]+/g)));
+    commands.set(subcommand ? `${command} ${subcommand}` : command, new Set(options.match(/--[a-z][a-z0-9-]*/g)));
   }
 
   // The help line for record is abbreviated. Read the options from each actual branch.
@@ -2687,8 +2687,9 @@ test('live dispatch records executor versions, warns on change, and proceeds whe
     checkDispatch(cli('dispatch'), null);
     assert.equal(fs.readFileSync(probeCalls, 'utf8'), 'probe\n'.repeat(3));
   } finally {
-    // On Windows taskkill can still hold the probe's working directory just after timeout.
-    fs.rmSync(repoDir, { recursive: true, force: true, maxRetries: 5 });
+    // Under load Windows taskkill can keep the fixture's cwd locked past the
+    // first 1.5s. Retry only cleanup, not the version probe or the dispatch.
+    fs.rmSync(repoDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
