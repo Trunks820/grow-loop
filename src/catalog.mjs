@@ -15,7 +15,7 @@ export const agents = [
 ];
 
 // Metadata from an unknown program can be shown but can never enable an adapter.
-export const discoveryKinds = ['acp', 'package', 'desktop', 'name'];
+export const discoveryKinds = ['acp', 'package', 'desktop', 'name', 'registered'];
 export function isDiscoveryId(tool) {
   return typeof tool === 'string' && /^[a-z][a-z0-9._+-]{1,55}$/.test(tool) &&
     !['self', 'constructor', 'prototype'].includes(tool) &&

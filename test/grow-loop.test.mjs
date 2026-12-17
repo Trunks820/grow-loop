@@ -101,7 +101,7 @@ test('documented grow-loop commands and options exist on the CLI', () => {
         const args = example.replace(invocation, '').trim();
         const [, command, subcommand] = args.match(/^([\w-]+)(?:\s+([\w-]+))?/) ?? [];
         if (!command) continue; // Bare CLI name or a placeholder such as <command>.
-        const key = ['pack', 'todo', 'lesson', 'record', 'review'].includes(command) ? `${command} ${subcommand ?? ''}`.trim() : command;
+        const key = ['pack', 'todo', 'lesson', 'record', 'review', 'agents'].includes(command) ? `${command} ${subcommand ?? ''}`.trim() : command;
         const options = commands.get(command.startsWith('--') ? 'help' : key);
         if (!options) {
           problems.push(`${location} unknown command: grow-loop ${key}`);
@@ -109,6 +109,8 @@ test('documented grow-loop commands and options exist on the CLI', () => {
         }
         // Keep quoted values together so text such as "retry --later" is not an option.
         const tokens = args.match(/"(?:\\.|[^"\\])*"|'[^']*'|<[^>]+>|[^\s"'<>]+/g) ?? [];
+        // Agent arguments after the explicit separator belong to the registered program.
+        if (key === 'agents add' && tokens.includes('--')) tokens.splice(tokens.indexOf('--'));
         const optionNames = tokens.map((token) => token.match(/^\[?(--[^=\]]+)/)?.[1]).filter(Boolean);
         for (const option of optionNames) {
           if (!globalOptions.has(option) && !options.has(option)) {

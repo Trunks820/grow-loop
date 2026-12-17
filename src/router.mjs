@@ -11,6 +11,8 @@ import { ALLOWED_GATE_REASONS, createGate, PREFLIGHT_GATE_REASONS } from './gate
 import { deferInRoundTechDebt, inRoundTechDebt, recordReviewTechDebt } from './tech-debt.mjs';
 import { addProjectCard, deleteProjectCard, describeCard, selectCards, textBlock } from './lesson-cards.mjs';
 import { getBlockingReviewSeverities } from './review-report.mjs';
+import { programIdentity } from './registry.mjs';
+import { getAdapter } from './adapters/index.mjs';
 import { reviewerConfigProblem } from './reviewer.mjs';
 import { checkExternalCommits, differencesFromReviewed, existedAtCommit, readCommitFiles, readGitPosition, readPackageAddedLines, readWorktreeSnapshot, scanCommitScope, scanOutOfScopeChanges, snapshotReviewedTree } from './git-watch.mjs';
 import { EXECUTABLE_NOT_FOUND, infraErrorLabel, writeRunResult } from './adapters/base.mjs';
@@ -48,16 +50,34 @@ export function resolveTierInstance(config, tier, pack) {
 // config, so the record says who reviewed with what. Returns the problem in words, or null.
 export function reviewerProblem(ctx, pack, reviewer) {
   const cfg = ctx.config?.executors?.[reviewer];
-  return reviewerConfigProblem(reviewer, cfg, pack && packImplementers(ctx, pack), ctx.paths?.configPath);
+  const actual = [];
+  const implementers = pack && packImplementers(ctx, pack, actual);
+  const problem = reviewerConfigProblem(reviewer, cfg, implementers, ctx.paths?.configPath);
+  if (problem) return problem;
+  // Do not let a second config ID or a change from native CLI to ACP erase who wrote the code.
+  const acp = String(cfg.kind).toLowerCase() === 'acp';
+  const previous = [...(implementers ?? [])].map(name => ctx.config.executors[name]).filter(Boolean);
+  if (!acp && !actual.some(row => row.executor_tool === 'acp') && !previous.some(c => c.kind === 'acp')) return null;
+  const resolve = c => getAdapter(c.kind).resolveCommand?.(c, ctx.state.repo_dir);
+  const route = resolve(cfg);
+  if (acp && !route?.review) return route?.error || '该 ACP 程序未通过只读登记，请改选独立审查员。';
+  const key = programIdentity(route?.cmd);
+  if (key && (actual.some(row => (row.program_identity || programIdentity(row.executable_path)) === key) ||
+      previous.some(c => programIdentity(resolve(c)?.cmd) === key))) {
+    return '该程序参与过本包开发，不能换实例名或协议后给自己审查。';
+  }
+  return null;
 }
 
-function packImplementers(ctx, pack) {
+function packImplementers(ctx, pack, actual) {
   const instances = new Set([pack.active_instance].filter(Boolean));
   const events = ctx.paths?.eventsPath ? readEvents(ctx.paths.eventsPath) : [];
-  for (const { type, pack_id: packId, stage, instance } of events) {
+  for (const event of events) {
+    const { type, pack_id: packId, stage, instance } = event;
     if (packId !== pack.id || !instance) continue;
     if (['implement_completed', 'implement_blocked'].includes(type) || (type === 'dispatch_started' && stage === 'implement')) {
       instances.add(instance);
+      actual.push(event);
     }
   }
   return instances;
@@ -1115,6 +1135,10 @@ function recordReviewResult(ctx, payload) {
   const problem = reviewerProblem(ctx, pack, reviewer);
   if (problem) throw new Error(`审查结果没记：${problem}`);
   // The model on record is the one registered for this reviewer, not one typed in with the report.
+  if (String(config.executors[reviewer].kind).toLowerCase() === 'acp' &&
+      (!payload.dispatch || payload.executor?.executor_tool !== 'acp')) {
+    throw new Error('ACP 审查只接受本次只读派单产生的报告。');
+  }
   const registeredModel = config.executors[reviewer].model;
   const claimedModel = payload.executor?.executor_model ?? payload.reviewerModel;
   if (claimedModel && claimedModel !== registeredModel) {

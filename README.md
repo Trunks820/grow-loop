@@ -6,7 +6,7 @@
 [![Node.js >= 18](https://img.shields.io/badge/node-%3E%3D18-brightgreen.svg)](https://nodejs.org/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-`grow-loop` 帮助 Codex、Claude Code、DeepSeek Harness 等宿主按工作包完成代码交付。总控按 CLI 返回的动作派活，由 CLI 运行本机验证，再由审查者关包，总控登记本地提交。CLI 管理修复预算、人工门禁、教训和证据，其他宿主可以接着同一状态目录继续执行。[0.5.0 变更记录](CHANGELOG.md)
+`grow-loop` 帮助 Codex、Claude Code、DeepSeek Harness 等宿主按工作包完成代码交付。总控按 CLI 返回的动作派活，由 CLI 运行本机验证，再由审查者关包，总控登记本地提交。CLI 管理修复预算、人工门禁、教训和证据，其他宿主可以接着同一状态目录继续执行。[0.6.0 变更记录](CHANGELOG.md)
 
 ## 快速开始
 
@@ -52,11 +52,49 @@ node /path/to/grow-loop/bin/grow-loop.mjs next
 
 查看 `tools` 里的 `detection_only` 可分辨 `acp`、`package`、`name`、`desktop` 等线索。它们不会自动进入审查候选，若要主动派给其他 CLI，请单独核对并配置 `custom-cmd`。
 
+## 漏检与 ACP
+
+不知道工具品牌也可以补录。把路径换成你信任的本机程序的绝对路径。仅登记位置时不启动程序。两个 Skill 共用当前用户的 `~/.grow/agents/` 目录，登记不会修改项目路由。
+
+```sh
+node bin/grow-loop.mjs agents add local-tool "/absolute/path/to/program"
+node bin/grow-loop.mjs agents list
+node bin/grow-loop.mjs agents check local-tool
+node bin/grow-loop.mjs agents remove local-tool
+```
+
+若程序支持 [ACP v1 stdio](https://agentclientprotocol.com/protocol/v1/transports)，可以显式登记为 ACP。下面以 DeepSeek Harness 为例，`--` 之后的参数逐项原样传递。
+
+```sh
+node bin/grow-loop.mjs agents add my-dsh "/absolute/path/to/dsh" --acp -- --profile acp
+node bin/grow-loop.mjs agents check my-dsh
+```
+
+登记 ACP 或检查已有 ACP 时会启动你指定的程序，在空目录建会话，显示协议、恢复能力和工具提供的模型选项，不发送任务。程序本身可能联网或留存空会话。请先用原工具登录，勿把密钥放进参数。路径、启动参数等只写入本机登记文件。升级、迁移或修改启动参数后，核对来源并在原登记命令的 `--` 之前加 `--replace`。删除登记只移除本机记录。
+
+### 独立审查
+
+必须由人确认该程序有可靠的只读隔离，再用 `--acp --review` 登记。Grow 要求工具明确提供 `read-only` 或 `readonly` 模式并在每次委派时重新协商。只声明计划模式、无法切换权限或请求额外授权时会停止。普通检测、读取 IDE 配置或登记名称都不会自动授予审查权限。
+
+[ACP 本身不提供沙箱](https://agentclientprotocol.com/protocol/v1/security)。Grow 不给服务端开放客户端文件或终端能力，拒绝额外权限请求，但无法限制外部程序直接使用自己的系统权限。只登记可信的程序，使用受控的运行环境。
+
+### 把已登记的程序配置成执行器
+
+在工作区配置文件的 `executors` 对象内增加一个实例。下面示例中的 `my-dsh` 是本机登记 ID。将 `routing.tier1` 或 `routing.tier2` 指向 `builder` 之前，先向用户说明该工具将收到任务书和工作目录。
+
+```json
+{
+  "builder": { "kind": "acp", "agent": "my-dsh", "model": "default" }
+}
+```
+
+先运行 `probe` 检查连接，使用 `dispatch --dry-run` 核对派单。项目只能引用已登记的 ID，不能通过 ACP 配置覆盖程序或传入额外启动参数。正式执行会使用原工具的账号并可能消耗额度。模型名和推理强度必须由该工具支持，不能确认时会停止。恢复会话仅限同一包、同一实例、同一角色和同一登记。没有恢复能力时，新一轮自动开新会话。
+
 ## 减少重复工作
 
 同包返修默认续用执行者的开发会话。收尾复审默认续用同一审查员的只读会话。两边各用自己的上下文，每轮仍按最新任务书、代码和验证证据重新核对。换包、换执行实例或换模型时重新开始。需要从头做时，预演和正式派单都传 `--fresh`。可以在对应执行实例上设置 `"auto_resume": false`。
 
-Codex 和 Claude 实例可在 `config.json` 的对应 `executors.<实例名>` 中按阶段指定推理强度。例如，仅给已经选定的审查员增加下列字段，保留其他配置：
+Codex、Claude 和支持推理强度选项的 ACP 实例可在 `config.json` 的对应 `executors.<实例名>` 中按阶段指定推理强度。例如，仅给已经选定的审查员增加下列字段，保留其他配置：
 
 ```json
 {

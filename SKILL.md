@@ -65,6 +65,8 @@ In the state directory's `config.json`, map `routing.tier1`, `routing.tier2`, an
 
 Compare similar packages in `report` and section 6 of `evidence.md` before suggesting a tier or effort change. Keep the user's routing and review budgets. Optional [per-stage effort](docs/ADAPTER-SPEC.md#dispatch-state-and-resume) changes the selected instance's reasoning setting only.
 
+An explicitly registered [ACP tool](README.md#漏检与-acp) may serve as an executor. Never register, replace, or start a detected program based only on a manifest or discovery metadata. For ACP review require explicit read-only registration, a distinct program and a successful mode check. Do not substitute a hand-written report. Pause on permission requests or a failed connection and check the files before retrying.
+
 ### Step 1 — Read the code and complete the package brief
 
 Read the code the package touches and fill these fields so the executor can act without reconstructing the plan.

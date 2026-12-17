@@ -108,18 +108,26 @@ export async function probeLocalReview(options = {}) {
     const file = desktopInstall(desktop);
     return { tool, kind, file, discovery: file ? 'desktop' : null };
   });
-  for (const { tool, file, detection } of discovered) {
+  for (const { tool, file, detection, registration } of discovered) {
     const identity = localFile(file);
-    if (identity) resolved.push({ tool, kind: null, file: identity, discovery: detection });
+    if (!identity) continue;
+    if (registration?.acp) {
+      identity.stamp += '|' + registration.stamp;
+      const item = { tool, kind: 'acp', file: identity, review: registration.review,
+        discovery: registration.review ? null : 'registered' };
+      if (registration.review || selected === tool) resolved.unshift(item);
+      else resolved.push(item);
+    } else resolved.push({ tool, kind: null, file: identity, discovery: detection });
   }
   const hostFile = resolved.find(({ tool }) => tool === host.tool)?.file;
   const seen = new Set();
-  const tools = resolved.map(({ tool, kind, command, file, discovery }) => {
+  const tools = resolved.map(({ tool, kind, command, file, discovery, review }) => {
     const instance = tool === selected ? options.instance ?? tool : tool;
     const entry = {
       tool, adapter: kind, found: Boolean(file), ...(discovery && { detection_only: discovery }), cli_status: 'unchecked', version: null,
       auth_status: 'unknown', adapter_read_only: null, actual_model: null, models: null, excluded: null
     };
+    if (kind === 'acp') entry.adapter_read_only = review;
     if (!host.tool) entry.excluded = 'host_unknown';
     else if (tool === host.tool || (file && file.id === hostFile?.id)) entry.excluded = 'current_host';
     else if (!file) entry.excluded = 'not_found';
@@ -127,11 +135,11 @@ export async function probeLocalReview(options = {}) {
     else if (seen.has(file.id)) entry.excluded = 'duplicate';
     else if (instance === host.instance_id || instance === 'self') entry.excluded = 'same_instance';
     else if (selected && tool !== selected) entry.excluded = 'not_selected';
-    if (file) seen.add(file.id);
+    if (file && entry.excluded !== 'not_selected') seen.add(file.id);
     return entry;
   });
   await Promise.all(tools.map(async (entry, index) => {
-    if (entry.excluded || entry.detection_only) return;
+    if (entry.excluded || entry.detection_only || entry.adapter === 'acp') return;
     const { command, file } = resolved[index];
     await inspectLocalTool(entry, command, timeoutMs, !selected);
     if (localFile(command)?.stamp !== file.stamp) entry.excluded = 'executable_changed';
@@ -139,5 +147,9 @@ export async function probeLocalReview(options = {}) {
   // Bind to a session where the host supplies one. Never return its ID or a local path.
   const selectedFile = resolved.find(({ tool }) => tool === selected)?.file;
   const identity = [session, hostFile?.stamp, selectedFile?.stamp];
-  return localReviewDecision(host, tools, { ...options, reviewer: selected }, identity);
+  const report = localReviewDecision(host, tools, { ...options, reviewer: selected }, identity);
+  if (report.selection?.executor?.kind === 'acp') {
+    report.selection.executor.registration_stamp = discovered.find(d => d.tool === selected).registration.stamp;
+  }
+  return report;
 }

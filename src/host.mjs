@@ -15,7 +15,9 @@ const SCRIPT_PACKAGES = [
 
 export function hostToolName(name, discovered = []) {
   const id = name?.toLowerCase().replace(/\.(exe|com|cmd|bat)$/, '');
-  return HOST_TOOLS.find(({ tool, aliases }) => tool === id || aliases.includes(id))?.tool ?? discovered.find(item => item.tool === id)?.tool;
+  return HOST_TOOLS.find(({ tool, aliases }) => tool === id || aliases.includes(id))?.tool
+    ?? discovered.find(item => item.tool === id)?.tool
+    ?? discovered.find(item => item.registration && path.basename(item.file).toLowerCase().replace(/\.(exe|cmd|com|bat)$/, '') === id)?.tool;
 }
 
 // Names and parent links only. A command line is kept for Node processes, to read the package path.

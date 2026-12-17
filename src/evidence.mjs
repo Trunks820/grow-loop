@@ -44,7 +44,7 @@ export function generateEvidencePack(ctx, outputPath) {
   const events = readEvents(paths.eventsPath);
   const finalImplementations = new Map(events.filter(({ type }) => type === 'implement_completed')
     .map((event) => [event.pack_id, event]));
-  const versionsByRun = new Map(events.filter(({ type, executor_version }) => type === 'dispatch_started' && executor_version !== undefined)
+  const versionsByRun = new Map(events.filter(({ type, executor_version }) => ['dispatch_started', 'dispatch_finished'].includes(type) && executor_version !== undefined)
     .map(({ pack_id, run_id, executor_version }) => [`${pack_id}/${run_id}`, executor_version]));
   const lessonBook = summarizeLessons(ctx, events);
   const redactor = buildRedactor(config?.redaction?.extra_patterns || []);

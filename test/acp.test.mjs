@@ -1,0 +1,172 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { runAcp } from '../src/acp.mjs';
+
+// This process speaks only to the test. No login, network, external agent or model.
+const protocol = String.raw`
+const fs = require('node:fs');
+const lines = require('node:readline').createInterface({input:process.stdin});
+const [mode, log] = process.argv.slice(2);
+const send = msg => console.log(JSON.stringify({jsonrpc:'2.0',...msg}));
+let current = 'edit';
+const sid = 'fixture-session';
+const modes = () => ({currentModeId:current,availableModes:mode==='unsafe'?[{id:'plan'}]:[{id:'read-only'},{id:'edit'}]});
+const config = value => [{id:'family',category:'model',type:'select',currentValue:value,options:[{value:'small'},{value:'large'}]}];
+const info = () => ({sessionId:sid,modes:modes(),configOptions:config('small')});
+function update(text, sessionId=sid, kind='agent_message_chunk'){
+  send({method:'session/update',params:{sessionId,update:{sessionUpdate:kind,content:{type:'text',text}}}});
+}
+lines.on('line', line => {
+  const {id,method,params,result} = JSON.parse(line);
+  fs.appendFileSync(log, (method || 'reply-' + result?.outcome?.outcome) + '\n');
+  if (method==='initialize') {
+    const caps=mode==='load'?{loadSession:true}:mode==='new'?{}:{sessionCapabilities:{resume:{},close:{}}};
+    send({id,result:{protocolVersion:mode==='version'?2:1,agentCapabilities:caps,agentInfo:{version:'1.2.3'}}});
+  } else if(method==='session/new') send({id,result:info()});
+  else if(method==='session/resume'||method==='session/load'){
+    if(mode==='load')update('old transcript');
+    send({id,result:info()});
+  } else if(method==='session/set_config_option')send({id,result:{configOptions:config(params.value)}});
+  else if(method==='session/set_mode'){current=params.modeId;send({id,result:{}});}
+  else if(method==='session/close')send({id,result:{}});
+  else if(method==='session/prompt'){
+    if(mode==='permission')return send({method:'session/request_permission',id:900,params:{sessionId:sid}});
+    if(mode==='timeout')return;
+    if(mode==='protocol')return console.log('broken message');
+    if(mode==='exit')return process.exit(0);
+    if(mode==='change')send({method:'session/update',params:{sessionId:sid,update:{sessionUpdate:'current_mode_update',currentModeId:'edit'}}});
+    if(mode==='tool')send({method:'session/update',params:{sessionId:sid,update:{sessionUpdate:'tool_call',kind:'read'}}});
+    update('foreign','another-session');update('private',sid,'agent_thought_chunk');
+    if(mode==='review'&&current==='read-only')update('VERDICT: PASS\n'+'~~~json\n{"verdict":"PASS","summary":"OK","findings":[],"acceptance":[{"id":"AC1","result":"pass","evidence":"verified"}]}\n~~~'.replaceAll('~',String.fromCharCode(96)));
+    else if(mode==='impl')update('## 原因\n原因\n## 怎么解决的\n方案\n## 怎么验证的\n测试');
+    else {update('你');update('好');}
+    send({id,result:{stopReason:mode==='truncated'?'max_tokens':'end_turn'}});
+  }
+});
+`;
+
+function rig(t, mode) {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(),'acp-check-'));
+  t.after(()=>fs.rmSync(home,{recursive:true,force:true}));
+  const server = path.join(home, 'local agent.cjs');
+  const log = path.join(home, 'requests.txt');
+  fs.writeFileSync(server, protocol);
+  const args = [server, mode, log];
+  const calls = () => fs.existsSync(log) ? fs.readFileSync(log,'utf8') : '';
+  const call = options => runAcp({cmd:process.execPath,args},{cwd:home,timeoutMs:10000,prompt:'hello',...options});
+  const cliPath = fileURLToPath(new URL('../bin/grow-loop.mjs',import.meta.url));
+  const env = {...process.env,USERPROFILE:home,HOME:home,GROW_LOOP_STATE_DIR:'',GROW_LOOP_HOME:path.join(home,'loop-home')};
+  const cli = (...params) => JSON.parse(execFileSync(process.execPath,[cliPath,...params],{env,cwd:home,encoding:'utf8',stdio:'pipe'}));
+  const registration = ['agents','add','sky',process.execPath,'--acp','--review','--',...args];
+  return {args,home,cli,calls,call,registration};
+}
+
+test('ACP v1 negotiates model and read-only mode and collects only assistant text for this turn',async t=>{
+  const {call,calls}=rig(t,'good');
+  const result=await call({model:'large',readOnly:true});
+  assert.equal(result.text,'你好');
+  assert.equal(result.sessionId,'fixture-session');
+  assert.deepEqual(calls().trim().split('\n'),['initialize','session/new','session/set_config_option','session/set_mode','session/prompt']);
+  assert.equal((await call({resumeSessionId:result.sessionId})).text,'你好');
+  assert.match(calls(),/session\/resume/);
+  const restore=rig(t,'load');
+  assert.equal((await restore.call({resumeSessionId:result.sessionId})).text,'你好');
+  assert.match(restore.calls(),/session\/load/);
+});
+
+test('ACP rejects invalid or unapproved replies and never replays the turn',async t=>{
+  for (const [mode,options,code] of [
+    ['new',{resumeSessionId:'old'},'ACP_RESUME'],['unsafe',{readOnly:true},'ACP_READ_ONLY'],
+    ['good',{model:'unknown'},'ACP_CONFIG'],['version',{},'ACP_VERSION'],
+    ['truncated',{},'ACP_INCOMPLETE'],['protocol',{},'ACP_PROTOCOL'],['exit',{},'ACP_EXIT'],
+    ['permission',{},'ACP_PERMISSION'],['change',{readOnly:true},'ACP_READ_ONLY'],
+    ['tool',{noTools:true},'ACP_PERMISSION'],['timeout',{timeoutMs:1800},'ACP_TIMEOUT']
+  ]){
+    const {call,calls}=rig(t,mode);
+    await assert.rejects(call(options),{code});
+    assert.equal(calls().split('\n').filter(m=>m==='session/prompt').length,
+      ['new','unsafe','good','version'].includes(mode)?0:1,mode);
+    if(mode==='timeout')assert.match(calls(),/session\/cancel/);
+    if(mode==='permission')assert.match(calls(),/reply-cancelled/);
+  }
+});
+
+test('local registration discovers opaque commands without running them and invalidates a changed program',t=>{
+  const {cli,home,calls,registration}=rig(t,'good');
+  const opaque=path.join(home,'opaque');
+  fs.writeFileSync(opaque,'not an executable');
+  assert.equal(cli('agents','add','unlisted',opaque).acp,false);
+  assert.equal(cli('probe','--local','--host','cursor').tools.find(a=>a.tool==='unlisted').detection_only,'registered');
+  fs.appendFileSync(opaque,'changed');
+  assert.ok(cli('agents','list').some(a=>a.id==='unlisted'&&a.unavailable));
+  cli('agents','remove','unlisted');
+  assert.equal(cli(...registration).prompt_sent,false);
+  const before=calls();
+  const args=['probe','--local','--host','cursor','--reviewer','sky','--reviewer-model','default','--request','sample'];
+  const cfg=cli(...args);
+  assert.deepEqual(cfg.selection.pending,[]);
+  assert.doesNotMatch(JSON.stringify(cfg),/local agent|acp-check-|requests.txt/);
+  const pick=cli(...args,'--reuse',cfg.selection.fingerprint);
+  assert.equal(pick.selection.executor.kind,'acp');
+  assert.equal(pick.selection.executor.agent,'sky');
+  assert.equal(calls(),before);
+  cli('agents','remove','sky');
+  assert.equal(cli(...args,'--reuse',cfg.selection.fingerprint).action,'ask_user');
+});
+
+function workspace(rig, implement) {
+  const manifest = path.join(rig.home, 'spec.json');
+  fs.writeFileSync(manifest, JSON.stringify({project:'acp',packs:[{id:'A',goal:'Review local change',scope_files:['a.txt'],acceptance_criteria:['Fixture acceptance']}]}));
+  const {files}=rig.cli('init','--manifest',manifest,'--profile','standard-test');
+  const config=JSON.parse(fs.readFileSync(files.config,'utf8'));
+  config.executors={self:{kind:'self'},worker:{kind:'acp',agent:'sky',model:'default'},other:{kind:'acp',agent:'sky',model:'default'}};
+  config.routing={tier1:implement?'worker':'self',tier2:'self',reviewer:'other'};
+  fs.writeFileSync(files.config,JSON.stringify(config));
+  rig.cli('next');
+  return files;
+}
+
+test('Loop ACP returns a normal completion note and rejects an alias of the implementer at review',t=>{
+  const r=rig(t,'impl');
+  r.cli(...r.registration);
+  workspace(r,true);
+  const calls=r.calls();
+  const dry=r.cli('dispatch','--dry-run');
+  assert.equal(dry.dry_run.kind,'acp');
+  assert.equal(r.calls(),calls);
+  const run=r.cli('dispatch');
+  assert.equal(run.result.status,'completed');
+  assert.equal(run.result.session_id,'fixture-session');
+  assert.doesNotMatch(fs.readFileSync(run.result.final_md,'utf8'),/foreign|private/);
+  r.cli('record','verify','--passed','--allow-self-report');
+  const next=r.cli('next');
+  assert.equal(next.action,'PAUSE_FOR_HUMAN');
+  assert.match(JSON.stringify(next),/REVIEWER_INVALID/);
+  assert.equal(r.calls().split('\n').filter(m=>m==='session/prompt').length,1);
+});
+
+test('Loop checks a real ACP dispatch through the normal read-only review parser',t=>{
+  const r=rig(t,'review');
+  r.cli(...r.registration);
+  workspace(r,false);
+  r.cli('record','implement','--passed');
+  r.cli('record','verify','--passed','--allow-self-report');
+  const run=r.cli('dispatch','--stage','review');
+  assert.equal(run.result.read_only,true);
+  assert.equal(run.transition.outcome,'review_passed',JSON.stringify(run.transition));
+});
+
+test('ACP permission and transport errors stop Loop without spending a repair',t=>{
+  const r=rig(t,'permission');
+  r.cli(...r.registration);
+  const files=workspace(r,true);
+  const run=r.cli('dispatch');
+  assert.equal(run.result.infra_error,'ACP_PERMISSION');
+  assert.equal(run.transition.outcome,'paused_infra_blocked');
+  assert.equal(JSON.parse(fs.readFileSync(files.state)).packs.A.tier1_repairs,0);
+});

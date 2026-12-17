@@ -4,8 +4,8 @@ import { createHash } from 'node:crypto';
 export function executorForPhase(cfg, phase, risk) {
   const levels = cfg.reasoning_effort_by_stage;
   if (levels == null) return cfg;
-  if (!['codex', 'claude'].includes(cfg.kind) || typeof levels !== 'object' || Array.isArray(levels)) {
-    throw new Error('reasoning_effort_by_stage 只支持 Codex 和 Claude 实例，需填写分阶段的配置对象。');
+  if (!['codex', 'claude', 'acp'].includes(cfg.kind) || typeof levels !== 'object' || Array.isArray(levels)) {
+    throw new Error('reasoning_effort_by_stage 只支持 Codex、Claude 和 ACP 实例，需填写分阶段的配置对象。');
   }
   for (const [key, value] of Object.entries(levels)) {
     if (!['implement', 'repair', 'review', 'recheck', 'high_risk'].includes(key) ||
@@ -21,7 +21,7 @@ export function executorForPhase(cfg, phase, risk) {
 function sessionKey(repo, pack, stage, instance, cfg, command) {
   // Include the model, adapter, arguments, and resolved binary. Exclude tuning and display fields.
   const { reasoning_effort, reasoning_effort_by_stage, auto_resume, timeout_sec, label, ...route } = cfg;
-  return createHash('sha256').update(JSON.stringify([repo, pack.id, stage, instance, route, command?.cmd])).digest('hex');
+  return createHash('sha256').update(JSON.stringify([repo, pack.id, stage, instance, route, command?.cmd, ...(command?.stamp ? [command.stamp] : [])])).digest('hex');
 }
 
 export function sessionPlan({ state, pack, stage, instance, cfg, command, phase, flags, warnings }) {
@@ -35,7 +35,8 @@ export function sessionPlan({ state, pack, stage, instance, cfg, command, phase,
   const retry = review ? phase === 'recheck' && pack.status === 'REVIEW'
     : phase === 'repair' && pack.status === 'IMPLEMENT';
   const persistent = !Array.isArray(cfg.extra_args) || !cfg.extra_args.some(arg => ['--ephemeral', '--no-session-persistence'].includes(arg));
-  const supported = persistent && (['codex', 'claude'].includes(cfg.kind) || (cfg.kind === 'dsh' && !review) ||
+  const supported = persistent && ((cfg.kind === 'acp' && command?.resumable) ||
+    ['codex', 'claude'].includes(cfg.kind) || (cfg.kind === 'dsh' && !review) ||
     (cfg.kind === 'custom-cmd' && (!review || cfg.read_only_args?.length) && Array.isArray(cfg.resume_args) &&
       cfg.resume_args.some(arg => String(arg).includes('{{session_id}}'))));
   const automatic = supported && cfg.auto_resume !== false && !flags['task-file'] && (continuing || retry);
@@ -58,6 +59,13 @@ export function sessionPlan({ state, pack, stage, instance, cfg, command, phase,
   }
   if (!id && !flags.fresh && (flags.resume === true || (automatic && (continuing || saved)))) {
     warnings.push('当前阶段和执行实例没有可续的会话，本次会启动新会话。');
+  }
+  if (id && cfg.kind === 'acp') {
+    const active = pack.inflight_run;
+    if (!(saved?.id === id && saved.key === key) &&
+        !(active?.session_id === id && active.session_key === key && !active.route_changed)) {
+      throw Error('只能恢复本工作包、角色和实例已记录的 ACP 会话。');
+    }
   }
   if (id) {
     if (typeof id !== 'string' || /^\s*-|[\r\n\0]/.test(id)) throw new Error('无效的会话号。');

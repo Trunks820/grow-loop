@@ -4,6 +4,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { registrations } from './registry.mjs';
 import { findPathExecutable } from './cli.mjs';
 import { agents, isDiscoveryId } from './catalog.mjs';
 
@@ -156,6 +157,14 @@ export function discoverInstalled() {
       seen.add(real);
       found.set(tool, { tool, file, detection, script });
     } catch { /* Incomplete installs are not candidates. */ }
+  }
+  for (const route of registrations()) {
+    if (route.unavailable) continue;
+    let real;
+    try { real = fs.realpathSync.native(route.cmd); } catch { continue; }
+    if (seen.has(real)) continue;
+    seen.add(real);
+    found.set(route.id, { tool: route.id, file: route.cmd, detection: 'registered', registration: route });
   }
   configuredAgents(home, add);
   packageBins(dirs, add);

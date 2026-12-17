@@ -51,6 +51,8 @@ import {
 } from '../src/router.mjs';
 import { describeToolFailure, EXECUTABLE_NOT_FOUND, reportsToolProblem, SOFT_INFRA_ERRORS, TOOL_REPORTED_ERROR, TOOL_SILENT_EXIT } from '../src/adapters/base.mjs';
 import { getAdapter } from '../src/adapters/index.mjs';
+import { programIdentity } from '../src/registry.mjs';
+import { agentCommand } from '../src/agents.mjs';
 import { probeAllInstances, probeDispatchVersion, probeLocalReview } from '../src/probe.mjs';
 import { buildTaskPrompt, completionSections, isScopeDirectory, parseCompletionNote, parseImplementBlockedReason, parseOutOfScopeItems, TASK_BRIEF_FORMAT, taskBriefWarnings } from '../src/task-builder.mjs';
 import { addProjectCard, describeCard, disableCard, legacyLessonNotice, loadCards, relatedProjectCards, selectCards, shareCard, textBlock } from '../src/lesson-cards.mjs';
@@ -112,6 +114,10 @@ Usage:
   grow-loop import    --handoff <file> --reason "<text>" [--repo <dir>] [--state-dir <dir>]
   grow-loop ideas     --handoff <file> --reason "<人的原话>" [--repo <dir>] [--state-dir <dir>]
   grow-loop probe     [--repo <dir>] [--state-dir <dir>] [--timeout <ms>]
+  grow-loop agents list
+  grow-loop agents add <id> <absolute-file> [--acp] [--review] [--replace] [-- args...]
+  grow-loop agents check <id>
+  grow-loop agents remove <id>
   grow-loop probe --local [--host <tool>] [--host-instance <id>] [--host-model <model>] [--timeout <ms>] [--request <id> --reviewer <tool> [--instance <id>] [--reviewer-model <model>] [--reuse <fingerprint>]]
   grow-loop status    [--format shell] [--repo <dir>] [--state-dir <dir>]
   grow-loop answer    --question <id> --option <id> [--text "<text>"] [--repo <dir>] [--state-dir <dir>]
@@ -862,10 +868,10 @@ async function cmdDispatch(flags) {
   let startedSessionId;
   let transition = null;
   try {
-    const executorVersion = resolvedCommand?.cmd ? await probeDispatchVersion(ctx, resolvedCommand) : null;
+    const executorVersion = adapter.kind !== 'acp' && resolvedCommand?.cmd ? await probeDispatchVersion(ctx, resolvedCommand) : null;
     const executable = resolvedCommand && { executable_path: resolvedCommand.cmd, executor_version: executorVersion };
     let change;
-    if (resolvedCommand?.cmd) {
+    if (resolvedCommand?.cmd && adapter.kind !== 'acp') {
       // The version probe can finish after another command has updated the workspace state.
       const latest = readJsonSafe(ctx.paths.statePath);
       const current = latest.packs[packId];
@@ -878,6 +884,7 @@ async function cmdDispatch(flags) {
     appendEvent(ctx.stateDir, ctx.config, {
       type: 'dispatch_started', pack_id: pack.id, stage, instance: instanceId, read_only: readOnly,
       run_id: runId, started_at: startedAt, resumed_session: resumeSessionId || null, lessons_used: lessonsUsed, ...executable,
+      program_identity: programIdentity(resolvedCommand?.cmd),
       phase, tier: dispatch.tier, executor_tool: adapter.kind, executor_effort: instanceCfg.reasoning_effort ?? null,
       preparation_ms: Math.round(performance.now() - dispatchStarted)
     });
@@ -914,9 +921,21 @@ async function cmdDispatch(flags) {
       warnings.push('custom-cmd 的 session_id_pattern 本次未匹配到会话号。');
     }
     if (result.status !== 'host_action_required') {
+      if (adapter.kind === 'acp' && result.executor_version && resolvedCommand?.cmd) {
+        const latest = readJsonSafe(ctx.paths.statePath);
+        if (latest.packs[packId]?.inflight_run?.run_id === runId) {
+          const observed = { executable_path: resolvedCommand.cmd, executor_version: result.executor_version };
+          const diff = observeExecutor(latest, instanceId, redactor.redactValue(observed));
+          if (diff) appendEvent(ctx.stateDir, ctx.config, {
+            type: 'executor_version_changed', pack_id: packId, run_id: runId, stage, instance: instanceId, ...diff
+          });
+          saveState(ctx.stateDir, latest);
+        }
+      }
       appendEvent(ctx.stateDir, ctx.config, {
         type: 'dispatch_finished', run_id: runId, pack_id: pack.id, stage,
-        elapsed_seconds: result.elapsed_seconds ?? null, status: result.status
+        elapsed_seconds: result.elapsed_seconds ?? null, status: result.status,
+        ...(adapter.kind === 'acp' && { executor_version: result.executor_version })
       });
       // An operator may have changed the route, scope, or todos while the adapter ran.
       ctx.state = readJsonSafe(ctx.paths.statePath);
@@ -934,9 +953,9 @@ async function cmdDispatch(flags) {
         const pendingGate = checkPackGit(ctx, current, getPackDef(ctx.manifest, packId), false);
         if (pendingGate.action === 'PAUSE_FOR_HUMAN') {
           transition = pendingGate;
-        } else if (resumeSessionId && !startedSessionId && !result.session_id && !result.infra_error && !result.final_md &&
+        } else if (resumeSessionId && !startedSessionId && !result.session_id && (result.infra_error === 'ACP_RESUME' || (!result.infra_error && !result.final_md &&
             result.status === 'failed' && /(?:no (?:conversation|session|thread) found|unknown session|(?:session|thread|conversation)[^\r\n]{0,160}(?:not found|does not exist|expired))/i
-              .test(readLogTail(path.join(runDir, 'stderr.log')))) {
+              .test(readLogTail(path.join(runDir, 'stderr.log')))))) {
           // Never replay a potentially billable call here. Leave the same stage pending for a fresh dispatch.
           if (readOnly) delete current.review_session;
           else invalidateSession(current);
@@ -944,6 +963,10 @@ async function cmdDispatch(flags) {
           saveState(ctx.stateDir, ctx.state);
           transition = { outcome: 'resume_unavailable', stage, pack_id: packId, retry_flag: '--fresh' };
           warnings.push('工具未找到之前的会话，未扣修复或审查次数。核对当前文件后用 --fresh 重新派发。');
+        } else if (adapter.kind === 'acp' && result.infra_error) {
+          transition = recordInfraFailure(ctx, current, {
+            instance: instanceId, infraError: result.infra_error, summary: result.summary, stage
+          });
         } else if (stage === 'implement' && result.status !== 'interrupted') {
           const markdown = readFinalReply(result.final_md);
           const infraError = implementInfraError(result, markdown, runDir);
@@ -1281,6 +1304,11 @@ function cmdEvidence(flags) {
 }
 
 async function main() {
+  if (process.argv[2] === 'agents') {
+    try { outJson(await agentCommand(process.argv.slice(3))); }
+    catch (err) { process.stderr.write('[grow-loop] ' + err.message + '\n'); process.exitCode = 1; }
+    return;
+  }
   const { positionals, flags } = parseArgs(process.argv.slice(2));
   const cmd = positionals[0];
 

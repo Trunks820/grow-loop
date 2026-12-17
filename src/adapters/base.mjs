@@ -39,6 +39,15 @@ export function modelArgs(model) {
 
 const INFRA_ERROR_LABELS = {
   INFRA_TIMEOUT: '超时',
+  ACP_TIMEOUT: 'ACP 超时',
+  ACP_AUTH: 'ACP 工具需要登录',
+  ACP_PERMISSION: 'ACP 请求额外权限',
+  ACP_READ_ONLY: 'ACP 只读保障不足',
+  ACP_CANCELLED: 'ACP 任务已取消',
+  ACP_CONFIG: 'ACP 配置不匹配',
+  ACP_PROTOCOL: 'ACP 协议异常',
+  ACP_EXIT: 'ACP 工具提前退出',
+  ACP_INCOMPLETE: 'ACP 未交回完整结果',
   INFRA_QUOTA: '额度用完或被限流',
   INFRA_AUTH: '登录或授权失效',
   INFRA_CLI_CRASH: '程序没能启动',
