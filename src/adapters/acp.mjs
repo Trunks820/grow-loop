@@ -66,7 +66,7 @@ export const acpAdapter = {
     } catch (err) {
       const code = err.code?.startsWith('ACP_') ? err.code : 'ACP_FAILED';
       return receipt({ status: code === 'ACP_CANCELLED' ? 'interrupted' : 'infra_error', exit_code: -1,
-        infra_error: code, summary: code === 'ACP_FAILED' ? '本机 ACP 调用失败。' : err.message });
+        infra_error: code === 'ACP_CANCELLED' ? null : code, summary: code === 'ACP_FAILED' ? '本机 ACP 调用失败。' : err.message });
     }
   }
 };

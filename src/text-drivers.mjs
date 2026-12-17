@@ -49,7 +49,7 @@ const agy = {
     if(results.length!==1||events.some(e=>e.event==='error'||e.event?.startsWith('tool')||
       e.event==='step_update'&&!['user_input','agent_response','planner_response','thinking'].includes(e.step_update?.step_type)))return;
     const {result}=results[0];
-    if(result?.status==='SUCCESS'&&!(result.num_turns>1))return result.response;
+    if(result?.status==='SUCCESS'&&!result.denied_actions?.length&&!(result.num_turns>1))return result.response;
   }
 };
 

@@ -6,7 +6,7 @@
 [![Node.js >= 18](https://img.shields.io/badge/node-%3E%3D18-brightgreen.svg)](https://nodejs.org/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-`grow-loop` 帮助 Codex、Claude Code、DeepSeek Harness 等宿主按工作包完成代码交付。总控按 CLI 返回的动作派活，由 CLI 运行本机验证，再由审查者关包，总控登记本地提交。CLI 管理修复预算、人工门禁、教训和证据，其他宿主可以接着同一状态目录继续执行。[0.7.0 变更记录](CHANGELOG.md)
+`grow-loop` 帮助 Codex、Claude Code、DeepSeek Harness 等宿主按工作包完成代码交付。总控按 CLI 返回的动作派活，由 CLI 运行本机验证，再由审查者关包，总控登记本地提交。CLI 管理修复预算、人工门禁、教训和证据，其他宿主可以接着同一状态目录继续执行。[0.7.1 变更记录](CHANGELOG.md)
 
 ## 快速开始
 
@@ -46,6 +46,8 @@ grow-loop use --tier1 grok --tier2 agy --reviewer claude
 可只指定一个角色。命令在当前工作区保存选择，不派单，不覆盖已有自定义命令。它会拒绝将同一个工具同时分配给开发和审查。正在进行的包仍沿用原执行实例。工具升级或移动后，用同一条命令重新确认。没有全局命令时，使用 `node bin/grow-loop.mjs` 替代 `grow-loop`。
 
 Codex 和 Claude Code 保留专用调用。Grok、Antigravity、DeepSeek Harness 可按任务选择可用入口。Kimi、OpenCode 和 Gemini 需由本机版本提供兼容接口。审查必须支持只读。只检查到程序不代表已经登录或有额度。任务发出后失败不会自动换工具或换协议重发。保留原有执行器配置方式和手工登记入口。
+
+工具列表中的 `current_host` 表示当前助手，`implementation_only` 表示不能选作审查员。若未识别出当前助手，请确认后在 `use` 和 `dispatch --stage review` 两步都传 `--host <工具名>`。切换宿主后要重新核对。旧配置也会比对执行程序，同一个可执行文件换实例名仍不能自审。使用同一个解释器启动不同脚本时，请给独立审查程序配置单独的启动入口。
 
 ## 先选本机审查者
 

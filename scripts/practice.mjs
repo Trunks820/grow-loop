@@ -254,11 +254,22 @@ function setup(name, out) {
   const configPath = init.json.files.config;
   const config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
   const tools = scenario.tools ?? {};
+  // Keep the simulated reviewer separate from the developer, including its
+  // executable identity. This entry point always uses the review script branch.
+  const windows = process.platform === 'win32';
+  const entry = path.join(practiceDir(out), windows ? 'review.cmd' : 'review');
+  fs.writeFileSync(entry, windows ? '@echo off\r\n%* --review\r\n' : '#!/bin/sh\nexec "$@" --review\n',
+    {mode: 0o755, flag: 'wx'});
+  const reviewer = executor(out, scenario.reviewerModel === null ? null : 'practice-model-reviewer', tools.reviewer);
+  reviewer.executable = entry;
+  reviewer.args.unshift(process.execPath);
+  reviewer.probe_args = [process.execPath, AGENT, '--version'];
+  reviewer.read_only_args = [];
   config.executors = {
     self: { kind: 'self', label: '总控自己', model: 'practice-coordinator' },
     'practice-tier1': executor(out, 'practice-model-tier1', tools.tier1),
     'practice-tier2': executor(out, 'practice-model-tier2', tools.tier2),
-    'practice-reviewer': executor(out, scenario.reviewerModel === null ? null : 'practice-model-reviewer', tools.reviewer)
+    'practice-reviewer': reviewer
   };
   config.routing = { ...config.routing, tier1: 'practice-tier1', tier2: 'practice-tier2', reviewer: scenario.reviewer ?? 'practice-reviewer' };
   config.verification = { ...config.verification, commands: ['node check.mjs'], retry_once: false };

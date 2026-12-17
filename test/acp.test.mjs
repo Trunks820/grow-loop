@@ -63,7 +63,7 @@ function rig(t, mode) {
   const env = {...process.env,USERPROFILE:home,HOME:home,GROW_LOOP_STATE_DIR:'',GROW_LOOP_HOME:path.join(home,'loop-home')};
   const cli = (...params) => JSON.parse(execFileSync(process.execPath,[cliPath,...params],{env,cwd:home,encoding:'utf8',stdio:'pipe'}));
   const registration = ['agents','add','sky',process.execPath,'--acp','--review','--',...args];
-  return {args,home,cli,calls,call,registration};
+  return {args,home,cli,calls,call,registration,env};
 }
 
 test('ACP v1 negotiates model and read-only mode and collects only assistant text for this turn',async t=>{
@@ -195,16 +195,45 @@ test('Loop checks a real ACP dispatch through the normal read-only review parser
 test('a reviewer selected by name cannot be replaced by a hand-written review', t => {
   const r = rig(t,'review');
   r.cli(...r.registration);
-  workspace(r,false);
+  const files=workspace(r,false);
   r.cli('use','--reviewer','sky','--host','cursor');
   r.cli('record','implement','--passed');
   r.cli('record','verify','--passed','--allow-self-report');
   const report = path.join(r.home,'hand.md');
   fs.writeFileSync(report, 'VERDICT: PASS\n' + '~~~json\n{"verdict":"PASS","summary":"OK","findings":[],"acceptance":[{"id":"AC1","result":"pass","evidence":"verified"}]}\n~~~'.replaceAll('~',String.fromCharCode(96)));
   assert.throws(() => r.cli('record','review','--reviewer','local-sky','--report',report), /只读派单/);
+  const config=JSON.parse(fs.readFileSync(files.config,'utf8'));
+  config.executors.legacy={kind:'custom-cmd',executable:process.execPath,model:'default'};
+  fs.writeFileSync(files.config,JSON.stringify(config));
+  assert.throws(() => r.cli('record','review','--reviewer','legacy','--report',report), /只读派单/);
   const run = r.cli('dispatch','--stage','review','--host','cursor');
   assert.equal(run.result.read_only,true);
   assert.equal(run.transition.outcome,'review_passed');
+});
+
+test('registered hosts are recognized during selection and dispatch, even outside the built-in catalog', t => {
+  const r=rig(t,'review');
+  r.cli(...r.registration);
+  const host=path.join(r.home,'host.cmd');
+  fs.writeFileSync(host,'',{mode:0o755});
+  r.cli('agents','add','my-host',host);
+  // Simulate a shell without any ambient assistant or parent process hints.
+  for (const key of ['CODEX_THREAD_ID','CLAUDE_CODE_SESSION_ID','CLAUDECODE','DSH_SESSION_ID','DSH_SHELL','GROK_SESSION_ID'])
+    delete r.env[key];
+  r.env.PATH=path.dirname(process.execPath);
+  const files=workspace(r,false);
+  const config=JSON.parse(fs.readFileSync(files.config,'utf8'));
+  config.executors.legacy={kind:'custom-cmd',executable:process.execPath,model:'default'};
+  config.routing.tier1='legacy';
+  fs.writeFileSync(files.config,JSON.stringify(config));
+  assert.throws(()=>r.cli('use','--reviewer','sky','--host','my-host'),/同一工具/);
+  config.routing.tier1='self';
+  fs.writeFileSync(files.config,JSON.stringify(config));
+  assert.equal(r.cli('use','--reviewer','sky','--host','my-host').dispatched,false);
+  r.cli('record','implement','--passed');
+  r.cli('record','verify','--passed','--allow-self-report');
+  assert.equal(r.cli('dispatch','--dry-run','--stage','review','--host','my-host').dry_run.read_only,true);
+  assert.doesNotMatch(r.calls(),/session\/prompt/);
 });
 
 test('ACP permission and transport errors stop Loop without spending a repair',t=>{

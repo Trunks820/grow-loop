@@ -55,6 +55,7 @@ import { programIdentity } from '../src/registry.mjs';
 import { agentCommand } from '../src/agents.mjs';
 import { agentInfo } from '../src/run-agent.mjs';
 import { identifyHost } from '../src/host.mjs';
+import { discoverInstalled } from '../src/discovery.mjs';
 import { probeAllInstances, probeDispatchVersion, probeLocalReview } from '../src/probe.mjs';
 import { buildTaskPrompt, completionSections, isScopeDirectory, parseCompletionNote, parseImplementBlockedReason, parseOutOfScopeItems, TASK_BRIEF_FORMAT, taskBriefWarnings } from '../src/task-builder.mjs';
 import { addProjectCard, describeCard, disableCard, legacyLessonNotice, loadCards, relatedProjectCards, selectCards, shareCard, textBlock } from '../src/lesson-cards.mjs';
@@ -138,7 +139,7 @@ Usage:
   grow-loop lesson share --id <ID> --human "<人的原话>"
   grow-loop lesson list
   grow-loop next      [--repo <dir>] [--state-dir <dir>]
-  grow-loop dispatch  [--repo <dir>] [--state-dir <dir>] [--stage implement|review] [--dry-run] [--resume [<session-id>] | --fresh] [--task-file <path>]
+  grow-loop dispatch  [--repo <dir>] [--state-dir <dir>] [--stage implement|review] [--host <tool>] [--dry-run] [--resume [<session-id>] | --fresh] [--task-file <path>]
   grow-loop verify    [--repo <dir>] [--state-dir <dir>] [--pack <id>] [--timeout <sec>] [--mark-env "<reason>" | --record-baseline]
   grow-loop record    <implement|verify|review|commit|external> [flags]
   grow-loop record implement (--passed [--note-file <final.md>] | --blocked "<reason>") [--executor-tool <tool>] [--executor-model <model>] [--executor-effort <effort>]
@@ -326,11 +327,13 @@ function cmdIdeas(flags) {
 }
 
 async function checkIndependent(info, flags, root) {
-  const { host } = await identifyHost({});
-  const tool = host.tool || (flags.host && (await identifyHost({ host: flags.host })).host.tool);
+  const discovered = discoverInstalled();
+  const { host } = await identifyHost({ discovered });
+  const tool = host.tool || (typeof flags.host === 'string' && (await identifyHost({ host: flags.host, discovered })).host.tool);
   if (!tool) throw Error('请确认当前助手，用 --host 指定后再选审查员。');
   const key = programIdentity(info.exe);
-  if (tool === info.tool || key && key === programIdentity(agentInfo(tool, root)?.exe))
+  const hostFile = agentInfo(tool, root)?.exe ?? discovered.find(d => d.tool === tool)?.file;
+  if (tool === info.tool || key && key === programIdentity(hostFile))
     throw Error('请排除当前助手，选择其他工具审查。');
 }
 
@@ -358,8 +361,16 @@ async function cmdUse(flags) {
     config.routing[role] = name;
     selected[role] = tool;
   }
-  if (config.routing.reviewer !== 'self' && [config.routing.tier1, config.routing.tier2].includes(config.routing.reviewer))
-    throw Error('同一工具不能既开发又审查，请另选审查员。');
+  const { tier1, tier2, reviewer } = config.routing;
+  const identity = name => {
+    const cfg = config.executors[name];
+    return cfg && programIdentity(getAdapter(cfg.kind).resolveCommand?.(cfg, state.repo_dir)?.cmd);
+  };
+  if (reviewer && reviewer !== 'self') {
+    const key = identity(reviewer);
+    if ([tier1, tier2].some(name => name === reviewer || key && key === identity(name)))
+      throw Error('同一工具不能既开发又审查，请另选审查员。');
+  }
   writeJsonAtomic(paths.configPath, config);
   outJson({ selected, dispatched: false });
 }
@@ -1003,7 +1014,10 @@ async function cmdDispatch(flags) {
         const pendingGate = checkPackGit(ctx, current, getPackDef(ctx.manifest, packId), false);
         if (pendingGate.action === 'PAUSE_FOR_HUMAN') {
           transition = pendingGate;
-        } else if (resumeSessionId && !startedSessionId && !result.session_id && (result.infra_error === 'ACP_RESUME' || (!result.infra_error && !result.final_md &&
+        } else if (result.status === 'interrupted') {
+          saveState(ctx.stateDir, ctx.state);
+          warnings.push('派单已取消，未自动重派。重新派发前请先核对工作区改动。');
+        } else if (resumeSessionId && !startedSessionId && !result.session_id && (['ACP_RESUME', 'INFRA_RESUME'].includes(result.infra_error) || (!result.infra_error && !result.final_md &&
             result.status === 'failed' && /(?:no (?:conversation|session|thread) found|unknown session|(?:session|thread|conversation)[^\r\n]{0,160}(?:not found|does not exist|expired))/i
               .test(readLogTail(path.join(runDir, 'stderr.log')))))) {
           // Never replay a potentially billable call here. Leave the same stage pending for a fresh dispatch.
@@ -1017,7 +1031,7 @@ async function cmdDispatch(flags) {
           transition = recordInfraFailure(ctx, current, {
             instance: instanceId, infraError: result.infra_error, summary: result.summary, stage
           });
-        } else if (stage === 'implement' && result.status !== 'interrupted') {
+        } else if (stage === 'implement') {
           const markdown = readFinalReply(result.final_md);
           const infraError = implementInfraError(result, markdown, runDir);
           // A tool-reported error with a completion note is judged like any other run, by its exit code.

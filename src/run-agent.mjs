@@ -109,7 +109,7 @@ export function singleArgs(tool, model, cwd, role = 'gap') {
 }
 
 // Never send an authorization probe, version text or raw CLI output to the browser.
-export async function probeAgent(options) {
+async function resolveAgent(options) {
   const { tool, cwd, signal, role } = options;
   const info = checked(options);
   const driver = textDrivers.get(tool);
@@ -142,6 +142,45 @@ export async function probeAgent(options) {
   return { info, env, route, flags, driver: (native || workspace) ? driver : null, version: number[0] };
 }
 
+// Only fixed categories cross the UI boundary. Never echo server errors or stderr.
+function agentFailure(tool, cause) {
+  const code = cause.code;
+  if (code === 'ACP_AUTH') return classify(tool, 'not logged in');
+  if (code === 'ACP_QUOTA') return classify(tool, 'quota');
+  if (code === 'ACP_TIMEOUT') return classify(tool, '', true);
+  if (code === 'ACP_CANCELLED' || code === 'ACP_RESUME') return cause;
+  if (code === 'ACP_READ_ONLY' || code === 'ACP_PERMISSION')
+    return error('所选工具缺少所需的权限隔离，已停止。', 'cli_permission', true);
+  const messages = {
+    ACP_CONFIG: '无法确认所选模型或推理强度，请检查工具设置。',
+    ACP_START: '工具启动失败，请检查安装位置和执行权限。',
+    ACP_EXIT: '工具提前退出，未收到完整答复。',
+    ACP_INCOMPLETE: '工具未正常结束本轮，未收到完整答复。',
+    ACP_PROTOCOL: '工具返回了无法识别的消息，请核对版本。',
+    ACP_LIMIT: '本次请求或回复过长。',
+    ACP_VERSION: '当前工具版本不兼容。',
+    ACP_UNSUPPORTED: '当前工具缺少所需接口。',
+    ACP_RPC: '工具拒绝了请求，请核对模型、登录和工具版本。'
+  };
+  if (!Object.hasOwn(messages, code)) return error('工具调用失败，未重试。');
+  return Object.assign(error(messages[code] + '未重试。'), { agentCode: code });
+}
+
+// Explicit setup only. Negotiate the selected model and read-only mode without
+// sending a prompt. Live calls negotiate once, in their actual session.
+export async function probeAgent(options) {
+  const result = await resolveAgent(options);
+  if (result.route && ['gap','digest'].includes(options.role)) {
+    checked(options);
+    try {
+      await runAcp(result.route, { cwd: options.cwd, env: result.env, signal: options.signal,
+        readOnly: true, noTools: true, model: options.model, timeoutMs: 20000 });
+    } catch (cause) { throw agentFailure(options.tool, cause); }
+    checked(options);
+  }
+  return result;
+}
+
 function workspaceSpec({ tool, role, model, resumeSessionId, runDir }, flags) {
   const review = role === 'review';
   const modelArgs = model && model !== 'default' ? ['--model', model] : [];
@@ -172,6 +211,8 @@ function workspaceSpec({ tool, role, model, resumeSessionId, runDir }, flags) {
 function workspaceResult(tool, lines) {
   const events = lines();
   const last = events.at(-1);
+  if (events.some(e => e.event === 'error' || e.type === 'error' || e.is_error || e.result?.denied_actions?.length))
+    throw error('工具报告了错误或权限申请被拒，未采纳本次结果。');
   let text;
   if (tool === 'grok' && last?.type === 'result' && !last.is_error && last.subtype === 'success') text = last.result;
   if (tool === 'agy' && last?.event === 'result' && last.result?.status === 'SUCCESS') text = last.result.response;
@@ -186,7 +227,7 @@ export async function runAgent(options) {
   if (!['gap','digest','review','implement'].includes(role) || !prompt?.trim() ||
       model && !/^[\w][\w.:/+-]{0,95}$/.test(model)) throw error('请核对任务、角色和模型。');
   const workspace = role === 'implement' || role === 'review';
-  const { info, driver, env, route, flags, version } = await probeAgent(options);
+  const { info, driver, env, route, flags, version } = await resolveAgent(options);
   const args = workspace ? workspaceSpec(options, flags || '') : null;
   let sent = false;
   function submit() {
@@ -209,14 +250,7 @@ export async function runAgent(options) {
     } catch (e) {
       if (sent || !args || resumeSessionId || options.effort ||
           !['ACP_START','ACP_VERSION','ACP_UNSUPPORTED','ACP_PROTOCOL','ACP_EXIT'].includes(e.code)) {
-        if (e.code === 'ACP_AUTH') throw classify(tool, 'not logged in');
-        if (e.code === 'ACP_QUOTA') throw classify(tool, 'quota');
-        if (e.code === 'ACP_TIMEOUT') throw classify(tool, '', true);
-        if (e.code === 'ACP_CANCELLED') throw e;
-        if (e.code === 'ACP_RESUME') throw e;
-        if (e.code === 'ACP_READ_ONLY' || e.code === 'ACP_PERMISSION')
-          throw error(info.label + ' 缺少所需的权限隔离，已停止。', 'cli_permission', true);
-        throw error(info.label + ' 无法按指定模型和权限完成本次任务，未重试。');
+        throw agentFailure(tool, e);
       }
     }
   }
@@ -229,14 +263,27 @@ export async function runAgent(options) {
     cwd, env, signal, timeoutMs, exactExecutable: true, stdinText, maxOutputChars: workspace ? 4 * 1024 * 1024 : 256 * 1024
   });
   signal?.throwIfAborted();
+  if (!result.ok && !result.timedOut && resumeSessionId &&
+      /(?:no (?:conversation|session|thread) found|unknown session|(?:session|thread|conversation)[^\r\n]{0,160}(?:not found|does not exist|expired))/i.test(result.stderr))
+    throw error('原会话已失效，请核对改动后用 --fresh。', 'cli_resume');
   if (!result.ok) throw classify(tool, result.stderr + '\n' + result.stdout, result.timedOut);
-  const lines = () => result.stdout.trim().split(/\r?\n/).map(line => JSON.parse(line));
+  const lines = () => result.stdout.trim().split(/\r?\n/).flatMap(raw => {
+    const line = raw.trim();
+    // Permit only benign version notices. Unknown text or broken events may hide an error or tool call.
+    if (!line || /^(?:new )?(?:update|version) available(?:!|: ?v?[\d.]+(?: (?:->|→) v?[\d.]+)?)?$/i.test(line)) return [];
+    const event = JSON.parse(line);
+    if (!event || typeof event !== 'object' || Array.isArray(event)) throw Error();
+    return [event];
+  });
   let output;
   try {
     output = workspace ? workspaceResult(tool, lines) : { text: driver.decode({
       get events() { return lines(); }, get json() { return JSON.parse(result.stdout); }
     }) };
-  } catch { /* Malformed answers and raw diagnostics must never become a review. */ }
+  } catch (cause) {
+    if (cause.reviewMessage) throw cause;
+    // Malformed answers and raw diagnostics must never become a review.
+  }
   if (typeof output?.text !== 'string' || !output.text.trim()) throw classify(tool, result.stderr + '\n' + result.stdout);
   return { ...output, version, transport: 'native' };
 }

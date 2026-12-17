@@ -3,8 +3,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { runAcp } from './acp.mjs';
-import { textAgents } from './run-agent.mjs';
-import { describeRegistration, saveRegistration, readRegistration, registrations, forgetRegistration } from './registry.mjs';
+import { agentInfo, textAgents } from './run-agent.mjs';
+import { discoverInstalled } from './discovery.mjs';
+import { identifyHost } from './host.mjs';
+import { programIdentity, describeRegistration, saveRegistration, readRegistration, registrations, forgetRegistration } from './registry.mjs';
 
 function summary({ id, unavailable, acp, review }) {
   return unavailable ? { id, unavailable } : { id, acp, review };
@@ -13,7 +15,15 @@ function summary({ id, unavailable, acp, review }) {
 export async function agentCommand(argv) {
   const [action = 'list', id, executable, ...rest] = argv;
   if (action === 'available') {
-    const found = textAgents().map(({ tool, label }) => ({ tool, label }));
+    const discovered = discoverInstalled();
+    const { host } = await identifyHost({ discovered });
+    const tools = textAgents();
+    const hostKey = programIdentity(agentInfo(host.tool)?.exe ??
+      discovered.find(d => d.tool === host.tool)?.file);
+    const found = tools.map(({ tool, label, exe }) => ({
+      tool, label, check_on_use: true,
+      ...(tool === host.tool || hostKey && programIdentity(exe) === hostKey ? { current_host: true, implementation_only: true } : {})
+    }));
     for (const item of registrations()) {
       if (item.acp && !item.review && !found.some(row => row.tool === item.id))
         found.push({ tool: item.id, label: item.id, implementation_only: true });

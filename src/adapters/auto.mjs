@@ -17,7 +17,7 @@ function resolveCommand(cfg, cwd) {
 const failures = {
   cli_auth: 'INFRA_AUTH', cli_quota: 'INFRA_QUOTA', cli_timeout: 'INFRA_TIMEOUT',
   cli_permission: 'INFRA_PERMISSION', cli_changed: 'INFRA_CHANGED', cli_version: 'INFRA_VERSION',
-  ACP_RESUME: 'ACP_RESUME', ACP_CANCELLED: 'ACP_CANCELLED'
+  ACP_RESUME: 'ACP_RESUME', cli_resume: 'INFRA_RESUME'
 };
 
 export const autoAdapter = {
@@ -50,11 +50,17 @@ export const autoAdapter = {
         summary: route.error ?? '工具已变更或没有只读授权。' });
     const previous = /^(acp|native):(.+)$/.exec(resumeSessionId || '');
     if (resumeSessionId && !previous) throw Error('无法核对上次的工具会话。');
+    const controller = new AbortController();
+    const cancel = () => controller.abort();
+    if (signal?.aborted) cancel();
+    signal?.addEventListener('abort', cancel, { once: true });
+    process.once('SIGINT', cancel);
+    process.once('SIGTERM', cancel);
     try {
       const answer = await runAgent({
         tool: cfg.agent, role: readOnly ? 'review' : 'implement', fingerprint: route.stamp,
         root: repoDir, cwd: repoDir, runDir, model: cfg.model, effort: cfg.reasoning_effort,
-        prompt: fs.readFileSync(taskFilePath, 'utf8'), signal, env,
+        prompt: fs.readFileSync(taskFilePath, 'utf8'), signal: controller.signal, env,
         timeoutMs: (timeoutSec || cfg.timeout_sec || 3600) * 1000,
         transport: previous?.[1], resumeSessionId: previous?.[2],
         onSessionStarted(id) { session = 'acp:' + id; onSessionStarted?.(session); }
@@ -64,8 +70,14 @@ export const autoAdapter = {
       return receipt({ status: 'completed', exit_code: 0, executor_version: answer.version,
         final_md: writeFinalMarkdown(runDir, answer.text, redactor), infra_error: null, transport: answer.transport });
     } catch (e) {
-      return receipt({ status: 'infra_error', exit_code: -1, infra_error: failures[e.code] ?? 'INFRA_AGENT',
-        summary: e.reviewMessage ?? '工具没有返回完整结果，未自动重派。' });
+      if (controller.signal.aborted || e.code === 'ACP_CANCELLED')
+        return receipt({ status: 'interrupted', exit_code: -1, infra_error: null, summary: '派单已取消，未自动重派。' });
+      return receipt({ status: 'infra_error', exit_code: -1, infra_error: failures[e.code] ?? e.agentCode ?? 'INFRA_AGENT',
+        summary: e.reviewMessage ?? (e.code === 'ACP_RESUME' ? '会话无法恢复，请核对改动后用 --fresh。' : '工具没有返回完整结果，未自动重派。') });
+    } finally {
+      signal?.removeEventListener('abort', cancel);
+      process.removeListener('SIGINT', cancel);
+      process.removeListener('SIGTERM', cancel);
     }
   }
 };

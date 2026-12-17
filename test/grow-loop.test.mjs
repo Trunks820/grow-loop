@@ -2058,6 +2058,13 @@ test('custom-cmd dispatch renders the model, captures full-log session IDs, and 
     writeJsonAtomic(ctx.paths.configPath, ctx.config);
     cli('next');
 
+    const alias = runCliFailure(['dispatch', '--dry-run', '--stage', 'review', '--instance', 'review-cmd'], repoDir);
+    assert.match(alias.stderr, /该程序参与过本包开发/);
+    // Parameter rendering is only reachable for a separate reviewer.
+    const independent = path.join(repoDir, 'reviewer.cmd');
+    fs.writeFileSync(independent, '', { mode: 0o755 });
+    ctx.config.executors['review-cmd'].executable = independent;
+    writeJsonAtomic(ctx.paths.configPath, ctx.config);
     const review = cli('dispatch', '--dry-run', '--stage', 'review', '--instance', 'review-cmd', '--resume', 'review-session');
     assert.deepEqual(review.dry_run.args.slice(3), ['--review-model=fixture-model', '--resume', 'review-session', '--resume-model=fixture-model']);
     const preview = cli('dispatch', '--dry-run');
@@ -4849,6 +4856,10 @@ test('self dispatch records implementation time, refuses a self review, and comm
       'fs.writeFileSync("other.txt", "fixture outside scope");'
     ].join('\n'));
     cfg.executors.external = { kind: 'codex', executable: process.execPath, prefix_args: [mock] };
+    // This package uses Node to implement. The external report must come from a different program.
+    const separate = path.join(root, 'external-review.cmd');
+    fs.writeFileSync(separate, '', {mode:0o755});
+    cfg.executors.reviewer = { kind: 'custom-cmd', executable: separate, model: 'review-model' };
     writeJsonAtomic(paths.configPath, cfg);
     cli('next');
     const { transition } = cli('dispatch', '--instance', 'external', '--task-file', providedTask);
