@@ -6,6 +6,7 @@ import { getAdapter, LOCAL_TOOLS } from './adapters/index.mjs';
 import { defaultRedactor } from './redact.mjs';
 import { localReviewDecision } from './reviewer.mjs';
 import { identifyHost } from './host.mjs';
+import { discoverInstalled } from './discovery.mjs';
 
 function toolName(name) {
   const id = name?.toLowerCase().replace(/\.(exe|com|cmd|bat)$/, '');
@@ -87,7 +88,8 @@ export async function probeLocalReview(options = {}) {
     throw new Error('选择或复核时请同时指定 --request 和 --reviewer。');
   }
 
-  const { host, session } = await identifyHost(options);
+  const discovered = discoverInstalled().filter(d => defaultRedactor.redactString(d.tool) === d.tool);
+  const { host, session } = await identifyHost({ ...options, discovered });
   const selected = toolName(reviewer) ?? reviewer;
   const cwd = process.cwd();
   // Resolve exactly as dispatch would. A relative or project-local command shadowing
@@ -106,6 +108,10 @@ export async function probeLocalReview(options = {}) {
     const file = desktopInstall(desktop);
     return { tool, kind, file, discovery: file ? 'desktop' : null };
   });
+  for (const { tool, file, detection } of discovered) {
+    const identity = localFile(file);
+    if (identity) resolved.push({ tool, kind: null, file: identity, discovery: detection });
+  }
   const hostFile = resolved.find(({ tool }) => tool === host.tool)?.file;
   const seen = new Set();
   const tools = resolved.map(({ tool, kind, command, file, discovery }) => {

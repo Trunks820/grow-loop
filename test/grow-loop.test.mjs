@@ -6809,11 +6809,51 @@ test('one session signal names the host; none or several fall back to the proces
   delete process.env.DSH_SESSION_ID;
   const report = await probeLocalReview({ loadProcessTable: table('Cursor.exe') });
   assert.equal(report.host.tool, 'cursor');
-  assert.ok(report.tools.every(entry => entry.detection_only === 'desktop'
+  assert.ok(report.tools.every(entry => entry.detection_only
     ? entry.found && entry.cli_status === 'unchecked' && !report.candidates.includes(entry.tool)
     : entry.excluded === 'not_found'));
   assert.equal((await host({ host: 'kimi-cli' })).tool, 'kimi');
   assert.equal((await host({ loadProcessTable: table('ZCode.exe') })).tool, 'zcode');
+
+  // Local metadata can advertise an unknown tool, never grant it reviewer credentials.
+  const home = makeTempDir('grow-inventory-');
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const bin = path.join(home, 'bin');
+  fs.mkdirSync(bin);
+  const win = process.platform === 'win32';
+  const exe = name => path.join(bin, name + (win ? '.cmd' : ''));
+  for (const name of ['novel-acp', 'arbitrary', 'fresh', 'helper']) {
+    fs.writeFileSync(exe(name), '', { mode: 0o755 });
+  }
+  const manifest = path.join(win ? bin : path.join(home, 'lib'), 'node_modules', '@sample', 'fresh');
+  fs.mkdirSync(manifest, { recursive: true });
+  fs.writeFileSync(path.join(manifest, 'entry.js'), '');
+  writeJsonAtomic(path.join(manifest, 'package.json'), {
+    name: '@sample/fresh', description: 'A coding agent CLI', bin: { fresh: 'entry.js' }
+  });
+  const client = path.join(home, '.jetbrains', 'acp.json');
+  writeJsonAtomic(client, { agent_servers: {
+    custom: { command: exe('arbitrary'), args: ['never-print-arguments'], env: { DATA: 'never-print-vars' } },
+    gone: { command: 'missing-acp' }, duplicate: { command: exe('novel-acp') }
+  } });
+  const env = { ...process.env, HOME: home, USERPROFILE: home, APPDATA: home, XDG_CONFIG_HOME: home, PATH: bin };
+  const scan = (...args) => JSON.parse(execFileSync(process.execPath, [CLI_PATH, 'probe', '--local', ...args], {
+    encoding: 'utf8', env
+  }));
+  const detected = scan('--host', 'cursor');
+  assert.equal(detected.tools.find(t => t.tool === 'arbitrary').detection_only, 'acp');
+  assert.equal(detected.tools.find(t => t.tool === 'fresh').detection_only, 'package');
+  assert.equal(detected.tools.filter(t => t.tool === 'novel-acp').length, 1);
+  assert.equal(detected.tools.some(t => ['helper', 'missing-acp'].includes(t.tool)), false);
+  assert.equal(detected.candidates.length, 0);
+  assert.ok(detected.tools.filter(t => t.adapter === null).every(t => t.cli_status === 'unchecked'));
+  assert.doesNotMatch(JSON.stringify(detected), /never-print|grow-inventory/);
+  assert.equal(scan('--host', 'fresh').tools.find(t => t.tool === 'fresh').excluded, 'current_host');
+  assert.equal(scan('--host', 'cursor', '--reviewer', 'fresh', '--request', 'check').reason, 'detection_only');
+  fs.renameSync(client, client + '.disabled');
+  assert.equal(scan('--host', 'cursor').tools.find(t => t.tool === 'novel-acp').detection_only, 'name');
+  fs.renameSync(exe('fresh'), exe('renamed'));
+  assert.equal(scan('--host', 'cursor').tools.some(t => t.tool === 'fresh'), false);
 });
 
 test('a reviewer registered with model "default" runs without --model and names no model to compare', () => {

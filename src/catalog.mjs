@@ -14,6 +14,14 @@ export const agents = [
   { tool: 'cursor', label: 'Cursor', aliases: ['cursor-agent'] }
 ];
 
+// Metadata from an unknown program can be shown but can never enable an adapter.
+export const discoveryKinds = ['acp', 'package', 'desktop', 'name'];
+export function isDiscoveryId(tool) {
+  return typeof tool === 'string' && /^[a-z][a-z0-9._+-]{1,55}$/.test(tool) &&
+    !['self', 'constructor', 'prototype'].includes(tool) &&
+    !/^(?:sk-|gh[pousr]_|github_pat_|eyj)|[a-z0-9]{28,}/i.test(tool);
+}
+
 export const LOCAL_TOOLS = agents.filter(agent => agent.kind).sort((a, b) => a.tool.localeCompare(b.tool));
 export const toolNames = Object.fromEntries(agents.map(({ tool, label }) => [tool, label]));
 export const canCheckGaps = tool => agents.some(agent => agent.tool === tool && agent.gapCheck);
