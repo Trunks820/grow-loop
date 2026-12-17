@@ -21,7 +21,7 @@ const briefFields = {
 const emptyReport = /^(?:无|没有|暂无)[。.!！]?$/;
 export const completionSections = { reason: '原因', solution: '怎么解决的', verification: '怎么验证的' };
 // Bump when the brief format changes, so a brief prepared by an older version is rebuilt.
-export const TASK_BRIEF_FORMAT = 6;
+export const TASK_BRIEF_FORMAT = 7;
 
 function textItems(value) {
   return Array.isArray(value) ? value.filter((item) => typeof item === 'string' && item.trim()) : [];
@@ -263,6 +263,9 @@ function addCompletionCheck(lines, pack) {
     lines.push(`- 结果：${verify.passed ? '通过' : '没通过'}（${verify.source === 'cli' ? 'loop 实跑' : '自报'}）`);
     lines.push(`- 命令：${verify.command ? `\`${verify.command}\`` : '无记录'}`);
     lines.push(`- 摘要：${verify.summary || '无记录'}`);
+    if (verify.source === 'cli' && verify.run_dir) {
+      lines.push(`- 本轮验证记录（含各条命令的日志位置）：\`${path.join(verify.run_dir, 'verify-result.json').replace(/\\/g, '/')}\``);
+    }
   } else {
     lines.push('没有记录。');
   }
@@ -373,6 +376,7 @@ export function buildTaskPrompt(ctx, { pack, packDef, stage, runDir, instance })
     lines.push('');
     lines.push('## Hard Constraints');
     lines.push('- **READ-ONLY MODE**: Do NOT edit any source files, do NOT commit/push/deploy, do NOT run destructive commands.');
+    lines.push('- 以本次任务书、当前改动和本轮证据为准。续用会话时重新核对差异，不沿用旧结论。优先查阅可复核的日志，证据不足时独立复验或报没证据。');
     lines.push(blocking
       ? `- **Blocking Severities**: ${blocking} findings block package closure.`
       : '- **Blocking Severities**: None configured.');
@@ -456,6 +460,7 @@ export function buildTaskPrompt(ctx, { pack, packDef, stage, runDir, instance })
     }
     lines.push('## Hard Constraints');
     lines.push('- Work strictly within the authorized repository and package scope below.');
+    lines.push('- 续用会话时先核对本次范围、决定和当前文件，再处理未解决的问题。旧会话中的授权和验证结果不能沿用。');
     lines.push('- Do NOT `git commit`, `git push`, merge branches, deploy, send external messages, or modify global user CLI configs.');
     lines.push('- Do NOT echo credentials, tokens, passwords, or internal addresses.');
     lines.push('- 做不到就按下面的格式写「没做完」停下。不许删测试、放宽或注释掉断言、跳过测试，也不许用假数据或桩代码冒充完成。');
@@ -547,6 +552,7 @@ export function buildTaskPrompt(ctx, { pack, packDef, stage, runDir, instance })
     const verificationPlan = getVerificationPlan(config, packDef);
     if (verificationPlan.length) {
       lines.push('## Verification Commands');
+      lines.push('交回后由 Loop 实跑以下命令。开发时只做定位和验收需要的检查，不重复整套构建。必须交付的证据仍逐条列出，未执行的明确写明。');
       for (const { command, source } of verificationPlan) {
         lines.push(`- \`${command}\` (${source})`);
       }
@@ -562,7 +568,7 @@ export function buildTaskPrompt(ctx, { pack, packDef, stage, runDir, instance })
       lines.push(recorded
         ? `- 本来就失败的有 ${recorded.failures.length} 条，名单在 ${list}。`
         : `- 名单文件 ${list} 尚未记录，请总控先运行 \`grow-loop verify --record-baseline\`。`);
-      lines.push('- 只有名单外的新失败算本包的。交回前请跑一次全量命令。', '');
+      lines.push('- 只有名单外的新失败算本包的。全量命令由 Loop 交回后统一执行，开发时无需重复跑。', '');
     }
 
     lines.push('## 最终回复的报告方式');

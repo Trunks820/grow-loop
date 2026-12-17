@@ -1,3 +1,4 @@
+// Generated from packages/agent-core/adapters/custom-cmd.mjs in Trunks820/grow. Run npm run sync.
 import fs from 'node:fs';
 import path from 'node:path';
 import {
@@ -122,7 +123,7 @@ export const customCmdAdapter = {
     );
   },
 
-  async run({ instanceId, cfg, repoDir, runDir, taskFilePath, stage, readOnly, resumeSessionId, timeoutSec, redactor,
+  async run({ instanceId, cfg, repoDir, runDir, taskFilePath, stage, readOnly, resumeSessionId, timeoutSec, redactor, env,
     signal, resolvedCommand, executorVersion = null }) {
     const command = resolvedCommand ?? resolveCustomCommand(cfg || {}, repoDir);
     const details = { instance_id: instanceId, kind: 'custom-cmd', stage, read_only: Boolean(readOnly) };
@@ -131,6 +132,7 @@ export const customCmdAdapter = {
     const args = this.buildArgs(cfg || {}, { repoDir, runDir, taskFilePath, readOnly, resumeSessionId });
     const stdinText = cfg?.pass_stdin !== false ? fs.readFileSync(taskFilePath, 'utf8') : undefined;
     const proc = await runAdapterProcess({
+      env,
       command: command.cmd,
       exactExecutable: true,
       args,

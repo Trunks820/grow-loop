@@ -1,3 +1,4 @@
+// Generated from packages/agent-core/adapters/claude.mjs in Trunks820/grow. Run npm run sync.
 import fs from 'node:fs';
 import {
   classifyInfraError,
@@ -144,6 +145,7 @@ export const claudeAdapter = {
       args.push('--permission-mode', cfg.permission_mode);
     }
     args.push(...modelArgs(cfg.model));
+    if (cfg.reasoning_effort_by_stage && cfg.reasoning_effort) args.push('--effort', cfg.reasoning_effort);
     if (resumeSessionId) args.push('--resume', resumeSessionId);
     if (Array.isArray(cfg.extra_args)) args.push(...cfg.extra_args);
     return { cmd, args };
@@ -168,7 +170,7 @@ export const claudeAdapter = {
     );
   },
 
-  async run({ instanceId, cfg, repoDir, runDir, taskFilePath, stage, readOnly, resumeSessionId, timeoutSec, redactor,
+  async run({ instanceId, cfg, repoDir, runDir, taskFilePath, stage, readOnly, resumeSessionId, timeoutSec, redactor, env,
     onSessionStarted, signal, resolvedCommand, executorVersion = null }) {
     const command = resolvedCommand ?? resolveClaudeCommand(cfg || {}, repoDir);
     const details = { instance_id: instanceId, kind: 'claude', stage, read_only: Boolean(readOnly) };
@@ -177,6 +179,7 @@ export const claudeAdapter = {
     const stdinText = fs.readFileSync(taskFilePath, 'utf8');
     let startedSessionId = null;
     const proc = await runAdapterProcess({
+      env,
       command: cmd,
       exactExecutable: true,
       args,

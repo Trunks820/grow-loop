@@ -1,3 +1,4 @@
+// Generated from packages/agent-core/adapters/self.mjs in Trunks820/grow. Run npm run sync.
 import path from 'node:path';
 import { writeDryRunReceipt, writeRunResult } from './base.mjs';
 

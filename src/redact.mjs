@@ -1,3 +1,4 @@
+// Generated from packages/agent-core/redact.mjs in Trunks820/grow. Run npm run sync.
 /**
  * Redaction engine for grow-loop.
  * Enforces Zero-Secret-Echo red line across events.jsonl, result.json,

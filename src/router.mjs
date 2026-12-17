@@ -807,7 +807,7 @@ export function recordImplementOutcome(ctx, payload) {
   if (pack.last_verify) delete pack.last_verify.repair_undo;
   if (pack.last_review) delete pack.last_review.repair_undo;
 
-  if (payload.sessionId && canResume) rememberSession(pack, payload.sessionId, 'implement', runInstance);
+  if (payload.sessionId && canResume) rememberSession(pack, payload.sessionId, 'implement', runInstance, payload.dispatch?.sessionKey);
   const runId = payload.runId || selfRunId || null;
   if (runId) pack.last_run_id = runId;
 
@@ -958,6 +958,7 @@ export function recordVerifyOutcome(ctx, payload) {
     ...(source === 'cli' && {
       flaky: pack.last_verify.flaky,
       run_dirs: pack.last_verify.run_dirs,
+      attempt_seconds: payload.attemptSeconds,
       environment_reason: pack.last_verify.environment_reason
     })
   });
@@ -1184,6 +1185,12 @@ function recordReviewResult(ctx, payload) {
     { prior: priorVerdicts, confirmedBy });
 
   const reviewRunId = payload.runId || selfRunId || null;
+  // Only a report accepted by the review parser can seed the next automatic recheck.
+  if (payload.dispatch?.sessionId && !payload.dispatch.routeChanged) {
+    rememberSession(pack, payload.dispatch.sessionId, 'review', reviewer, payload.dispatch.sessionKey);
+  } else {
+    delete pack.review_session;
+  }
   pack.last_review = {
     round: pack.review_rounds,
     tier,
@@ -1695,6 +1702,7 @@ export function resumeFromGate(ctx, { packId, action, decision, instance }) {
   }
 
   if (retryReview && (act === 'retry' || act === 'switch_instance')) {
+    delete pack.review_session;
     if (act === 'switch_instance') pack.review_instance = instance;
     else if (gateReason === ALLOWED_GATE_REASONS.REVIEWER_INVALID) delete pack.review_instance;
     if (act === 'retry' && gateReason === ALLOWED_GATE_REASONS.REVIEWER_INVALID && getBudgets(config).reviewMode === 'none') {
@@ -1726,6 +1734,7 @@ export function resumeFromGate(ctx, { packId, action, decision, instance }) {
 
   if (act === 'continue' || act === 'repair' || act === 'retry') {
     pack.gate = null;
+    if (act === 'retry') invalidateSession(pack);
     if (act === 'continue') {
       const previousScope = new Set([...(prevGate.scope_files ?? []), ...(prevGate.co_change_files ?? [])]);
       const currentScope = new Set([packDef?.scope_files, packDef?.co_change_files]

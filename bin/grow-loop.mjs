@@ -30,7 +30,9 @@ import {
   buildNextDirective,
   getBudgets,
   getPackDef,
+  getRepairRounds,
   getTierReviews,
+  isClosureReview,
   pauseForReviewer,
   priorReviewItems,
   recordCommitOutcome,
@@ -55,7 +57,8 @@ import { addProjectCard, describeCard, disableCard, legacyLessonNotice, loadCard
 import { generateEvidencePack } from '../src/evidence.mjs';
 import { buildProgressReport } from '../src/report.mjs';
 import { buildRedactor } from '../src/redact.mjs';
-import { getVerificationCommands, recordVerificationBaseline, runVerification } from '../src/verify.mjs';
+import { buildEnvironment, getVerificationCommands, recordVerificationBaseline, runVerification } from '../src/verify.mjs';
+import { executorForPhase, sessionPlan } from '../src/dispatch-policy.mjs';
 import { parseReviewReport } from '../src/review-report.mjs';
 import { reviewedAcceptance } from '../src/acceptance.mjs';
 import { ALLOWED_GATE_REASONS } from '../src/gate.mjs';
@@ -125,7 +128,7 @@ Usage:
   grow-loop lesson share --id <ID> --human "<人的原话>"
   grow-loop lesson list
   grow-loop next      [--repo <dir>] [--state-dir <dir>]
-  grow-loop dispatch  [--repo <dir>] [--state-dir <dir>] [--stage implement|review] [--dry-run] [--resume [<session-id>]] [--task-file <path>]
+  grow-loop dispatch  [--repo <dir>] [--state-dir <dir>] [--stage implement|review] [--dry-run] [--resume [<session-id>] | --fresh] [--task-file <path>]
   grow-loop verify    [--repo <dir>] [--state-dir <dir>] [--pack <id>] [--timeout <sec>] [--mark-env "<reason>" | --record-baseline]
   grow-loop record    <implement|verify|review|commit|external> [flags]
   grow-loop record implement (--passed [--note-file <final.md>] | --blocked "<reason>") [--executor-tool <tool>] [--executor-model <model>] [--executor-effort <effort>]
@@ -749,18 +752,6 @@ function prepareDispatch(ctx, pack, packDef, stage, instanceId, suppliedTask) {
   };
 }
 
-function savedSession(pack, stage, instanceId) {
-  const run = pack.inflight_run;
-  if (run?.stage === stage && run.instance === instanceId && !run.route_changed &&
-      run.active_instance === pack.active_instance && run.session_id) return run.session_id;
-  if (!pack.last_session_id || instanceId !== pack.active_instance) return null;
-  const route = pack.last_session_route;
-  if (route?.id === pack.last_session_id) {
-    return route.stage === stage && route.instance === instanceId ? pack.last_session_id : null;
-  }
-  return stage === 'implement' ? pack.last_session_id : null;
-}
-
 function observeExecutor(state, instance, { executable_path: file, executor_version: version }) {
   const seen = state.executors_seen ?? {};
   const previous = Object.hasOwn(seen, instance) ? seen[instance] : null;
@@ -770,6 +761,7 @@ function observeExecutor(state, instance, { executable_path: file, executor_vers
 }
 
 async function cmdDispatch(flags) {
+  const dispatchStarted = performance.now();
   const ctx = loadWorkspace(flags.repo, flags['state-dir']);
   const packId = flags.pack || ctx.state.active_pack_id;
   const pack = ctx.state.packs[packId];
@@ -786,8 +778,11 @@ async function cmdDispatch(flags) {
   const reviewRound = pack.review_rounds + 1;
   const instanceId = flags.instance || (readOnly ? resolveTierInstance(ctx.config, 'reviewer', pack)
     : pack.active_instance || resolveTierInstance(ctx.config, pack.current_tier || 'tier1'));
-  const instanceCfg = ctx.config?.executors?.[instanceId] || { kind: 'self' };
-  const adapter = getAdapter(instanceCfg.kind || 'self');
+  const phase = readOnly ? (isClosureReview(pack, getBudgets(ctx.config)) ? 'recheck' : 'review')
+    : (getRepairRounds(pack) > 0 ? 'repair' : 'implement');
+  const configured = ctx.config?.executors?.[instanceId] || { kind: 'self' };
+  const adapter = getAdapter(configured.kind || 'self');
+  const instanceCfg = executorForPhase({ ...configured, kind: adapter.kind }, phase, packDef.risk);
   const redactor = buildRedactor(ctx.config?.redaction?.extra_patterns || []);
   const gitCheck = checkPackGit(ctx, pack, packDef, readOnly);
   if (gitCheck.action === 'PAUSE_FOR_HUMAN') {
@@ -821,11 +816,10 @@ async function cmdDispatch(flags) {
   if (suppliedTask && !fs.statSync(suppliedTask, { throwIfNoEntry: false })?.isFile()) {
     throw new Error('Specify a readable task file with --task-file <path>.');
   }
-  let resumeSessionId = null;
-  const useSavedSession = flags.resume === true || (flags.resume === undefined && stage === 'implement' && pack.continue_pending);
-  if (useSavedSession) resumeSessionId = savedSession(pack, stage, instanceId);
-  else if (flags.resume !== undefined) resumeSessionId = requireText(flags.resume, 'resume');
-  if (useSavedSession && !resumeSessionId) warnings.push('当前阶段和执行实例没有可续的会话，本次会启动新会话。');
+  const resolvedCommand = adapter.resolveCommand?.(instanceCfg, ctx.state.repo_dir);
+  const { key: sessionKey, id: resumeSessionId } = sessionPlan({
+    state: ctx.state, pack, stage, phase, instance: instanceId, cfg: instanceCfg, command: resolvedCommand, flags, warnings
+  });
   const prepared = prepareDispatch(ctx, pack, packDef, stage, instanceId, suppliedTask);
   const { run_id: runId, run_dir: runDir, task_file: taskFilePath, lessons_used: lessonsUsed } = prepared;
   const adapterInput = {
@@ -853,9 +847,13 @@ async function cmdDispatch(flags) {
   pack.inflight_run = {
     run_id: runId, run_dir: runDir, task_file: taskFilePath, stage, instance: instanceId,
     kind: adapter.kind, tier: pack.current_tier || 'tier1', active_instance: pack.active_instance,
-    started_at: startedAt, session_id: resumeSessionId, pid: process.pid
+    started_at: startedAt, session_id: resumeSessionId, session_key: sessionKey, pid: process.pid
   };
-  const dispatch = { tier: pack.inflight_run.tier, instance: instanceId };
+  const dispatch = { tier: pack.inflight_run.tier, instance: instanceId, sessionKey };
+  if (!readOnly && !resumeSessionId && adapter.kind !== 'self' && pack.active_instance === instanceId) {
+    pack.last_session_id = null;
+    pack.last_session_route = null;
+  }
   pack.prepared_run = null;
   if (stage === 'implement' && pack.last_verify?.repair_undo) delete pack.last_verify.repair_undo;
   if (stage === 'implement' && pack.last_review?.repair_undo) delete pack.last_review.repair_undo;
@@ -864,7 +862,6 @@ async function cmdDispatch(flags) {
   let startedSessionId;
   let transition = null;
   try {
-    const resolvedCommand = adapter.resolveCommand?.(instanceCfg, adapterInput.repoDir);
     const executorVersion = resolvedCommand?.cmd ? await probeDispatchVersion(ctx, resolvedCommand) : null;
     const executable = resolvedCommand && { executable_path: resolvedCommand.cmd, executor_version: executorVersion };
     let change;
@@ -880,7 +877,9 @@ async function cmdDispatch(flags) {
     }
     appendEvent(ctx.stateDir, ctx.config, {
       type: 'dispatch_started', pack_id: pack.id, stage, instance: instanceId, read_only: readOnly,
-      run_id: runId, started_at: startedAt, resumed_session: resumeSessionId || null, lessons_used: lessonsUsed, ...executable
+      run_id: runId, started_at: startedAt, resumed_session: resumeSessionId || null, lessons_used: lessonsUsed, ...executable,
+      phase, tier: dispatch.tier, executor_tool: adapter.kind, executor_effort: instanceCfg.reasoning_effort ?? null,
+      preparation_ms: Math.round(performance.now() - dispatchStarted)
     });
     if (change) {
       appendEvent(ctx.stateDir, ctx.config, {
@@ -892,6 +891,7 @@ async function cmdDispatch(flags) {
     }
     result = await adapter.run({
       ...adapterInput,
+      env: readOnly ? undefined : buildEnvironment(ctx.config.verification),
       resolvedCommand,
       executorVersion,
       startedAt,
@@ -903,8 +903,8 @@ async function cmdDispatch(flags) {
         const run = current?.inflight_run;
         if (run?.run_id !== runId || current.status === 'COMMITTED' || latest.loop_status === 'ABORTED') return;
         run.session_id = sessionId;
-        if (!run.route_changed && current.active_instance === instanceId) {
-          rememberSession(current, sessionId, stage, instanceId);
+        if (!readOnly && !run.route_changed && current.active_instance === instanceId) {
+          rememberSession(current, sessionId, stage, instanceId, sessionKey);
         }
         saveState(ctx.stateDir, latest);
       }
@@ -914,6 +914,10 @@ async function cmdDispatch(flags) {
       warnings.push('custom-cmd 的 session_id_pattern 本次未匹配到会话号。');
     }
     if (result.status !== 'host_action_required') {
+      appendEvent(ctx.stateDir, ctx.config, {
+        type: 'dispatch_finished', run_id: runId, pack_id: pack.id, stage,
+        elapsed_seconds: result.elapsed_seconds ?? null, status: result.status
+      });
       // An operator may have changed the route, scope, or todos while the adapter ran.
       ctx.state = readJsonSafe(ctx.paths.statePath);
       ctx.manifest = readManifest(ctx.paths.manifestSnapshotPath) ?? ctx.manifest;
@@ -926,9 +930,20 @@ async function cmdDispatch(flags) {
           executor_effort: instanceCfg.reasoning_effort ?? null
         };
         dispatch.routeChanged = run.route_changed;
+        dispatch.sessionId = startedSessionId || result.session_id || resumeSessionId;
         const pendingGate = checkPackGit(ctx, current, getPackDef(ctx.manifest, packId), false);
         if (pendingGate.action === 'PAUSE_FOR_HUMAN') {
           transition = pendingGate;
+        } else if (resumeSessionId && !startedSessionId && !result.session_id && !result.infra_error && !result.final_md &&
+            result.status === 'failed' && /(?:no (?:conversation|session|thread) found|unknown session|(?:session|thread|conversation)[^\r\n]{0,160}(?:not found|does not exist|expired))/i
+              .test(readLogTail(path.join(runDir, 'stderr.log')))) {
+          // Never replay a potentially billable call here. Leave the same stage pending for a fresh dispatch.
+          if (readOnly) delete current.review_session;
+          else invalidateSession(current);
+          appendEvent(ctx.stateDir, ctx.config, { type: 'resume_unavailable', pack_id: packId, stage, run_id: runId });
+          saveState(ctx.stateDir, ctx.state);
+          transition = { outcome: 'resume_unavailable', stage, pack_id: packId, retry_flag: '--fresh' };
+          warnings.push('工具未找到之前的会话，未扣修复或审查次数。核对当前文件后用 --fresh 重新派发。');
         } else if (stage === 'implement' && result.status !== 'interrupted') {
           const markdown = readFinalReply(result.final_md);
           const infraError = implementInfraError(result, markdown, runDir);

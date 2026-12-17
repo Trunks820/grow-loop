@@ -50,13 +50,23 @@ function getBaselineConfig(config) {
   return { command, failurePattern };
 }
 
-function verificationEnvironment(verification) {
+// Share only build tools. Test account settings, provider variables and shell overrides stay in verify.
+const buildKeys = new Set(['JAVA_HOME', 'JDK_HOME', 'M2_HOME', 'MAVEN_HOME', 'GRADLE_HOME']);
+export function buildEnvironment(verification) {
+  if (!verification || verification.share_build_env === false) return undefined;
+  const overrides = Object.entries(verification.env ?? {}).filter(([name]) =>
+    buildKeys.has(process.platform === 'win32' ? name.toUpperCase() : name));
+  if (!overrides.length && !verification.path_prepend?.length) return undefined;
+  return verificationEnvironment({ env: Object.fromEntries(overrides), path_prepend: verification.path_prepend }, false);
+}
+
+function verificationEnvironment(verification, forTests = true) {
   const windows = process.platform === 'win32';
   // Use one key per variable on Windows, where Path and PATH name the same variable.
   const env = Object.create(null);
   const keyFor = (key) => windows ? key.toUpperCase() : key;
   for (const [key, value] of Object.entries(process.env)) env[keyFor(key)] = value;
-  if (windows) {
+  if (windows && forTests) {
     env.PYTHONUTF8 = '1';
     env.PYTHONIOENCODING = 'utf-8';
   }
@@ -266,11 +276,13 @@ export async function runVerification(ctx, { packId, timeoutSec, markEnv } = {})
   const packRunsDir = path.join(paths.runsDir, pack.id);
   ensureDir(packRunsDir);
   const runDirs = [];
+  const attemptSeconds = [];
 
   async function attempt(retry) {
     const runDir = fs.mkdtempSync(path.join(packRunsDir, `${stamp}-verify${retry ? '-retry' : ''}-`));
     runDirs.push(runDir);
     const report = await runAttempt(commands, runDir, options, baseline);
+    attemptSeconds.push(report.commands.reduce((sum, cmd) => sum + cmd.elapsed_seconds, 0));
     writeJsonAtomic(path.join(runDir, 'verify-result.json'), { pack_id: pack.id, ...report });
     return report;
   }
@@ -291,6 +303,7 @@ export async function runVerification(ctx, { packId, timeoutSec, markEnv } = {})
     flaky,
     runDir,
     runDirs,
+    attemptSeconds,
     previousVerifyAt: previousVerify?.at ?? null,
     environmentReason
   });

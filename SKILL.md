@@ -63,6 +63,8 @@ grow-loop import --handoff followup.json --reason "Append the approved follow-up
 
 In the state directory's `config.json`, map `routing.tier1`, `routing.tier2`, and `routing.reviewer` to [executors](docs/ADAPTER-SPEC.md#1-executor-instances), with a reviewer model different from the implementer's. The reviewer cannot be `self` or one of the package's implementers and needs a `model` in its executor entry. `"model": "default"` registers the CLI's own default: dispatch passes no `--model`, and the record says `default`. Otherwise the review pauses at `REVIEWER_INVALID`. Set `review.mode` to `none` only if the user explicitly chooses to skip review. The commit record then says no review ran. Set the [verification commands](docs/UPSTREAM-BRIDGE.md#verification-settings). If `verification.baseline` is configured, run `grow-loop verify --record-baseline` before the first package. Run `grow-loop probe`.
 
+Compare similar packages in `report` and section 6 of `evidence.md` before suggesting a tier or effort change. Keep the user's routing and review budgets. Optional [per-stage effort](docs/ADAPTER-SPEC.md#dispatch-state-and-resume) changes the selected instance's reasoning setting only.
+
 ### Step 1 — Read the code and complete the package brief
 
 Read the code the package touches and fill these fields so the executor can act without reconstructing the plan.
@@ -90,6 +92,8 @@ grow-loop dispatch --stage implement
 
 Check the dry-run brief before dispatching. After an interruption, check `grow-loop status` and dispatch again with `--resume`. With `self`, do the work, write the three completion sections (`## 原因`, `## 怎么解决的`, `## 怎么验证的`) to a file, and run `grow-loop record implement` with `--passed --summary "<summary>" --note-file <file>`, `--failed --summary "<reason>"`, `--blocked "<reason>"`, or `--infra-error <code>`.
 
+Same-package repairs and closure reviews automatically request separate saved sessions for matching routes. Re-read the current brief, decisions, diff and evidence on each turn. Never reuse an implementation thread for review. Use `--fresh` on both the preview and dispatch when a clean context is needed. On `resume_unavailable`, check for partial changes and run the same dispatch with `--fresh` once under the existing authorization. Never blindly replay a timed-out or partially completed task.
+
 Gates after implementation:
 
 - **`EXECUTOR_BLOCKED`.** Show the executor's reason. If the human resolves the blocker, choose `continue`. When that means editing files outside the scope, first run `grow-loop pack scope --id <ID> --add <file> --reason "<the human's words>"`. `retry` starts over, and `approve` is for finished code.
@@ -101,6 +105,8 @@ Gates after implementation:
 Run `grow-loop verify` and read the logs before any repair. For an environment failure, run `grow-loop verify --mark-env "<reason>"` before the repair dispatch. Use `grow-loop record verify --failed --summary "<reason>"` for failures outside the commands. Use `grow-loop record verify --passed --allow-self-report` only when the human accepted a manual check.
 
 For bug fixes, trace the failure to its cause using reproduction, logs or code. Recheck the original failure conditions and affected normal paths after repair, including the guarantees carried from the plan into `preserve_behaviors`. Report missing evidence and residual risk. Never weaken checks or hide errors to pass verification.
+
+Loop runs the configured verification suite, including any baseline. Avoid a duplicate full build during implementation. Reproduce issues and gather any criterion-specific evidence still needed. Reviewers should inspect the latest verification logs and recheck gaps independently. A missing check cannot be counted as passed.
 
 ### Step 4 — Close the package with read-only review
 

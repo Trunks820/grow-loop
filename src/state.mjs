@@ -4,6 +4,8 @@ import { isDeepStrictEqual } from 'node:util';
 import { buildRedactor, defaultRedactor } from './redact.mjs';
 import { dependencyGraph, selectActivePack, validateDependencies } from './schedule.mjs';
 
+import { ensureDir, writeJsonAtomic } from './io.mjs';
+export { ensureDir, writeJsonAtomic };
 export const DEFAULT_STATE_DIR_NAME = '.loop';
 
 /**
@@ -38,21 +40,6 @@ export function getStatePaths(stateDir) {
     artifactsDir: path.join(stateDir, 'artifacts'),
     evidenceMdPath: path.join(stateDir, 'evidence.md')
   };
-}
-
-export function ensureDir(dirPath) {
-  fs.mkdirSync(dirPath, { recursive: true });
-}
-
-/**
- * Atomic JSON write (temp file + rename) to prevent partial state corruption
- * when an agent harness crashes or gets interrupted mid-turn.
- */
-export function writeJsonAtomic(filePath, data) {
-  ensureDir(path.dirname(filePath));
-  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2) + '\n', 'utf8');
-  fs.renameSync(tmpPath, filePath);
 }
 
 export function readJsonSafe(filePath, fallback = null) {
@@ -232,12 +219,18 @@ export function createInitialPackState(packDef) {
 
 export function invalidateSession(pack) {
   pack.last_session_id = null;
+  pack.last_session_route = null;
   if (pack.inflight_run) pack.inflight_run.route_changed = true;
 }
 
-export function rememberSession(pack, sessionId, stage, instance) {
+export function rememberSession(pack, sessionId, stage, instance, key) {
+  const route = { id: sessionId, stage, instance, ...(key && { key }) };
+  if (stage === 'review') {
+    pack.review_session = route;
+    return;
+  }
   pack.last_session_id = sessionId;
-  pack.last_session_route = { id: sessionId, stage, instance };
+  pack.last_session_route = route;
 }
 
 export function createInitialState(repoDir, stateDir, profileName, manifest) {

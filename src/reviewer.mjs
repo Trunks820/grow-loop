@@ -1,3 +1,4 @@
+// Generated from packages/agent-core/reviewer.mjs in Trunks820/grow. Run npm run sync.
 import { createHash } from 'node:crypto';
 import { DEFAULT_MODEL } from './adapters/base.mjs';
 
@@ -18,7 +19,7 @@ export function localReviewDecision(host, tools, options, identity) {
   const { request, reviewer, instance = reviewer, reviewerModel = null, reuse } = options;
   // "default" leaves the model to the CLI, so it names no model to compare.
   const namedModel = reviewerModel === DEFAULT_MODEL ? null : reviewerModel;
-  const candidates = tools.filter((entry) => !entry.excluded).map((entry) => entry.tool);
+  const candidates = tools.filter((entry) => !entry.excluded && !entry.detection_only).map((entry) => entry.tool);
   const report = { host, tools, candidates, selection: null, cross_model_verified: false };
   const ask = (reason, message) => ({ ...report, action: 'ask_user', reason, message });
   if (!host.tool) return ask('host_unknown', '请先确认当前使用的 AI 工具，用 --host 指定后再查。无法确认时请暂停。');
@@ -31,6 +32,9 @@ export function localReviewDecision(host, tools, options, identity) {
   const chosen = tools.find((entry) => entry.tool === reviewer);
   if (!chosen || chosen.excluded) {
     return ask(chosen?.excluded ?? 'unknown_reviewer', '指定的审查者不符合条件，请重新运行 probe --local 后改选，或暂停。');
+  }
+  if (chosen.detection_only) {
+    return ask('detection_only', '仅发现程序，尚未验证调用方式和只读权限。请改选已支持的工具。');
   }
   if (host.model && namedModel && host.model.toLowerCase() === namedModel.toLowerCase()) {
     return ask('same_model', '双方声明了相同模型。独立实例可以另作复核，跨模型审查需要另选。');

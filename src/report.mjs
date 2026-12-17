@@ -28,6 +28,70 @@ const label = (status) => PHASE_LABELS[status] ?? status;
 // A package has been implemented once its work moved past implementation.
 const IMPLEMENTED = new Set(['VERIFY', 'REVIEW', 'READY_TO_COMMIT']);
 
+// Keep progress cheap: read only the ledger, never walk the run directories here.
+// Timestamps are wall time. A missing measurement is not a zero-duration run.
+export function packTimings(events) {
+  const stats = new Map();
+  const add = (row, key, seconds) => {
+    if (Number.isFinite(seconds) && seconds >= 0) row[key] = (row[key] ?? 0) + seconds;
+  };
+  for (const e of events) {
+    if (!e.pack_id) continue;
+    if (!stats.has(e.pack_id)) stats.set(e.pack_id, { fresh: 0, resume: 0 });
+    const row = stats.get(e.pack_id);
+    switch (e.type) {
+      case 'dispatch_started':
+        if (Number.isFinite(e.preparation_ms)) add(row, 'prepare', e.preparation_ms / 1000);
+        if (e.executor_tool && e.executor_tool !== 'self') row[e.resumed_session ? 'resume' : 'fresh']++;
+        break;
+      case 'dispatch_finished':
+      case 'self_run_recorded':
+        add(row, e.stage, e.elapsed_seconds);
+        break;
+      case 'verify_recorded':
+        for (const [i, seconds] of (e.attempt_seconds ?? []).entries()) {
+          add(row, 'verify', seconds);
+          if (i > 0) add(row, 'retry', seconds);
+        }
+        break;
+      case 'gate_paused':
+        row.pausedAt ??= Date.parse(e.ts);
+        break;
+      case 'gate_resumed':
+        add(row, 'waiting', (Date.parse(e.ts) - row.pausedAt) / 1000);
+        delete row.pausedAt;
+        break;
+      case 'review_recorded':
+        if (e.round === 1) row.firstPass = e.verdict === 'PASS';
+        break;
+    }
+  }
+  return stats;
+}
+
+function timingLines(packs, events) {
+  const rows = [...packTimings(events).values()];
+  const sum = key => rows.reduce((total, row) => total + (row[key] ?? 0), 0);
+  const durations = [['implement', '实现'], ['review', '审查'], ['verify', '验证'], ['prepare', '派单准备'], ['waiting', '等人']]
+    .filter(([key]) => rows.some(row => row[key] != null))
+    .map(([key, label]) => `${label} ${sum(key).toFixed(1)}s`);
+  if (!durations.length) return [];
+  const reviewed = rows.filter(row => row.firstPass !== undefined);
+  // Undoing a verification failure or withdrawing a finding can reverse an escalation.
+  const tier1 = packs.filter(pack => pack.initial_tier === 'tier1' && pack.commit);
+  const sessions = sum('fresh') + sum('resume')
+    ? `新开 ${sum('fresh')} 次，请求续用 ${sum('resume')} 次` : '暂无记录';
+  const rate = (items, key) => {
+    if (!items.length) return '暂无';
+    const n = items.filter(item => item[key]).length;
+    return `${n}/${items.length}（${Math.round(n / items.length * 100)}%）`;
+  };
+  return [
+    `- 已记录耗时：${durations.join('，')}${sum('retry') ? `（其中验证重跑 ${sum('retry').toFixed(1)}s）` : ''}`,
+    `- 外部派单：${sessions}；首审通过 ${rate(reviewed, 'firstPass')}，已提交的一档包自动升级 ${rate(tier1, 'escalated')}`
+  ];
+}
+
 /**
  * Build the progress report a coordinator pastes to the human. Every number comes from the
  * ledger: state.json, events.jsonl, the acknowledged manifest snapshot, lesson cards and tech debt.
@@ -108,6 +172,7 @@ export function buildProgressReport(ctx) {
     `- 现在等你：${shell.question && !aborted ? show(shell.question.title) : '无'}`,
     `- 返工：共 ${totalReworks} 次（loop 让执行者回头修的轮数）；审查共 ${totalReviews} 轮`,
     `- 机器验证：${verifyLine}`,
+    ...timingLines(packs, events),
     `- 完成说明缺段：${notes.length ? notes.join('、') : '无'}`,
     `- 待办 ${shell.pending.open_todos} 条，没修的技术债 ${techDebt} 条（本轮一起修 ${shell.pending.in_round_tech_debt} 条）`,
     `- 丢弃的旧派单结果：${staleDrops ? `${staleDrops} 次（派单已被取代，结果没记）` : '无'}`,

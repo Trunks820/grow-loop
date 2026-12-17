@@ -6,6 +6,7 @@ import { buildRedactor } from './redact.mjs';
 import { completionSections } from './task-builder.mjs';
 import { getPackDef, getTierReviews, passedByLabel, TIER_LABELS, tierKey } from './router.mjs';
 import { acceptanceEvidenceFromNote, packAcceptance } from './acceptance.mjs';
+import { packTimings } from './report.mjs';
 
 function esc(val) {
   return String(val ?? '无记录').replace(/\|/g, '\\|').replace(/\r?\n/g, ' ');
@@ -19,10 +20,12 @@ function collectRunStats(runsDir, packId) {
   for (const ent of entries.sort((a, b) => a.name.localeCompare(b.name))) {
     const dir = path.join(packRunsDir, ent.name);
     const res = readJsonSafe(path.join(dir, 'result.json'));
+    const verification = ent.name.includes('-verify') ? readJsonSafe(path.join(dir, 'verify-result.json')) : null;
     const dry = readJsonSafe(path.join(dir, 'dry-run.json'));
     out.push({
       run_id: ent.name,
       has_dry_run: Boolean(dry),
+      verification,
       result: res
     });
   }
@@ -215,29 +218,50 @@ export function generateEvidencePack(ctx, outputPath) {
   // 6. Per-pack runs, duration & token usage
   lines.push('### 6. 每包轮次、耗时与 Token 消耗');
   lines.push('');
-  lines.push('| 包号 | 运行次数 (含 Dry-Run) | 累计耗时 (秒) | Token 实录 | 金额成本 |');
+  lines.push('| 包号 | 运行目录 (含 Dry-Run) | 实现与审查耗时 (秒) | Token 实录 | 金额成本 |');
   lines.push('|---|---|---|---|---|');
+  const timing = packTimings(events);
+  const breakdown = [];
+  const seconds = value => Number.isFinite(value) ? value.toFixed(2) : '—';
   for (const id of state.pack_order) {
     const runs = collectRunStats(paths.runsDir, id);
+    const row = timing.get(redactor.redactString(id)) ?? {};
+    const stageTime = {};
     let totalSec = 0;
     let hasSec = false;
     const usageParts = [];
     let dryCount = 0;
     for (const r of runs) {
+      if (r.verification) {
+        for (const cmd of r.verification.commands ?? []) {
+          if (!Number.isFinite(cmd.elapsed_seconds)) continue;
+          stageTime.verify = (stageTime.verify ?? 0) + cmd.elapsed_seconds;
+          if (r.run_id.includes('-verify-retry-')) stageTime.retry = (stageTime.retry ?? 0) + cmd.elapsed_seconds;
+        }
+      }
       if (r.has_dry_run) dryCount += 1;
       if (r.result && typeof r.result.elapsed_seconds === 'number') {
         totalSec += r.result.elapsed_seconds;
+        const stage = r.result.stage;
+        stageTime[stage] = (stageTime[stage] ?? 0) + r.result.elapsed_seconds;
         hasSec = true;
       }
       if (r.result && r.result.usage) {
         usageParts.push(`${r.run_id}: ${JSON.stringify(r.result.usage)}`);
       }
     }
+    const times = ['implement', 'review', 'verify', 'retry', 'prepare', 'waiting'].map(key => seconds(stageTime[key] ?? row[key]));
+    breakdown.push(`| ${esc(id)} | ${times.join(' | ')} | ${row.fresh + row.resume ? row.fresh + ' / ' + row.resume : '—'} |`);
     lines.push(
       `| **${esc(id)}** | ${runs.length} (dry-run: ${dryCount}) | ${hasSec ? totalSec.toFixed(2) : '无记录'} | ${esc(usageParts.length ? usageParts.join('; ') : '无记录')} | 无记录 |`
     );
   }
   lines.push('');
+
+  lines.push('#### 分阶段耗时（秒）', '',
+    '| 包号 | 实现 | 审查 | 验证 | 其中重跑 | 派单准备 | 已结束的等人时间 | 外部新开 / 请求续用 |',
+    '|---|---|---|---|---|---|---|---|', ...breakdown, '',
+    '只统计有记录的阶段，— 表示无记录。验证包含重跑。续用按派单参数计，未核实工具是否实际复用上下文。各项不代表端到端总耗时。', '');
 
   // 7. Completion notes next to the loop's own verification
   lines.push('### 7. 每包完成说明');

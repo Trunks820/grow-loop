@@ -1,11 +1,10 @@
+// Generated from packages/agent-core/host.mjs in Trunks820/grow. Run npm run sync.
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { LOCAL_TOOLS } from './adapters/index.mjs';
+import { agents as HOST_TOOLS } from './catalog.mjs';
 
 const run = promisify(execFile);
 
-// Cursor can host a session, but it has no local review invocation.
-const HOST_TOOLS = [...LOCAL_TOOLS, { tool: 'cursor', aliases: ['cursor-agent'] }];
 // A CLI shipped as a Node script runs as node; its package path names it.
 const SCRIPT_PACKAGES = [
   [/[\\/]@anthropic-ai[\\/]claude-code[\\/]/i, 'claude'],

@@ -43,6 +43,7 @@ import { buildRedactor } from '../src/redact.mjs';
 import { generateEvidencePack } from '../src/evidence.mjs';
 import { classifyInfraError, describeToolFailure, reportsToolProblem, resolveExecutable, runAdapterProcess } from '../src/adapters/base.mjs';
 import { codexAdapter } from '../src/adapters/codex.mjs';
+import { executorForPhase } from '../src/dispatch-policy.mjs';
 import { getAdapter } from '../src/adapters/index.mjs';
 import { getVerificationCommands } from '../src/verify.mjs';
 import { parseReviewReport } from '../src/review-report.mjs';
@@ -1744,6 +1745,7 @@ test('a Codex reply reporting unfinished implementation pauses with options and 
       if (args.includes('--version')) { console.log('fixture-codex 1.0'); process.exit(0); }
       fs.readFileSync(0, 'utf8');
       fs.writeFileSync(${JSON.stringify(argsFile)}, JSON.stringify(args));
+      if (args.includes('expired-thread')) { console.error('Session not found'); process.exit(1); }
       fs.copyFileSync(${JSON.stringify(replyFile)}, args[args.indexOf('--output-last-message') + 1]);
       console.log(JSON.stringify({ type: 'thread.started', thread_id: ${JSON.stringify(sessionId)} }));
       if (args.includes('--mock-infra')) console.error('Error: 429 rate_limit_exceeded');
@@ -1861,8 +1863,16 @@ test('a Codex reply reporting unfinished implementation pauses with options and 
     writeJsonAtomic(ctx.paths.configPath, ctx.config);
     assert.equal(cli('dispatch').transition.outcome, 'repair_tier1');
     assert.ok(!readJsonSafe(argsFile).includes('resume'));
+    const autoRepair = cli('dispatch', '--dry-run');
+    assert.ok(autoRepair.dry_run.args.includes(sessionId));
+    assert.ok(!cli('dispatch', '--dry-run', '--fresh').dry_run.args.includes('resume'));
+    const expired = cli('dispatch', '--resume', 'expired-thread');
+    assert.equal(expired.transition.outcome, 'resume_unavailable');
+    assert.equal(saved().tier1_repairs, 1);
+    assert.equal(saved().last_session_id, null);
     executor.extra_args = ['--mock-infra'];
     writeJsonAtomic(ctx.paths.configPath, ctx.config);
+    assert.ok(!cli('dispatch', '--dry-run').dry_run.args.includes('resume'));
     assert.equal(cli('dispatch').transition.question.kind, 'INFRA_BLOCKED');
     assert.equal(readEvents(ctx.paths.eventsPath).filter(({ type }) => type === 'implement_blocked').length, 2);
     cli('resume', '--action', 'retry');
@@ -2018,6 +2028,9 @@ test('custom-cmd dispatch renders the model, captures full-log session IDs, and 
       const [model, finalFile, ...args] = process.argv.slice(2);
       fs.readFileSync(0, 'utf8');
       assert.equal(model, 'fixture-model');
+      assert.equal(process.env.JAVA_HOME, 'fixture-jdk');
+      assert.equal(process.env.PATH.split(require('node:path').delimiter)[0], 'fixture-build-bin');
+      assert.notEqual(process.env.TEST_ONLY_GROW_MARKER, 'verify-only');
       if (args.length === 0) {
         console.log(${JSON.stringify(`Session ID: ${stdoutSession}\nSession ID: later-stdout\n${padding}`)});
         console.error('Session ID: ignored-stderr');
@@ -2037,6 +2050,9 @@ test('custom-cmd dispatch renders the model, captures full-log session IDs, and 
       final_file: '{{run_dir}}/reply.md'
     };
     ctx.config.executors['review-cmd'] = { ...ctx.config.executors['tier1-cli'] };
+    ctx.config.verification = {
+      env: { JAVA_HOME: 'fixture-jdk', TEST_ONLY_GROW_MARKER: 'verify-only' }, path_prepend: ['fixture-build-bin']
+    };
     writeJsonAtomic(ctx.paths.configPath, ctx.config);
     cli('next');
 
@@ -2808,6 +2824,12 @@ if (fs.readFileSync('attempts.txt', 'utf8') === '1') {
     assert.equal(events.length, 1);
     assert.equal(events[0].flaky, true);
     assert.deepEqual(events[0].run_dirs, verify.run_dirs);
+    assert.equal(events[0].attempt_seconds.length, 2);
+    assert.ok(events[0].attempt_seconds.every(n => n >= 0));
+    assert.match(runCliText(['report'], repoDir), /已记录耗时：验证 [\d.]+s/);
+    const timings = fs.readFileSync(runCli(['evidence'], repoDir).path, 'utf8');
+    const [initial, retry] = events[0].attempt_seconds;
+    assert.ok(timings.includes(`| W | — | — | ${(initial + retry).toFixed(2)} | ${retry.toFixed(2)} |`));
   } finally {
     fs.rmSync(repoDir, { recursive: true, force: true });
   }
@@ -2866,7 +2888,7 @@ test('baseline records decoded failures, reports regressions in repair tasks, an
     assert.ok(initialTask.includes(command));
     assert.match(initialTask, /本来就失败的有 3 条/);
     assert.ok(initialTask.includes(baselinePath.replace(/\\/g, '/')));
-    assert.match(initialTask, /只有名单外的新失败算本包的。交回前请跑一次全量命令/);
+    assert.match(initialTask, /只有名单外的新失败算本包的。全量命令由 Loop 交回后统一执行/);
     runCli(['record', 'implement', '--passed'], repoDir);
     assert.match(runCliFailure(['record', 'verify', '--passed'], repoDir).stderr, /run "grow-loop verify"/);
     const existing = runCli(['verify'], repoDir);
@@ -3261,10 +3283,12 @@ test('dispatch records valid reviews, rejects invalid reports and self-reviews, 
       if (args.includes('--version')) { console.log('fixture-codex 1.0'); process.exit(0); }
       process.stdin.resume();
       if (args[args.indexOf('--sandbox') + 1] !== 'read-only') throw new Error('Reviewer must be read-only');
+      console.log(JSON.stringify({ type: 'thread.started', thread_id: 'review-thread' }));
       fs.copyFileSync(${JSON.stringify(report)}, args[args.indexOf('--output-last-message') + 1]);
       process.exitCode = args.includes('--mock-fail') ? 2 : 0;
     `);
-    const reviewer = { kind: 'codex', executable: process.execPath, prefix_args: [mock], model: 'review-model' };
+    const reviewer = { kind: 'codex', executable: process.execPath, prefix_args: [mock], model: 'review-model',
+      reasoning_effort_by_stage: { review: 'high', recheck: 'medium' } };
     ctx.config.executors['reviewer-cli'] = reviewer;
     ctx.config.executors.self.model = 'host-review-model';
     writeJsonAtomic(ctx.paths.configPath, ctx.config);
@@ -3309,6 +3333,9 @@ test('dispatch records valid reviews, rejects invalid reports and self-reviews, 
 
     const run = cli('dispatch', '--stage', 'review');
     assert.equal(run.transition.outcome, 'repair_tier1');
+    assert.equal(readPack().review_session.id, 'review-thread');
+    assert.equal(readPack().last_session_id, null);
+    assert.match(fail('dispatch', '--dry-run', '--resume', 'review-thread').stderr, /另一工作包、角色/);
     assert.equal(readPack().status, 'IMPLEMENT');
     // The finding carries the card written for its rule.
     assert.deepEqual(readPack().pending_blocking_findings, [{ ...findings[0], lesson_id: 'P001' }]);
@@ -3332,6 +3359,20 @@ test('dispatch records valid reviews, rejects invalid reports and self-reviews, 
     cli('record', 'implement', '--passed');
     cli('record', 'verify', '--passed', '--allow-self-report');
     const roundTwo = cli('dispatch', '--stage', 'review', '--dry-run');
+    assert.ok(roundTwo.dry_run.args.includes('review-thread'));
+    assert.ok(roundTwo.dry_run.args.includes('model_reasoning_effort="medium"'));
+    assert.ok(!cli('dispatch', '--stage', 'review', '--dry-run', '--fresh').dry_run.args.includes('resume'));
+    assert.match(fail('dispatch', '--dry-run', '--fresh', '--resume').stderr, /不能同时传/);
+    assert.equal(readEvents(ctx.paths.eventsPath).find(e => e.run_id === run.run_id && e.type === 'dispatch_started').executor_effort, 'high');
+    reviewer.auto_resume = false;
+    writeJsonAtomic(ctx.paths.configPath, ctx.config);
+    assert.ok(!cli('dispatch', '--stage', 'review', '--dry-run').dry_run.args.includes('resume'));
+    delete reviewer.auto_resume;
+    reviewer.model = 'other-model';
+    writeJsonAtomic(ctx.paths.configPath, ctx.config);
+    assert.ok(!cli('dispatch', '--stage', 'review', '--dry-run').dry_run.args.includes('resume'));
+    reviewer.model = 'review-model';
+    writeJsonAtomic(ctx.paths.configPath, ctx.config);
     const reviewTask = fs.readFileSync(path.join(roundTwo.run_dir, 'task.md'), 'utf8');
     assert.match(reviewTask, /Round 2\/2/);
     assert.match(reviewTask, /两条不同的问题要用不同的 `title`/);
@@ -3375,6 +3416,7 @@ test('dispatch records valid reviews, rejects invalid reports and self-reviews, 
     assert.deepEqual(outcomes.map(({ reviewer: instance, reviewer_model: model, verdict }) => [instance, model, verdict]), [
       ['reviewer-cli', 'review-model', 'FAIL'], ['reviewer-cli', 'review-model', 'PASS']
     ]);
+    assert.match(runCliText(['report'], repoDir), /新开 4 次，请求续用 0 次；首审通过 0\/1/);
   } finally {
     fs.rmSync(repoDir, { recursive: true, force: true });
   }
@@ -5383,6 +5425,11 @@ test('codex resume keeps --cd/--sandbox before the resume subcommand', () => {
   const fresh = codexAdapter.buildArgs(cfg, { repoDir: '/repo', runDir: '/run', readOnly: true }).args;
   assert.equal(fresh.includes('resume'), false);
   assert.equal(fresh[fresh.indexOf('--sandbox') + 1], 'read-only');
+  const tuned = { ...cfg, kind: 'codex', reasoning_effort_by_stage: { recheck: 'medium' } };
+  assert.equal(executorForPhase(tuned, 'recheck', 'low').reasoning_effort, 'medium');
+  assert.equal(executorForPhase(tuned, 'recheck', 'high').reasoning_effort, 'high');
+  tuned.reasoning_effort_by_stage.high_risk = 'xhigh';
+  assert.equal(executorForPhase(tuned, 'recheck', 'high').reasoning_effort, 'xhigh');
 });
 
 test('readGitPosition and readGitHeadCommit match branch, detached HEAD, and unborn repo', () => {
@@ -5484,6 +5531,11 @@ test('claude adapter passes --verbose with stream-json, checks auth status JSON,
 
     const adapter = getAdapter('claude');
     const built = adapter.buildArgs({ executable: process.execPath, prefix_args: [mock] }, { readOnly: true });
+    const tuned = adapter.buildArgs({ executable: process.execPath, prefix_args: [mock],
+      reasoning_effort_by_stage: { recheck: 'medium' }, reasoning_effort: 'medium'
+    }, { readOnly: true, resumeSessionId: 'review-thread' });
+    assert.equal(tuned.args[tuned.args.indexOf('--effort') + 1], 'medium');
+    assert.ok(tuned.args.includes('plan') && tuned.args.includes('review-thread'));
     assert.ok(built.args.includes('--verbose'), `expected --verbose in ${built.args.join(' ')}`);
     assert.ok(built.args.includes('stream-json'));
 
@@ -6757,7 +6809,11 @@ test('one session signal names the host; none or several fall back to the proces
   delete process.env.DSH_SESSION_ID;
   const report = await probeLocalReview({ loadProcessTable: table('Cursor.exe') });
   assert.equal(report.host.tool, 'cursor');
-  assert.ok(report.tools.every(({ excluded }) => excluded === 'not_found'));
+  assert.ok(report.tools.every(entry => entry.detection_only === 'desktop'
+    ? entry.found && entry.cli_status === 'unchecked' && !report.candidates.includes(entry.tool)
+    : entry.excluded === 'not_found'));
+  assert.equal((await host({ host: 'kimi-cli' })).tool, 'kimi');
+  assert.equal((await host({ loadProcessTable: table('ZCode.exe') })).tool, 'zcode');
 });
 
 test('a reviewer registered with model "default" runs without --model and names no model to compare', () => {

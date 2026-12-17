@@ -398,6 +398,7 @@ function drive(out, { toEnd = false, honorStop = true } = {}) {
 
 const EVENT_LABELS = {
   loop_initialized: '初始化', preflight_evaluated: '开工检查', dispatch_started: '派单', dispatch_dry_run: '预览任务书',
+  dispatch_finished: '派单结束', resume_unavailable: '会话不可用',
   implement_completed: '开发完成', implement_blocked: '执行者没做完', verify_recorded: '测试', review_recorded: '审查',
   review_report_invalid: '审查报告无效', repair_scheduled: '安排修复', escalated_to_tier2: '升到二档',
   gate_paused: '停下', gate_resumed: '你的回答', infra_failure: '环境问题', pack_committed: '提交',
@@ -418,6 +419,7 @@ function eventLine(event) {
     repair_scheduled: () => `${tier}第 ${event.attempt} 次`,
     stale_result_dropped: () => `派单号 ${event.run_id}`,
     dispatch_started: () => `${event.stage === 'review' ? '审查' : '开发'} ${event.instance} 派单号 ${event.run_id} 用了卡片 ${(event.lessons_used ?? []).join('、') || '无'}`,
+    dispatch_finished: () => `${event.stage === 'review' ? '审查' : '开发'} ${event.status} ${event.elapsed_seconds ?? '—'} 秒`,
     lesson_added: () => `${event.lesson_id} ${event.title ?? ''}`
   }[event.type];
   return `${(event.ts ?? '').slice(11, 19)} ${label}${details ? ' ' + details() : ''}`;
@@ -426,8 +428,8 @@ function eventLine(event) {
 function showEvents(out, flags) {
   const file = path.join(out, '.loop', 'events.jsonl');
   const types = typeof flags.types === 'string' ? new Set(flags.types.split(',')) : null;
-  // Previews and dispatch starts are noise unless asked for by type.
-  const hidden = new Set(['dispatch_dry_run', 'dispatch_started', 'self_run_recorded', 'loop_initialized', 'preflight_evaluated']);
+  // Keep dispatch telemetry out of the default decision history.
+  const hidden = new Set(['dispatch_dry_run', 'dispatch_started', 'dispatch_finished', 'self_run_recorded', 'loop_initialized', 'preflight_evaluated']);
   let events = fs.readFileSync(file, 'utf8').split(/\r?\n/).filter(Boolean).map((line) => JSON.parse(line))
     .filter((event) => types ? types.has(event.type) : !hidden.has(event.type));
   if (flags.last) events = events.slice(-Number(flags.last));

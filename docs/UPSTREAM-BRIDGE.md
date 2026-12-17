@@ -140,6 +140,7 @@ Put shared checks in the state directory's `config.json` under `verification.com
 |---|---|---|
 | `verification.env` | `{}` | Environment overrides for verification subprocesses. Windows supplies `PYTHONUTF8=1` and `PYTHONIOENCODING=utf-8` unless overridden. |
 | `verification.path_prepend` | `[]` | Directories prepended to the subprocess `PATH` in list order. |
+| `verification.share_build_env` | `true` | Apply `path_prepend` and only the configured `JAVA_HOME`, `JDK_HOME`, `M2_HOME`, `MAVEN_HOME`, `GRADLE_HOME` overrides to external implementation processes. Use trusted tool directories. Other verification-specific values, including a replacement `PATH`, stay with verification. Review, probes and host execution retain their usual environment. |
 | `verification.output_encoding` | `utf-8` | Decodes command output using a `TextDecoder` encoding such as `gbk`. Log files are saved as UTF-8. |
 | `verification.retry_once` | `true` | Reruns the sequence from the beginning after the first failed attempt. Each attempt stops at the first failing command and writes its own logs. |
 | `verification.baseline` | Unset | Runs the full suite and checks for failures outside the recorded list. |

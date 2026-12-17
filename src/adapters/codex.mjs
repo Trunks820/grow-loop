@@ -1,3 +1,4 @@
+// Generated from packages/agent-core/adapters/codex.mjs in Trunks820/grow. Run npm run sync.
 import fs from 'node:fs';
 import path from 'node:path';
 import {
@@ -160,7 +161,7 @@ export const codexAdapter = {
     );
   },
 
-  async run({ instanceId, cfg, repoDir, runDir, taskFilePath, stage, readOnly, resumeSessionId, timeoutSec, redactor, onSessionStarted,
+  async run({ instanceId, cfg, repoDir, runDir, taskFilePath, stage, readOnly, resumeSessionId, timeoutSec, redactor, env, onSessionStarted,
     signal, resolvedCommand, executorVersion = null }) {
     const command = resolvedCommand ?? resolveCodexCommand(cfg || {}, repoDir);
     const details = { instance_id: instanceId, kind: 'codex', stage, read_only: Boolean(readOnly) };
@@ -169,6 +170,7 @@ export const codexAdapter = {
     const stdinText = fs.readFileSync(taskFilePath, 'utf8');
     let startedThreadId = null;
     const proc = await runAdapterProcess({
+      env,
       command: cmd,
       exactExecutable: true,
       args,
