@@ -415,6 +415,7 @@ export function buildTaskPrompt(ctx, { pack, packDef, stage, runDir, instance })
     lines.push('Output one standalone `VERDICT: PASS` or `VERDICT: FAIL` line, followed by exactly one fenced `json` block. The JSON `verdict` must agree with the line.');
     lines.push(blocking ? `Use \`FAIL\` if any finding is ${blocking}, and \`PASS\` otherwise.` : 'Use `PASS` for this configuration.');
     lines.push('Give every finding a non-empty `title` and a severity of `BLOCKER`, `HIGH`, `MEDIUM`, or `LOW`. Use `findings: []` when there are no findings.');
+    lines.push('在本轮范围内，按影响程度和实际触发概率从高到低排列 findings。给出代码位置、触发条件、后果和可核对的依据。核对修复是否解决根因及原失败条件下的回归证据。按配置判定阻断，不凭猜测、个人偏好或数量要求凑问题。');
     lines.push('两条不同的问题要用不同的 `title`：下一次审查按标题逐条核对，同一个标题会被当成同一个问题。');
     lines.push('', 'VERDICT: PASS');
     lines.push('```json');
@@ -488,6 +489,7 @@ export function buildTaskPrompt(ctx, { pack, packDef, stage, runDir, instance })
     lines.push(`- **项目说明书**：${verifyGuideLine(state?.repo_dir)}`);
     lines.push('');
 
+    lines.push('涉及缺陷修复时，先根据复现结果、日志或代码路径定位根因，区分事实与推测。只修相关原因，不得靠吞异常、放宽断言或改变验收预期过关。修后按原失败条件复验，并核对相关正常路径和应保留的旧行为。无法复现或复验时，在「怎么验证的」中说明依据、限制和剩余风险。', '');
     for (const field of Object.keys(briefFields)) addBriefField(lines, packDef, field);
     addDecisions(lines, packDef, pack);
 
@@ -572,6 +574,12 @@ export function buildTaskPrompt(ctx, { pack, packDef, stage, runDir, instance })
     lines.push('', '完成目标时，在最终回复末尾固定写三节：`## 原因`（为什么要改，修问题就写根因）、`## 怎么解决的`（改了哪些地方、为什么这么改）、`## 怎么验证的`。写了「没做完」时省略这三节。');
     lines.push('', '`## 怎么验证的` 按验收逐条写，每条一行，格式为 `- AC1：做了什么，看到什么，证据在哪`：命令输出贴最后几行，截图和文件写路径。没做的那条写「没做」和原因；人验的不用写。');
   }
+
+  lines.push('', '## 性能与失败场景',
+    '仅在本轮允许的实现、修复或审查范围内检查相关风险，优先处理高概率或高影响问题。',
+    '- 数据量、请求量或并发增长后，检查循环查库、SQL 扫描范围、重复计算、批量处理、内存占用和网络调用成本。',
+    '- 从异常输入、空值、边界、重复请求、并发竞争、外部依赖失败和部分成功等场景反推预期行为，核对现有保护和验证证据。',
+    '区分实际验证与推断，说明关键验证缺口。不得凭假设新增验收条件或扩大本轮范围。', '');
 
   addLessonCards(lines, selectCards(ctx, packDef, { role: stage === 'review' ? 'review' : 'dev', instance }));
 

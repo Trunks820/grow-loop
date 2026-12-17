@@ -67,6 +67,8 @@ In the state directory's `config.json`, map `routing.tier1`, `routing.tier2`, an
 
 Read the code the package touches and fill these fields so the executor can act without reconstructing the plan.
 
+Check how data volume, request rate and concurrency affect database, memory and network costs. Trace likely or high-impact failures such as invalid inputs, retries, races, dependency outages and partial success. Put concrete risks in `pitfalls` and existing guarantees in `preserve_behaviors` when relevant. Apply the same checks in self execution and verification. Distinguish evidence from assumptions and keep the approved scope and acceptance criteria intact.
+
 | Task brief | Manifest field | What to write |
 | --- | --- | --- |
 | 避坑提示 | `pitfalls` | A specific trap and how to avoid it. Name the file, function, or existing implementation that enforces the rule. |
@@ -98,7 +100,11 @@ Gates after implementation:
 
 Run `grow-loop verify` and read the logs before any repair. For an environment failure, run `grow-loop verify --mark-env "<reason>"` before the repair dispatch. Use `grow-loop record verify --failed --summary "<reason>"` for failures outside the commands. Use `grow-loop record verify --passed --allow-self-report` only when the human accepted a manual check.
 
+For bug fixes, trace the failure to its cause using reproduction, logs or code. Recheck the original failure conditions and affected normal paths after repair, including the guarantees carried from the plan into `preserve_behaviors`. Report missing evidence and residual risk. Never weaken checks or hide errors to pass verification.
+
 ### Step 4 — Close the package with read-only review
+
+Check that findings identify a location, trigger, consequence and supporting evidence. Prioritize by impact and likelihood within the current round’s scope. Keep configured blocking thresholds and closure rules unchanged. Do not impose a findings quota.
 
 Run `grow-loop dispatch --stage review`. The report gives a result for each acceptance criterion; a report missing one is sent back. Do not write the review yourself: a report recorded as `self` is refused. If an adapter returns no `final_md`, save the reviewer's report and run `grow-loop record review --report <report.md> --reviewer <instance>`. Fix a rejected report and resubmit. When the review leaves a trade-off to the human, the package stops at `CHOICE_NEEDED` (「要你定」): paste the question as it is and record the human's pick with `grow-loop answer`. If a blocking finding is plainly wrong, withdraw it before dispatching the repair with `grow-loop review withdraw --finding <n> --reason "<why>" --missing-locator` (its file does not exist) or `--diff-quote <file>` (lines from this package's changes that answer it); the human sees every withdrawal in the report. A later review gives each problem the last one left a `fixed` or `open` verdict in `prior`. [Report format](docs/ADAPTER-SPEC.md#closing-review-reports)
 
