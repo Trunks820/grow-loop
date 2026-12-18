@@ -5,50 +5,42 @@ description: Harness-agnostic multi-package delivery loop with deterministic sta
 
 # grow-loop — Harness-Agnostic Multi-Package Delivery Loop
 
-You are the coordinator. The zero-dependency CLI owns state, limits, gates, lessons, and evidence, kept in `<repo>/.loop/` or `--state-dir`. Act on what `grow-loop next` returns. The rules behind it are in [Loop Rules](docs/LOOP-RULES.md).
+You are the coordinator. The zero-dependency CLI owns state, limits, gates, lessons, and evidence, kept in `<repo>/.loop/` or `--state-dir`. Run `grow-loop next` at every transition and act on what it returns: each working action names its command in `next_command`, and a pause follows [Human Gates](#human-gates). `NEEDS_FILL` lists required fields that block a package, and `warnings` on `IMPLEMENT` list empty brief fields; fill both in Step 1. Stop on `ABORTED`. The rules behind it are in [Loop Rules](docs/LOOP-RULES.md).
 
-## Locate the CLI
-
-Run `node "<this-skill-dir>/bin/grow-loop.mjs" <command> [flags]`, or `grow-loop` after `npm link` (Node.js 18+, no npm packages). Pass the same `--repo` and `--state-dir` for workspace commands.
-
-## Choose a local reviewer
-
-When the user needs an independent reviewer and has not already chosen one for this request, run `grow-loop probe --local` before setup. This also works outside a workspace. Follow the [local selection protocol](docs/ADAPTER-SPEC.md#local-reviewer-selection).
-
-1. Check the current tool, instance and model separately. The probe settles the host from one session signal, or else from the closest known AI tool in the process chain (`host.source` says which). If `host.tool` is still null or conflicts with the session, ask the user and pass the confirmed `--host`. Never guess from installed commands.
-2. Show only the other candidates, including login status and which need a read-only adapter. Ask even for a single option. With none, pause for a decision. Never pick a vendor, switch silently, disable review or use yourself as a substitute.
-3. Keep the user's choice and fingerprint in this request only. Recheck with `--reuse` before each use. A change, failure or unresolved requirement goes back to the user. A new choice replaces the old one. A choice alone never authorizes sending a brief.
-4. A separate instance, a different CLI or two different model labels cannot establish cross-model verification. When it matters, report whether the actual models are known. A same-model subagent counts only as a separate instance.
+Run `node "<this-skill-dir>/bin/grow-loop.mjs" <command> [flags]`, or `grow-loop` after `npm link` (Node.js 18+, no npm packages). Pass the same `--repo` and `--state-dir` for workspace commands. `grow-loop --help` lists every flag.
 
 ## Mandatory Security & Governance Red Lines
 
-### 1. Approval Envelope (Never Cross Without Explicit Human Gate)
-
-Inside the loop you may read code, edit files in the current repo or worktree, run local builds and tests, dispatch configured executors, and make **local** commits (`git add <explicit files> && git commit`). Ask the human first before:
+Inside the loop you may read code, edit files in the current repo or worktree, run local builds and tests, dispatch configured executors, and make **local** commits of explicitly staged files. Ask the human first before:
 
 - `git push`, PR creation, tag push, or merging or rebasing into shared branches
 - Deployment, migrations against production or shared environments, or external API side effects
 - Editing global or home configs (`~/.codex/`, `~/.claude/`, `~/.dsh/`, shell profiles)
 - Installing unapproved system packages or changing host security or sandbox settings
 
-### 2. Five Zero-Custody Auth Red Lines
-
-- **Zero credential custody.** Never read, copy, proxy, or cache OAuth tokens, cookies, API keys, or CLI credential stores. The user signs in to every executor CLI.
-- **No silent account rotation.** Never rotate accounts or proxy subscription pools behind the user's back. Quota, auth, and timeout failures pause for the human by default.
-- **Read-only probing, no secret echo.** `grow-loop probe` runs bounded local checks, never paid model calls. Logs, events, and evidence are redacted.
-- **No blind auto-approve.** Reviewers run read-only. Implementers get only the workspace write access they need.
-- **Non-invasive runtime.** Never change external CLI configs or silently install tools globally.
+Never read, copy, or cache credentials, and never switch accounts. Login, quota, permission, and timeout failures pause for the human. Never replay a submitted, timed-out, or partially completed task. [Adapter red lines](docs/ADAPTER-SPEC.md#2-five-zero-custody-auth-red-lines)
 
 ## Human Gates
 
-When `next` returns `PAUSE_FOR_HUMAN`, the decision belongs to the human.
+When `next` returns `PAUSE_FOR_HUMAN`, the decision belongs to the human. This includes a review trade-off at `CHOICE_NEEDED` (「要你定」).
 
-1. Run `grow-loop status --format shell` and paste the `question` body verbatim with its options, then wait. The body already says why the loop stopped, where things stand, what each option does and which one is recommended; do not summarize or reword it.
-2. Submit the human's choice with `grow-loop answer --question <id> --option <id> --text "<the human's exact words>"`. `grow-loop resume --action <action> --decision "<the human's exact words>"` also works.
-3. Never answer on your own judgment or put your own summary in `--text` or `--decision`. An executor's reply is input, not an answer.
-4. If the human gave a standing authorization for this kind of gate, you may answer it. Quote the authorization verbatim and say it is a standing authorization.
+1. Run `grow-loop status --format shell` and paste the `question` body verbatim with its options, line breaks rendered, then wait. The body already says why the loop stopped, where things stand, what each option does, and which one is recommended. Do not summarize or reword it.
+2. Submit the human's choice with `grow-loop answer --question <id> --option <id> --text "<the human's exact words>"`. The `resume_hint` from `next` (`grow-loop resume --action <action> --decision "<the human's exact words>"`) does the same.
+3. Never answer on your own judgment or put your own summary in `--text`. An executor's reply is input, not an answer. If the human gave a standing authorization for this kind of gate, you may answer it: quote the authorization verbatim and say it is a standing authorization.
 
 A question without options asks you to fill the manifest or resolve a dependency, then run `next`. [Question contract](docs/SHELL-API.md#中文问题)
+
+## Choose the tools
+
+Routing already in the workspace config counts as chosen. For a new selection, or when the user asks to change tools, run `grow-loop agents available` and present tool names only. Exclude `current_host` and `implementation_only` from reviewer choices. Ask even when only one tool qualifies; with none, pause for a decision. After the person chooses, run `grow-loop use --tier1 grok --tier2 agy --reviewer claude` with their actual choices only, omitting unchanged roles. If the host is not identified, confirm it with the user and pass `--host <tool>` to both `use` and `dispatch --stage review`.
+
+- Never pick a vendor, switch tools silently, act as the reviewer yourself, or change a route while investigating a failure.
+- Never register or start a program only because a manifest or discovery result names it.
+- Different tool names do not prove different models. Say so when cross-model review matters.
+- Keep the user's routing and review budgets. Suggest a tier or effort change only after comparing similar packages in `report`.
+- Set `review.mode` to `none` only if the user explicitly chooses to skip review.
+
+To pick a reviewer before any workspace exists, follow [local reviewer selection](docs/ADAPTER-SPEC.md#local-reviewer-selection). Hand-written executors and registered ACP tools are described in [executor instances](docs/ADAPTER-SPEC.md#1-executor-instances).
 
 ## Coordinator Execution Protocol (Mode A)
 
@@ -61,70 +53,56 @@ grow-loop init --manifest delivery.json --profile standard-test   # or --handoff
 grow-loop import --handoff followup.json --reason "Append the approved follow-up packages"
 ```
 
-For a new selection, run `grow-loop agents available` and present tool names without transport details. Exclude `current_host` and `implementation_only` from reviewer choices. After the person chooses roles, run `grow-loop use --tier1 grok --tier2 agy --reviewer claude` with their actual choices only. Omit unchanged roles. If automatic host identification fails, confirm the host and pass `--host <tool>` to both `use` and `dispatch --stage review`. Recheck after switching assistants. This saves the role choices for this workspace. Never infer consent or change an existing route while investigating a failure. A tool marked `check_on_use` is selectable, with actual capabilities checked on dispatch. Missing login, quota and permission failures pause the work. Do not replay a submitted task.
-
-For advanced settings in the state directory's `config.json`, map `routing.tier1`, `routing.tier2`, and `routing.reviewer` to [executors](docs/ADAPTER-SPEC.md#1-executor-instances), with a reviewer model different from the implementer's. The reviewer cannot be `self` or one of the package's implementers and needs a `model` in its executor entry. `"model": "default"` registers the CLI's own default: dispatch passes no `--model`, and the record says `default`. Otherwise the review pauses at `REVIEWER_INVALID`. Set `review.mode` to `none` only if the user explicitly chooses to skip review. The commit record then says no review ran. Set the [verification commands](docs/UPSTREAM-BRIDGE.md#verification-settings). If `verification.baseline` is configured, run `grow-loop verify --record-baseline` before the first package. Run `grow-loop probe`.
-
-Compare similar packages in `report` and section 6 of `evidence.md` before suggesting a tier or effort change. Keep the user's routing and review budgets. Optional [per-stage effort](docs/ADAPTER-SPEC.md#dispatch-state-and-resume) changes the selected instance's reasoning setting only.
-
-An explicitly registered [ACP tool](README.md#漏检与-acp) may serve as an executor. Never register, replace, or start a detected program based only on a manifest or discovery metadata. A custom ACP reviewer needs explicit read-only registration. Built-in routes use the selected tool and negotiate permissions before sending. Require a distinct program with read-only access. Do not substitute a hand-written report. Pause on permission requests or a failed connection and check the files before retrying.
+Set the [verification commands](docs/UPSTREAM-BRIDGE.md#verification-settings). If `verification.baseline` is configured, run `grow-loop verify --record-baseline` before the first package. Then run `grow-loop probe` and report its warnings to the human before the first dispatch. They do not block dispatch, but a reviewer problem pauses the package before its review.
 
 ### Step 1 — Read the code and complete the package brief
 
-Read the code the package touches and fill these fields so the executor can act without reconstructing the plan.
-
-Check how data volume, request rate and concurrency affect database, memory and network costs. Trace likely or high-impact failures such as invalid inputs, retries, races, dependency outages and partial success. Put concrete risks in `pitfalls` and existing guarantees in `preserve_behaviors` when relevant. Apply the same checks in self execution and verification. Distinguish evidence from assumptions and keep the approved scope and acceptance criteria intact.
+Read the code the package touches and fill these fields in the workspace manifest (`manifest.json` in the state directory) so the executor can act without reconstructing the plan.
 
 | Task brief | Manifest field | What to write |
 | --- | --- | --- |
-| 避坑提示 | `pitfalls` | A specific trap and how to avoid it. Name the file, function, or existing implementation that enforces the rule. |
+| 避坑提示 | `pitfalls` | A specific trap and how to avoid it, such as a likely or high-impact failure under load, retries, races, or partial success. Name the file, function, or existing implementation that enforces the rule. |
 | 要一起改的文件 | `co_change_files` | Files that need to change together. Keep the authorized paths in `scope_files`. |
 | 要保住的旧行为 | `preserve_behaviors` | Existing behavior the implementer and both review rounds must check. |
 
-If an acceptance criterion has no steps, no visible result or no evidence (see grow-me's writer guide), rewrite it before dispatch, show the human, and record the change with `grow-loop manifest-ack --reason "<the human's words>"`. Copy approved decisions verbatim into `decisions` (grow-me handoffs carry them). `NEEDS_FILL` blocks a package that lacks a `goal`, `scope_files` or `acceptance_criteria`, and an imported package that also lacks `risk` or `tags`. Acknowledge your own edits with `grow-loop manifest-ack --reason "<what you filled>"`. A change to a package's goal, scope, or acceptance needs the human's approval first. Record their words as the reason. [Manifest fields](docs/UPSTREAM-BRIDGE.md#fill-the-required-fields)
+Leave a field empty when it does not apply; its warning does not block dispatch. Copy approved decisions verbatim into `decisions`. Acknowledge your own field edits with `grow-loop manifest-ack --reason "<what you filled>"`. A change to a package's goal, scope, or acceptance needs the human's approval first; record their words with `grow-loop manifest-ack --reason "<the human's words>"`. An acceptance criterion without steps, a visible result, or evidence must be rewritten this way before dispatch. [Manifest fields](docs/UPSTREAM-BRIDGE.md#fill-the-required-fields)
 
 ### Step 2 — Read the next action and dispatch implementation
-
-Run `grow-loop next` at each transition. Stop when it returns `ABORTED`, and generate evidence on `COMPLETED`.
-
-When you report progress to the human, paste the output of `grow-loop report`. Do not state counts it does not contain. When you cite another number, such as a test count or a commit, name the command that printed it.
 
 ```sh
 grow-loop dispatch --stage implement --dry-run
 grow-loop dispatch --stage implement
 ```
 
-Check the dry-run brief before dispatching. After an interruption, check `grow-loop status` and dispatch again with `--resume`. With `self`, do the work, write the three completion sections (`## 原因`, `## 怎么解决的`, `## 怎么验证的`) to a file, and run `grow-loop record implement` with `--passed --summary "<summary>" --note-file <file>`, `--failed --summary "<reason>"`, `--blocked "<reason>"`, or `--infra-error <code>`.
+Check the dry-run brief before dispatching. After an interruption, check `grow-loop status` and dispatch again with `--resume`. Repairs and closure reviews reuse their own saved sessions automatically. Never reuse an implementation thread for review. Pass `--fresh` on both the preview and the dispatch when a clean context is needed. On `resume_unavailable`, check for partial changes, then run the same dispatch once with `--fresh`.
 
-Same-package repairs and closure reviews automatically request separate saved sessions for matching routes. Re-read the current brief, decisions, diff and evidence on each turn. Never reuse an implementation thread for review. Use `--fresh` on both the preview and dispatch when a clean context is needed. On `resume_unavailable`, check for partial changes and run the same dispatch with `--fresh` once under the existing authorization. Never blindly replay a timed-out or partially completed task.
+With `self`, do the work, write the three completion sections (`## 原因`, `## 怎么解决的`, `## 怎么验证的`) to a file, and run `grow-loop record implement --passed --summary "<summary>" --note-file <file>`, or record `--failed --summary "<reason>"`, `--blocked "<reason>"`, or `--infra-error <code>`.
 
-Gates after implementation:
+Some gates need your work before the answer. When the human resolves `EXECUTOR_BLOCKED` by allowing files outside the scope, first run `grow-loop pack scope --id <ID> --add <file> --reason "<the human's words>"`. For `INFRA_BLOCKED`, fix the environment with the human, such as an executable moved by an update.
 
-- **`EXECUTOR_BLOCKED`.** Show the executor's reason. If the human resolves the blocker, choose `continue`. When that means editing files outside the scope, first run `grow-loop pack scope --id <ID> --add <file> --reason "<the human's words>"`. `retry` starts over, and `approve` is for finished code.
-- **`OUT_OF_SCOPE_CHANGE`.** Show the files. `expand` adds them to the scope, `revert` follows undoing them, and `ignore` means they came from outside this package.
-- **`INFRA_BLOCKED`.** Fix the environment, such as an executable moved by an app update, or switch executors.
+When you report progress, paste the output of `grow-loop report`. Do not state counts it does not contain. When you cite another number, name the command that printed it.
 
 ### Step 3 — Run verification before review
 
-Run `grow-loop verify` and read the logs before any repair. For an environment failure, run `grow-loop verify --mark-env "<reason>"` before the repair dispatch. Use `grow-loop record verify --failed --summary "<reason>"` for failures outside the commands. Use `grow-loop record verify --passed --allow-self-report` only when the human accepted a manual check.
-
-For bug fixes, trace the failure to its cause using reproduction, logs or code. Recheck the original failure conditions and affected normal paths after repair, including the guarantees carried from the plan into `preserve_behaviors`. Report missing evidence and residual risk. Never weaken checks or hide errors to pass verification.
-
-Loop runs the configured verification suite, including any baseline. Avoid a duplicate full build during implementation. Reproduce issues and gather any criterion-specific evidence still needed. Reviewers should inspect the latest verification logs and recheck gaps independently. A missing check cannot be counted as passed.
+Run `grow-loop verify` and read the logs before any repair. For an environment failure, run `grow-loop verify --mark-env "<reason>"` before the repair dispatch. Record failures found outside the commands with `grow-loop record verify --failed --summary "<reason>"`. Use `grow-loop record verify --passed --allow-self-report` only when the human accepted a manual check. Never weaken checks or hide errors to pass verification.
 
 ### Step 4 — Close the package with read-only review
 
-Check that findings identify a location, trigger, consequence and supporting evidence. Prioritize by impact and likelihood within the current round’s scope. Keep configured blocking thresholds and closure rules unchanged. Do not impose a findings quota.
+Run `grow-loop dispatch --stage review`.
 
-Run `grow-loop dispatch --stage review`. The report gives a result for each acceptance criterion; a report missing one is sent back. Do not write the review yourself: a report recorded as `self` is refused. If an adapter returns no `final_md`, save the reviewer's report and run `grow-loop record review --report <report.md> --reviewer <instance>`. Fix a rejected report and resubmit. When the review leaves a trade-off to the human, the package stops at `CHOICE_NEEDED` (「要你定」): paste the question as it is and record the human's pick with `grow-loop answer`. If a blocking finding is plainly wrong, withdraw it before dispatching the repair with `grow-loop review withdraw --finding <n> --reason "<why>" --missing-locator` (its file does not exist) or `--diff-quote <file>` (lines from this package's changes that answer it); the human sees every withdrawal in the report. A later review gives each problem the last one left a `fixed` or `open` verdict in `prior`. [Report format](docs/ADAPTER-SPEC.md#closing-review-reports)
+- Never write the review yourself; a report recorded as `self` is refused.
+- If an adapter returns no `final_md`, save the reviewer's own report and run `grow-loop record review --report <report.md> --reviewer <instance>`. Fix a rejected report and resubmit it.
+- If a blocking finding is plainly wrong, withdraw it before the repair dispatch with `grow-loop review withdraw --finding <n> --reason "<why>"` plus `--missing-locator` or `--diff-quote <file>`.
+
+[Review rules](docs/LOOP-RULES.md#4-closing-review)
 
 ### Step 5 — Keep the lesson book
 
-Lessons are Chinese cards, one rule each. Project cards live in `loop-lessons/` and go into the package commit with the code; look over new cards in the diff before committing. A blocking review finding with a `rule` becomes a card by itself; failed builds and tests do not. When the human says to remember something (「记住」「记下来」), write a card: `grow-loop lesson add --title "<什么情况>" --do "<要怎么做>" --why "<为什么>" --files "<patterns>" --human "<their words>"`. When the report lists cards under 「等你点头共用」, ask the human. On a yes, run `grow-loop lesson share --id <ID> --human "<their words>"`. Retire a rule with `grow-loop lesson disable --id <ID> --reason "<why>"`. [Rules](docs/LOOP-RULES.md#5-lessons)
+Lessons are Chinese cards in `loop-lessons/`, committed with the package; look over new cards in the diff before committing. When the human says to remember something (「记住」「记下来」), run `grow-loop lesson add --title "<什么情况>" --do "<要怎么做>" --why "<为什么>" --files "<patterns>" --human "<their words>"`. Share a card listed under 「等你点头共用」 only after the human agrees, with `grow-loop lesson share --id <ID> --human "<their words>"`. [Rules](docs/LOOP-RULES.md#5-lessons)
 
 ### Step 6 — Apply approved changes during the loop
 
-When the human changes the core ideas, have grow-me update the plan and export it again, then run `grow-loop ideas --handoff <task.manifest.json> --reason "<their words>"`; the report lists packages finished under the old version. After the human approves, use `grow-loop pack insert`, `grow-loop pack tier`, or `grow-loop pack scope`. Send a finding to a later package with `grow-loop forward`, and track out-of-scope work with `grow-loop todo add`. [Examples](README.md#中途改动)
+When the human changes the core ideas, have grow-me update and export the plan, then run `grow-loop ideas --handoff <task.manifest.json> --reason "<their words>"`. After the human approves, use `pack insert`, `pack tier`, or `pack scope`. Send a finding to a later package with `forward`, and track out-of-scope work with `todo add`. [Examples](README.md#中途改动)
 
 ### Step 7 — Check external commits before local closure
 

@@ -93,6 +93,23 @@ function classify(tool, text, timedOut) {
   return error(label + ' 未返回完整结果，请检查版本、登录与服务状态。');
 }
 
+// Keep only what the CLI says about its own failure: plain-text lines and error events.
+// Replies and tool output can quote 401, quota or permission text from the work itself.
+// Same rule as extractCliErrorText in adapters/base.mjs, which Daysill does not ship.
+function cliErrorText(stdout) {
+  return String(stdout ?? '').split(/\r?\n/).flatMap((raw, index) => {
+    const line = raw.trim();
+    if (!line) return [];
+    // The first line of a truncated tail is usually the end of a JSON event.
+    if (!line.startsWith('{')) return index === 0 && line.endsWith('}') ? [] : [line];
+    try {
+      const e = JSON.parse(line);
+      return /error|fail/i.test(`${e.type ?? ''} ${e.subtype ?? ''} ${e.event ?? ''}`) ||
+        e.error || e.result?.error || e.is_error === true ? [line] : [];
+    } catch { return []; }
+  }).join('\n');
+}
+
 function policyFile(cwd, extension, content) {
   const file = path.join(cwd, 'review-' + hash(content).slice(0,20) + '.' + extension);
   try { fs.writeFileSync(file, content, { flag: 'wx', mode: 0o600 }); }
@@ -266,7 +283,7 @@ export async function runAgent(options) {
   if (!result.ok && !result.timedOut && resumeSessionId &&
       /(?:no (?:conversation|session|thread) found|unknown session|(?:session|thread|conversation)[^\r\n]{0,160}(?:not found|does not exist|expired))/i.test(result.stderr))
     throw error('原会话已失效，请核对改动后用 --fresh。', 'cli_resume');
-  if (!result.ok) throw classify(tool, result.stderr + '\n' + result.stdout, result.timedOut);
+  if (!result.ok) throw classify(tool, result.stderr + '\n' + cliErrorText(result.stdout), result.timedOut);
   const lines = () => result.stdout.trim().split(/\r?\n/).flatMap(raw => {
     const line = raw.trim();
     // Permit only benign version notices. Unknown text or broken events may hide an error or tool call.
@@ -284,6 +301,6 @@ export async function runAgent(options) {
     if (cause.reviewMessage) throw cause;
     // Malformed answers and raw diagnostics must never become a review.
   }
-  if (typeof output?.text !== 'string' || !output.text.trim()) throw classify(tool, result.stderr + '\n' + result.stdout);
+  if (typeof output?.text !== 'string' || !output.text.trim()) throw classify(tool, result.stderr + '\n' + cliErrorText(result.stdout));
   return { ...output, version, transport: 'native' };
 }
