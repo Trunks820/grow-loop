@@ -165,7 +165,7 @@ function practiceHome(out) {
 
 function cli(out, ...args) {
   const result = spawnSync(process.execPath, [CLI, ...args, '--repo', out], {
-    encoding: 'utf8', env: { ...process.env, GROW_LOOP_STATE_DIR: '', GROW_LOOP_HOME: practiceHome(out) }
+    encoding: 'utf8', env: { ...process.env, GROW_LOOP_STATE_DIR: '.loop', GROW_LOOP_HOME: practiceHome(out) }
   });
   let json = null;
   try {
@@ -253,6 +253,7 @@ function setup(name, out) {
   if (init.status !== 0) throw new Error(`grow-loop init 失败：${init.stderr}`);
   const configPath = init.json.files.config;
   const config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+  config.lessons = { ...config.lessons, project_dir: 'loop-lessons' };
   const tools = scenario.tools ?? {};
   // Keep the simulated reviewer separate from the developer, including its
   // executable identity. This entry point always uses the review script branch.
@@ -440,7 +441,8 @@ function showEvents(out, flags) {
   const file = path.join(out, '.loop', 'events.jsonl');
   const types = typeof flags.types === 'string' ? new Set(flags.types.split(',')) : null;
   // Keep dispatch telemetry out of the default decision history.
-  const hidden = new Set(['dispatch_dry_run', 'dispatch_started', 'dispatch_finished', 'self_run_recorded', 'loop_initialized', 'preflight_evaluated']);
+  const hidden = new Set(['dispatch_dry_run', 'dispatch_started', 'dispatch_finished', 'self_run_recorded', 'loop_initialized',
+    'preflight_evaluated', 'log_retention_recorded', 'logs_delivered', 'logs_cleaned']);
   let events = fs.readFileSync(file, 'utf8').split(/\r?\n/).filter(Boolean).map((line) => JSON.parse(line))
     .filter((event) => types ? types.has(event.type) : !hidden.has(event.type));
   if (flags.last) events = events.slice(-Number(flags.last));

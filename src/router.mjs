@@ -5,6 +5,7 @@ import { appendEvent, expandPackScope, invalidateSession, readEvents, readJsonSa
 import { buildRedactor } from './redact.mjs';
 import { repoRelativePath } from './scope-paths.mjs';
 import { packFillSteps, packNeeds } from './handoff.mjs';
+import { ambiguityGate, pendingQuestions, questionGroups, refreshQuestions } from './question-scope.mjs';
 import { parseBlockedParts, taskBriefWarnings } from './task-builder.mjs';
 import { getVerificationCommands } from './verify.mjs';
 import { ALLOWED_GATE_REASONS, createGate, PREFLIGHT_GATE_REASONS } from './gate.mjs';
@@ -267,27 +268,15 @@ export function startOrAdvanceActivePack(ctx, packId = null) {
     }
 
     // Check open ambiguity / external effects gates before dispatching
-    if (
-      Array.isArray(packDef.open_questions) &&
-      packDef.open_questions.length > 0 &&
-      !packDef.ambiguity_resolved &&
-      !pack.resolved_gates[ALLOWED_GATE_REASONS.AMBIGUITY]
-    ) {
+    const [pending] = pendingQuestions(state, pack, questionGroups(manifest).get(activeId));
+    if (pending) {
       pack.status = 'PAUSED_FOR_HUMAN';
-      pack.gate = createGate(
-        ALLOWED_GATE_REASONS.AMBIGUITY,
-        `${activeId} 开工前还有没回答的需求问题。`,
-        {
-          questions: packDef.open_questions,
-          recommended_action: 'answer_and_resume',
-          allowed_resume_actions: ['approve', 'abort']
-        }
-      );
+      pack.gate = ambiguityGate(pack, pending);
       appendEvent(stateDir, config, {
         type: 'gate_paused',
         pack_id: activeId,
         gate_reason: ALLOWED_GATE_REASONS.AMBIGUITY,
-        questions: packDef.open_questions
+        ...pending
       });
       saveState(stateDir, state);
       return buildNextDirective(ctx, pack, packDef);
@@ -512,7 +501,7 @@ export function priorReviewItems(ctx, pack) {
 
 // After the first review, later reviews (tier2's included) check only open and newly introduced issues.
 export function isClosureReview(pack, budgets) {
-  return budgets.round2NonDivergent && (pack.review_rounds ?? 0) >= 1;
+  return !pack.review_changed_questions && budgets.round2NonDivergent && (pack.review_rounds ?? 0) >= 1;
 }
 
 // Reviews are budgeted per tier, so an escalated tier gets its own reviews. A package recorded
@@ -998,6 +987,7 @@ export function recordVerifyOutcome(ctx, payload) {
   if (payload.baseline) pack.last_passed_baseline_failures = payload.baseline.failures;
   else delete pack.last_passed_baseline_failures;
   if (budgets.reviewMode === 'none') {
+    delete pack.review_changed_questions;
     pack.status = 'READY_TO_COMMIT';
     pack.passed_by = { kind: 'no_review', implement_run_id: pack.last_run_id ?? null };
     saveState(stateDir, state);
@@ -1123,6 +1113,9 @@ function recordReviewResult(ctx, payload) {
   const budgets = getBudgets(config);
   // The problems this review answers in prior, read before the review changes them.
   const priorItems = priorReviewItems(ctx, pack);
+  if (pack.review_changed_questions && pack.status !== 'REVIEW') {
+    throw new Error('需求问题已变化，请先完成重新验证。');
+  }
   if (payload.reportPath && (pack.status !== 'REVIEW' ||
     (payload.reviewRound !== undefined && payload.reviewRound !== pack.review_rounds + 1))) {
     throw new Error(`Pack ${pack.id} is no longer awaiting this review. Check "grow-loop next" before recording a report.`);
@@ -1156,6 +1149,7 @@ function recordReviewResult(ctx, payload) {
   const tierRound = getTierReviews(pack, tier) + 1;
   pack[`${tier}_reviews`] = tierRound;
   pack.review_rounds += 1;
+  delete pack.review_changed_questions;
   const acceptance = Array.isArray(payload.acceptance) ? redactor.redactValue(payload.acceptance) : null;
   // A criterion that failed or lacks evidence blocks the package, listed before the reviewer's own findings.
   const acceptanceSeverity = blockingSeverities.has('HIGH') ? 'HIGH' : blockingSeverities.values().next().value ?? 'HIGH';
@@ -1450,6 +1444,9 @@ export function withdrawFinding(ctx, { packId, index, reason, missingLocator, qu
 export function recordCommitOutcome(ctx, payload) {
   const { stateDir, config, state } = ctx;
   const pack = getWritablePack(ctx, payload.packId);
+  if (pack.questions_changed || pack.review_changed_questions) {
+    throw new Error('需求问题已变化，请先按 grow-loop next 完成验证和审查。');
+  }
   const packDef = getPackDef(ctx.manifest, pack.id);
   if (pack.gate?.reason === ALLOWED_GATE_REASONS.EXTERNAL_COMMIT) return buildNextDirective(ctx, pack, packDef);
   const changedFiles = readCommitFiles(state.repo_dir, payload.sha);
@@ -1635,6 +1632,15 @@ export function resumeFromGate(ctx, { packId, action, decision, instance }) {
   const packDef = getPackDef(manifest, pack.id);
   const act = String(action || 'approve').toLowerCase();
   const gateReason = prevGate?.reason || 'UNKNOWN';
+  if (gateReason === 'AMBIGUITY' && act !== 'abort') {
+    if (act !== 'approve' || typeof decision !== 'string' || !decision.trim()) {
+      throw new Error('请用 approve 和非空的 --decision 记录人的回答，或用 abort 终止。');
+    }
+    const [pending] = pendingQuestions(state, pack, questionGroups(manifest).get(pack.id));
+    if (prevGate.question_scope && pending?.question_scope.key !== prevGate.question_scope.key) {
+      throw new Error('问题或适用范围已变，请运行 grow-loop next 查看当前问题。');
+    }
+  }
   if (gateReason === ALLOWED_GATE_REASONS.CHOICE_NEEDED && act !== 'abort') return answerChoice(ctx, pack, act, decision);
   const redactor = buildRedactor(config?.redaction?.extra_patterns || []);
   const at = new Date().toISOString();
@@ -1784,9 +1790,23 @@ export function resumeFromGate(ctx, { packId, action, decision, instance }) {
 
   // Default: approve
   pack.resolved_gates = pack.resolved_gates || {};
-  if (prevGate?.reason) {
+  if (gateReason === 'AMBIGUITY' && prevGate.question_scope?.pack_ids.length > 1) {
+    (pack.decisions ??= []).push({
+      gate_reason: gateReason, action: act, decision: redactor.redactString(decision), at,
+      question_scope: prevGate.question_scope, ...questions
+    });
+    // Another --pack may already have paused on this very question.
+    for (const id of prevGate.question_scope.pack_ids) {
+      const other = state.packs[id];
+      if (other === pack || other?.gate?.question_scope?.key !== prevGate.question_scope.key) continue;
+      other.status = other.gate.resume_status ?? 'PENDING';
+      other.gate = null;
+      refreshQuestions(state, other, manifest);
+    }
+  } else if (prevGate?.reason) {
     pack.resolved_gates[prevGate.reason] = {
       approved_at: at,
+      ...(prevGate.question_scope && { question_scope: prevGate.question_scope }),
       decision: redactor.redactString(decision || ''),
       ...(approvedPosition && { base_commit: approvedPosition.head, base_branch: approvedPosition.branch }),
       ...questions
@@ -1819,6 +1839,13 @@ export function resumeFromGate(ctx, { packId, action, decision, instance }) {
   }
 
   // If resuming a preflight gate, re-check any remaining preflight gates (AMBIGUITY / EXTERNAL_EFFECT)
+  if (gateReason === 'AMBIGUITY' && prevGate.resume_status) {
+    pack.status = prevGate.resume_status;
+    refreshQuestions(state, pack, manifest);
+    saveState(stateDir, state);
+    return { outcome: pack.gate ? 'paused_next_gate' : 'approved', pack_id: pack.id, status: pack.status,
+      ...(pack.gate && { question: buildQuestion(ctx, pack) }) };
+  }
   if (PREFLIGHT_GATE_REASONS.has(prevGate?.reason) && packDef) {
     pack.status = 'PENDING';
     saveState(stateDir, state);

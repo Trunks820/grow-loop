@@ -1,26 +1,47 @@
 import fs from 'node:fs';
+import { reconcileQuestionScopes, refreshQuestions } from './question-scope.mjs';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { buildRedactor, defaultRedactor } from './redact.mjs';
 import { dependencyGraph, selectActivePack, validateDependencies } from './schedule.mjs';
 
 import { ensureDir, writeJsonAtomic } from './io.mjs';
+import { projectWorkspace } from './workspace.mjs';
 export { ensureDir, writeJsonAtomic };
 export const DEFAULT_STATE_DIR_NAME = '.loop';
 
-/**
- * Resolve state directory:
- * 1. Explicit --state-dir flag
- * 2. GROW_LOOP_STATE_DIR env var
- * 3. Default <repo>/.loop (colocated with repo/worktree for lossless cross-harness handoff)
- */
-export function resolveStateDir(repoDir, explicitStateDir) {
+function sameDirectory(left, right) {
+  return path.relative(fs.realpathSync.native(left), fs.realpathSync.native(right)) === '';
+}
+
+function resolveWorkspace(repoDir, explicitStateDir) {
   const baseRepo = path.resolve(repoDir || process.cwd());
   const raw = explicitStateDir || process.env.GROW_LOOP_STATE_DIR;
+  let stateDir;
   if (raw) {
-    return path.isAbsolute(raw) ? path.resolve(raw) : path.resolve(baseRepo, raw);
+    stateDir = path.resolve(baseRepo, raw);
+  } else {
+    const { loopDir } = projectWorkspace(baseRepo);
+    const legacy = path.join(baseRepo, DEFAULT_STATE_DIR_NAME);
+    const candidates = [loopDir, legacy].filter(dir => fs.existsSync(getStatePaths(dir).statePath));
+    if (candidates.length > 1 && !sameDirectory(loopDir, legacy)) {
+      throw new Error('Both the Grow workspace and .loop contain state. Choose one with --state-dir: ' + candidates.join(' or '));
+    }
+    stateDir = candidates[0] || loopDir;
   }
-  return path.join(baseRepo, DEFAULT_STATE_DIR_NAME);
+  // Validate before init (including --force) can replace any file.
+  const missing = Symbol();
+  const state = readJsonSafe(getStatePaths(stateDir).statePath, missing);
+  if (state === missing) return { stateDir, state: null };
+  if (typeof state?.repo_dir !== 'string' || !path.isAbsolute(state.repo_dir)
+    || !fs.existsSync(state.repo_dir) || !sameDirectory(baseRepo, state.repo_dir)) {
+    throw new Error('Workspace state does not match this repository. Check --repo and --state-dir.');
+  }
+  return { stateDir, state };
+}
+
+export function resolveStateDir(repoDir, explicitStateDir) {
+  return resolveWorkspace(repoDir, explicitStateDir).stateDir;
 }
 
 export function getStatePaths(stateDir) {
@@ -267,6 +288,7 @@ export function syncManifestIntoState(state, manifest) {
       state.packs[p.id].title = p.title || state.packs[p.id].title;
       state.packs[p.id].risk = p.risk || state.packs[p.id].risk;
     }
+    if (state.packs[p.id].questions_changed) refreshQuestions(state, state.packs[p.id], manifest);
   }
   state.pack_order = order;
   const restart = ['COMPLETED', 'IDLE'].includes(state.loop_status)
@@ -399,6 +421,7 @@ export function writeManifestWithReason(ctx, manifest, reason, source, details) 
   const changes = pending?.changes || describeManifestChanges(previous, manifest, config);
   if (!alreadyWritten) writeJsonAtomic(paths.manifestPath, manifest);
   appendEvent(stateDir, config, { type: 'manifest_changed', source, reason: reason.trim(), changes, ...(details && { details }) });
+  reconcileQuestionScopes(state, previous, manifest);
   syncManifestIntoState(state, manifest);
   saveState(stateDir, state);
   // A new snapshot marks the audited change as fully applied.
@@ -427,18 +450,17 @@ export function expandPackScope(ctx, packDef, files, reason, details) {
 }
 
 export function loadWorkspace(repoDir, explicitStateDir, options) {
-  const stateDir = resolveStateDir(repoDir, explicitStateDir);
+  const { stateDir, state } = resolveWorkspace(repoDir, explicitStateDir);
   const paths = getStatePaths(stateDir);
   const config = readJsonSafe(paths.configPath);
   const manifest = readManifest(paths.manifestPath);
-  const state = readJsonSafe(paths.statePath);
   if (!config || !manifest || !state) {
     throw new Error(
       `grow-loop state not initialized in "${stateDir}". Run "grow-loop init --profile <standard-test|live-smoke>" first.`
     );
   }
   const { snapshot, pending } = checkManifest(paths, manifest, config, options);
-  if (!snapshot) writeJsonAtomic(paths.manifestSnapshotPath, manifest);
+  if (!snapshot && !options?.readOnly) writeJsonAtomic(paths.manifestSnapshotPath, manifest);
   syncManifestIntoState(state, snapshot || manifest);
   return { stateDir, paths, config, manifest, state, manifestChange: pending };
 }

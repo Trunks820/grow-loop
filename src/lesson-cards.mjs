@@ -3,10 +3,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { appendEvent, ensureDir, getStatePaths, readEvents, readJsonSafe } from './state.mjs';
 import { buildRedactor, maskSecretLines } from './redact.mjs';
+import { projectWorkspace } from './workspace.mjs';
 
 // A lesson is one Markdown card: a few property lines for grow-loop, then the text for people.
-// Project cards live in the repository and are committed with the code; shared cards live in one
-// folder on this machine. Every command reads the files again, so a hand edit takes effect at once.
+// Existing team books stay in place. New project books are private to one worktree.
 
 export const DEFAULT_PROJECT_DIR = 'loop-lessons';
 export const MAX_SELECTED = 5;
@@ -30,9 +30,15 @@ function sharedDirectory() {
 
 export function lessonDirs(ctx) {
   const configured = ctx.config?.lessons?.project_dir;
-  const projectRel = (typeof configured === 'string' && configured.trim() ? configured.trim() : DEFAULT_PROJECT_DIR)
+  const repo = ctx.state.repo_dir;
+  const custom = typeof configured === 'string' && configured.trim();
+  if (!custom && !fs.statSync(path.join(repo, DEFAULT_PROJECT_DIR), { throwIfNoEntry: false })?.isDirectory()) {
+    const { lessonsDir } = projectWorkspace(repo);
+    return { projectDir: lessonsDir, projectRel: displayShared(lessonsDir), sharedDir: sharedDirectory() };
+  }
+  const projectRel = (custom || DEFAULT_PROJECT_DIR)
     .replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/+$/, '');
-  return { projectDir: path.resolve(ctx.state.repo_dir, projectRel), projectRel, sharedDir: sharedDirectory() };
+  return { projectDir: path.resolve(repo, projectRel), projectRel, sharedDir: sharedDirectory() };
 }
 
 // Repository-relative paths in the project lesson folder, which every package may change.

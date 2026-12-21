@@ -6,7 +6,7 @@
 
 ## 1. Executor Instances
 
-In `.loop/config.json`, `executors` maps **instance IDs** rather than vendor names. The same CLI binary can appear multiple times with different models, reasoning effort, sandboxes, or accounts:
+In the `config.json` returned by `grow-loop init`, `executors` maps **instance IDs** rather than vendor names. The same CLI binary can appear multiple times with different models, reasoning effort, sandboxes, or accounts:
 
 ```json
 {
@@ -189,13 +189,19 @@ export const myAdapter = {
       exit_code: 0,
       elapsed_seconds: 12.3,
       session_id: 'optional-native-session-id',
-      usage: { input_tokens: 0, output_tokens: 0 },
+      usage: { input_tokens: 120, output_tokens: 15 }, // null when no counters were reported
       final_md: null,      // path to the final Markdown message, when available
       infra_error: null   // See Infrastructure Error Normalization
     }, redactor);
   }
 };
 ```
+
+### Usage reporting
+
+Keep the original counters in the run receipt. For ACP use the optional prompt response usage only. Context occupancy from a session update cannot measure billed input. Auto and ACP keep only recognized, nonnegative integer counters. Missing counters remain unknown. DSH sums per-message counters and flags fields reported by only some messages.
+
+The `dispatch_finished` event carries a compact `token_usage` snapshot for the progress report. Evidence can also use older run receipts. Both reports treat Codex, native agy and ACP session totals as cumulative and compare snapshots only within the same package, role, instance and session. A requested resume without a matching baseline cannot establish an increment. Codex non-cached input is the input increment less the cache-read increment. The reports keep other providers' input conventions separate.
 
 ### Dispatch state and resume
 

@@ -4,6 +4,7 @@ import { checkDependencies, selectActivePack } from './schedule.mjs';
 import { buildShellStatus } from './shell-api.mjs';
 import { getPackDef, getRepairRounds, getTierReviews, passedByLabel } from './router.mjs';
 import { summarizeLessons } from './lesson-cards.mjs';
+import { tokenSummary, usageRows } from './token-usage.mjs';
 
 const PHASE_LABELS = {
   PENDING: '没开始',
@@ -97,7 +98,7 @@ function timingLines(packs, events) {
  * ledger: state.json, events.jsonl, the acknowledged manifest snapshot, lesson cards and tech debt.
  * Per-package counts use the cumulative counters in state.json, so they never go backwards.
  */
-export function buildProgressReport(ctx) {
+export function buildProgressReport(ctx, { brief = false } = {}) {
   const { state, stateDir, config } = ctx;
   const paths = getStatePaths(stateDir);
   const redactor = buildRedactor(config?.redaction?.extra_patterns || []);
@@ -105,6 +106,7 @@ export function buildProgressReport(ctx) {
   const show = (value) => redactor.redactString(String(value ?? ''));
   // Edits to manifest.json count only after they are acknowledged.
   const manifest = readManifest(paths.manifestSnapshotPath) ?? ctx.manifest;
+  if (brief) return briefReport({ ...ctx, manifest }, show);
   const events = readEvents(paths.eventsPath);
   const shell = buildShellStatus(ctx);
   const aborted = state.loop_status === 'ABORTED';
@@ -173,6 +175,7 @@ export function buildProgressReport(ctx) {
     `- 返工：共 ${totalReworks} 次（loop 让执行者回头修的轮数）；审查共 ${totalReviews} 轮`,
     `- 机器验证：${verifyLine}`,
     ...timingLines(packs, events),
+    ...tokenSummary(usageRows(events)),
     `- 完成说明缺段：${notes.length ? notes.join('、') : '无'}`,
     `- 待办 ${shell.pending.open_todos} 条，没修的技术债 ${techDebt} 条（本轮一起修 ${shell.pending.in_round_tech_debt} 条）`,
     `- 丢弃的旧派单结果：${staleDrops ? `${staleDrops} 次（派单已被取代，结果没记）` : '无'}`,
@@ -190,6 +193,53 @@ export function buildProgressReport(ctx) {
     ...coreIdeaLines(manifest, packs, show),
     `以上数字由 \`grow-loop report\` 从 state.json、events.jsonl、manifest.snapshot.json、${show(shell.lessons.project_dir)}/ 里的卡片和 tech-debt.json 算出。`
   ];
+  return lines.join('\n') + '\n';
+}
+
+// Chat uses bounded ledger facts. Full questions and their options stay in the shell API.
+function briefReport(ctx, show) {
+  const { state } = ctx;
+  const { now, packs, pending, core_ideas: ideas, question } = buildShellStatus(ctx);
+  const done = packs.filter(p => p.status === 'COMMITTED');
+  const external = done.filter(p => p.completed_externally && !p.commit).length;
+  const total = `已完成 ${done.length}/${packs.length} 包` + (external ? `（外部 ${external}）` : '');
+  const compact = (text, n) => {
+    const chars = Array.from(show(text).replace(/\s+/g, ' ').trim());
+    return chars.length > n ? chars.slice(0, n - 1).join('') + '…' : chars.join('');
+  };
+  const lines = [];
+  const active = state.packs[state.active_pack_id ?? selectActivePack(state, ctx.manifest)];
+  const finished = ['COMPLETED','ABORTED'].includes(state.loop_status);
+  if (question) lines.push(`${question.options?.length ? '待你决定' : '待处理'} · ${compact(question.title, 42)}`);
+  if (finished) {
+    lines.push(state.loop_status === 'ABORTED' ? `已终止 · ${total}` : total);
+    const verified = state.pack_order.filter(id => {
+      const p = state.packs[id];
+      return p.status === 'COMMITTED' && p.last_verify?.source === 'cli' && p.last_verify.passed;
+    }).length;
+    const reviewed = done.filter(p => p.passed_by?.kind === 'review' && !p.passed_by.changed_after_review?.length).length;
+    lines.push(`实跑验证通过 ${verified} 包 · 审查通过 ${reviewed} 包`);
+    const debt = readJsonSafe(ctx.paths.techDebtJsonPath, {items:[]}).items.filter(i => i.status !== 'FIXED').length;
+    lines.push(`返修 ${state.pack_order.reduce((n,id) => n + getRepairRounds(state.packs[id]), 0)} 次 · 待办 ${pending.open_todos} 条 · 技术债 ${debt} 条`);
+  } else {
+    const id = active ? compact(active.id, 14) : '';
+    const title = active && active.title !== active.id && !question ? ' ' + compact(active.title, 18) : '';
+    lines.push([total, id + title, question ? '' : label(now.phase)].filter(Boolean).join(' · '));
+    if (active && !question && ['REVIEW','COMMIT'].includes(now.phase)) {
+      const verify = active.last_verify;
+      const result = verify?.passed ? (verify.source === 'cli' ? '实跑验证通过' : '验证自报通过') : '';
+      const by = active.passed_by;
+      const review = by?.changed_after_review?.length ? '审查后有改动' :
+        ({review:'审查通过', human:'人工放行', no_review:'未审查'})[by?.kind];
+      const line = [result, review].filter(Boolean).join(' · ');
+      if (line) lines.push(line);
+    }
+  }
+  if (ideas?.stale_packs.length) {
+    const ids = ideas.stale_packs;
+    const list = ids.length <= 3 && ids.join('、').length <= 20 ? ids.map(id => compact(id, 20)).join('、') : ids.length + ' 个包';
+    lines.push(`核心想法 v${ideas.version}${ideas.confirmed ? '' : '（未确认）'} · ${list} 按旧版完成。`);
+  }
   return lines.join('\n') + '\n';
 }
 

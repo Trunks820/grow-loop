@@ -9,6 +9,7 @@ import { identifyHost } from './host.mjs';
 import { discoverInstalled } from './discovery.mjs';
 import { agentInfo } from './run-agent.mjs';
 import { canCheckGaps } from './catalog.mjs';
+import { runBoundedCommand } from './cli.mjs';
 
 function toolName(name) {
   const id = name?.toLowerCase().replace(/\.(exe|com|cmd|bat)$/, '');
@@ -29,12 +30,12 @@ function localFile(command) {
 
 // Only return a version number. Neither CLI diagnostics nor account details belong in a choice.
 // Models are listed for discovery only, so a catalog change never alters a fingerprint.
-async function inspectLocalTool(entry, command, timeoutMs, withModels) {
+async function inspectLocalTool(entry, command, timeoutMs, withModels, withEfforts) {
   try {
     const adapter = getAdapter(entry.adapter);
     const [probe, models] = await Promise.all([
       adapter.probe(entry.tool, { executable: command }, { timeoutMs }),
-      withModels && adapter.listModels ? adapter.listModels({ executable: command }, { timeoutMs }) : null
+      withModels && adapter.listModels ? adapter.listModels({ executable: command }, { timeoutMs, withEfforts }) : null
     ]);
     const version = probe.cli_version?.match(/\b(\d+\.\d+\.\d+(?:-(?:alpha|beta|rc|dev)\.?\d*)?)\b/i)?.[1];
     if (!version) {
@@ -44,7 +45,10 @@ async function inspectLocalTool(entry, command, timeoutMs, withModels) {
     }
     entry.cli_status = 'ok';
     entry.version = version;
-    entry.models = models;
+    if (withEfforts && entry.tool === 'codex' && models) {
+      entry.models = models.map(m => m.model);
+      entry.efforts = models;
+    } else entry.models = models;
     entry.auth_status = probe.auth_status === 'configured_unverified' ? 'unknown' : probe.auth_status;
     entry.adapter_read_only = probe.capabilities.read_only;
     if (entry.auth_status === 'missing') entry.excluded = 'not_logged_in';
@@ -139,20 +143,33 @@ export async function probeLocalReview(options = {}) {
       entry.adapter = 'auto';
       entry.adapter_read_only = true;
     }
+    // Me's one-shot gap check can start the host's canonical driver afresh.
+    // A second name for the same executable never makes it another tool.
+    const sameHost = tool === host.tool;
     if (!host.tool) entry.excluded = 'host_unknown';
-    else if (tool === host.tool || (file && file.id === hostFile?.id)) entry.excluded = 'current_host';
+    else if (sameHost ? options.purpose !== 'gap' || !canCheckGaps(tool) || !command || entry.detection_only
+      : file && file.id === hostFile?.id) entry.excluded = 'current_host';
     else if (!file) entry.excluded = 'not_found';
     else if (command && (command.includes('*') || !dirs.some((dir) => path.relative(dir, path.dirname(command)) === ''))) entry.excluded = 'unsafe_path';
     else if (seen.has(file.id)) entry.excluded = 'duplicate';
     else if (instance === host.instance_id || instance === 'self') entry.excluded = 'same_instance';
     else if (selected && tool !== selected) entry.excluded = 'not_selected';
-    if (file && entry.excluded !== 'not_selected') seen.add(file.id);
+    if (file && entry.excluded !== 'not_selected' && !(options.purpose === 'gap' && entry.excluded === 'current_host'))
+      seen.add(file.id);
     return entry;
   });
   await Promise.all(tools.map(async (entry, index) => {
-    if (entry.excluded || entry.detection_only || entry.adapter === 'acp' || entry.check_on_use) return;
+    if (entry.excluded || entry.detection_only || entry.adapter === 'acp') return;
     const { command, file } = resolved[index];
-    await inspectLocalTool(entry, command, timeoutMs, !selected);
+    const menu = !selected && options.withEfforts === true;
+    if (!entry.check_on_use) await inspectLocalTool(entry, command, timeoutMs, !selected, menu);
+    if (menu && !entry.excluded && ['claude', 'agy'].includes(entry.tool)) {
+      const help = await runBoundedCommand(command, ['--help'], { timeoutMs, exactExecutable: true,
+        env: { ...process.env, AGY_CLI_DISABLE_AUTO_UPDATE: '1' } });
+      const list = help.ok && (help.stdout + '\n' + help.stderr)
+        .match(/--effort\b[^\n]{0,120}\s*\(([a-z,| ]+)\)/i);
+      if (list) entry.efforts = [{ model: '*', levels: list[1].split(/[,|]/).map(s => s.trim()) }];
+    }
     if (localFile(command)?.stamp !== file.stamp) entry.excluded = 'executable_changed';
   }));
   // Bind to a session where the host supplies one. Never return its ID or a local path.

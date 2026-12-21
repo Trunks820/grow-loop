@@ -119,9 +119,17 @@ function policyFile(cwd, extension, content) {
   return file;
 }
 
-export function singleArgs(tool, model, cwd, role = 'gap') {
+export function singleArgs(tool, model, cwd, role = 'gap', effort) {
   const name = model === 'default' ? '' : model;
-  return textDrivers.get(tool).args({ role, model: name, modelArgs: name ? ['--model', name] : [],
+  const modelArgs = name ? ['--model', name] : [];
+  if (effort) {
+    if (role !== 'gap' || !['codex','claude','agy'].includes(tool) ||
+        !['none','minimal','low','medium','high','xhigh','max','ultra'].includes(effort))
+      throw error('此工具不支持所选思考强度。', 'cli_version', true);
+    if (tool === 'codex') modelArgs.push('-c', 'model_reasoning_effort="' + effort + '"');
+    else modelArgs.push('--effort', effort);
+  }
+  return textDrivers.get(tool).args({ role, model: name, modelArgs,
     policy: (ext, text) => policyFile(cwd, ext, text) });
 }
 
@@ -225,8 +233,7 @@ function workspaceSpec({ tool, role, model, resumeSessionId, runDir }, flags) {
   return null;
 }
 
-function workspaceResult(tool, lines) {
-  const events = lines();
+function workspaceResult(tool, events) {
   const last = events.at(-1);
   if (events.some(e => e.event === 'error' || e.type === 'error' || e.is_error || e.result?.denied_actions?.length))
     throw error('工具报告了错误或权限申请被拒，未采纳本次结果。');
@@ -241,6 +248,8 @@ function workspaceResult(tool, lines) {
 
 export async function runAgent(options) {
   const { tool, cwd, role, model, prompt, signal, timeoutMs = 120000, onSubmit, resumeSessionId } = options;
+  if (role === 'gap' && resumeSessionId != null)
+    throw error('查漏只能使用新会话。', 'cli_permission', true);
   if (!['gap','digest','review','implement'].includes(role) || !prompt?.trim() ||
       model && !/^[\w][\w.:/+-]{0,95}$/.test(model)) throw error('请核对任务、角色和模型。');
   const workspace = role === 'implement' || role === 'review';
@@ -260,7 +269,7 @@ export async function runAgent(options) {
     try {
       const result = await runAcp(route, {
         cwd, env, model, signal, prompt, resumeSessionId, timeoutMs,
-        effort: options.effort, readOnly: role !== 'implement', noTools: !workspace,
+        effort: options.effort, readOnly: role !== 'implement', noTools: !workspace, onUsage: options.onUsage,
         beforePrompt: submit, onSessionStarted: (id, resume) => { if (resume) options.onSessionStarted?.(id); }
       });
       return { ...result, transport: 'acp' };
@@ -271,9 +280,9 @@ export async function runAgent(options) {
       }
     }
   }
-  if (!driver || workspace && !args || options.transport === 'acp' || options.effort)
+  if (!driver || workspace && !args || options.transport === 'acp' || (role !== 'gap' && options.effort))
     throw error(info.label + ' 当前版本不支持所选角色、模型或会话。', 'cli_version', true);
-  const command = args ?? singleArgs(tool, model, cwd, role);
+  const command = args ?? singleArgs(tool, model, cwd, role, options.effort);
   const stdinText = driver.encode ? driver.encode(prompt) : prompt;
   submit();
   const result = await runBoundedCommand(info.exe, command, {
@@ -294,7 +303,11 @@ export async function runAgent(options) {
   });
   let output;
   try {
-    output = workspace ? workspaceResult(tool, lines) : { text: driver.decode({
+    if (workspace) {
+      const events = lines();
+      options.onUsage?.(events.at(-1)?.result?.usage ?? events.at(-1)?.usage, events);
+      output = workspaceResult(tool, events);
+    } else output = { text: driver.decode({
       get events() { return lines(); }, get json() { return JSON.parse(result.stdout); }
     }) };
   } catch (cause) {

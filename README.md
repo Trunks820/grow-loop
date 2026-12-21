@@ -6,7 +6,7 @@
 [![Node.js >= 18](https://img.shields.io/badge/node-%3E%3D18-brightgreen.svg)](https://nodejs.org/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-`grow-loop` 帮助 Codex、Claude Code、DeepSeek Harness 等宿主按工作包完成代码交付。总控按 CLI 返回的动作派活，由 CLI 运行本机验证，再由审查者关包，总控登记本地提交。CLI 管理修复预算、人工门禁、教训和证据，其他宿主可以接着同一状态目录继续执行。[0.7.2 变更记录](CHANGELOG.md)
+`grow-loop` 帮助 Codex、Claude Code、DeepSeek Harness 等宿主按工作包完成代码交付。总控按 CLI 返回的动作派活，由 CLI 运行本机验证，再由审查者关包，总控登记本地提交。CLI 管理修复预算、人工门禁、教训和证据，其他宿主可以接着同一状态目录继续执行。[0.8.0 变更记录](CHANGELOG.md)
 
 ## 快速开始
 
@@ -23,7 +23,9 @@ node "/path/to/grow-loop/bin/grow-loop.mjs" init --handoff task.manifest.json --
 
 - `standard-test` 允许按需补测试，初始验证命令是 `npm test`。
 - `live-smoke` 禁止新增单测，初始化后配置项目的构建、已有回归检查和隔离环境实测脚本。
-- 不在目标仓库时，通过 `--repo <dir>` 指定仓库。状态默认在 `<repo>/.loop/`，初始化将它加入 `.gitignore`，可用 `--no-gitignore` 跳过。使用 `--state-dir <dir>` 或 `GROW_LOOP_STATE_DIR` 指定外置状态目录时，CLI 不改仓库的 `.gitignore`。后续命令沿用同一工作区。
+- 用 `--repo <dir>` 指定目标仓库。新项目的运行数据默认放在 `~/.grow/workspaces/` 下，按工作树实际路径隔离，初始化回执会显示具体目录。已有的 `.loop/` 工作区原地续跑。自定义位置继续用 `--state-dir <dir>` 或 `GROW_LOOP_STATE_DIR`，后续命令沿用同一位置。只有显式指定仓内状态目录时才会自动写入 `.gitignore`，可用 `--no-gitignore` 跳过。
+- 项目缺少启动说明时，主持助手先查已有命令和构建脚本。验证标准和审查责任保持不变。确实缺少必要环境、权限或业务决定时才请你处理。
+- 同一次导入的多个包引用同一个待定问题时，提问会列出这次回答覆盖的包。确认后，后续包沿用原话。旧清单只有文字时不会按相似度猜测，外部操作仍需独立授权。
 
 按总控协议配置执行器和验证命令，补齐包范围及任务书所需的内容，再探活和读取下一步。[总控执行协议](SKILL.md#coordinator-execution-protocol-mode-a)
 
@@ -127,6 +129,8 @@ Loop 负责正式验证。开发时按需定位和复现，避免为了交回再
 
 `report` 显示已记录的阶段耗时、续用请求、首审通过和一档升级比例。每包明细在 `evidence.md` 第 6 节。比较相似工作包的执行、返修和审查时间后，再决定是否调档。首审通过率低且频繁升级时，优先检查任务书、工具环境和执行者选型。
 
+`report` 按工具汇总事件里记录的外部派单 Token。旧任务可用 `evidence` 读取已有的 `result.json`，第 6 节列出逐次增量。Codex 的输入包含缓存读取，非缓存输入单列。其他工具保留各自口径，不跨工具相加。累计回执按同包、同角色、同实例的实际会话取差额。缺少基线、计数回退或没有回执的派单会标出并跳过。部分字段缺失时只展示已知值。不会读取个人会话补数，也不包含主助手开销或金额。
+
 ## 包的开工顺序
 
 `next` 按依赖挑包。清单顺序只在几个包都能开工时决定先后。
@@ -144,15 +148,22 @@ Loop 负责正式验证。开发时按需定位和复现，避免为了交回再
 | 用途 | 命令 | 说明 |
 | --- | --- | --- |
 | 准备工作区 | `grow-loop init`、`grow-loop import`、`grow-loop manifest-ack` | [清单与交接](docs/UPSTREAM-BRIDGE.md) |
-| 核心想法 | `grow-loop ideas` | 方案开头那几条「最要紧的是什么」，每份任务书都带；人改主意时换新的。[清单与交接](docs/UPSTREAM-BRIDGE.md#conversion) |
+| 核心想法 | `grow-loop ideas` | 可选。已确认的内容放进执行和审查任务书，不要求开工前再确认。[清单与交接](docs/UPSTREAM-BRIDGE.md#conversion) |
 | 查看和推进 | `grow-loop probe`、`grow-loop status`、`grow-loop next`、`grow-loop dispatch`、`grow-loop verify` | [运行工作包](SKILL.md#coordinator-execution-protocol-mode-a) |
 | 登记结果 | `grow-loop record implement`、`grow-loop record verify`、`grow-loop record review`、`grow-loop record commit` | [总控执行协议](SKILL.md#coordinator-execution-protocol-mode-a) |
 | 外部收口 | `grow-loop record external --pack <ID> --note "<在外面做了什么>"` | 登记已在 loop 外完成的包，解锁依赖它的后续包。 |
 | 中途改动 | `grow-loop pack insert`、`grow-loop pack tier`、`grow-loop pack scope`、`grow-loop forward`、`grow-loop todo add`、`grow-loop todo list`、`grow-loop todo dismiss` | [中途改动示例](#中途改动) |
-| 错题本 | `grow-loop lesson list`、`grow-loop lesson add`、`grow-loop lesson disable`、`grow-loop lesson share` | 一条一张卡片，项目的放 `loop-lessons/`，跟代码一起提交。[错题本](SKILL.md#step-5--keep-the-lesson-book) |
+| 错题本 | `grow-loop lesson list`、`grow-loop lesson add`、`grow-loop lesson disable`、`grow-loop lesson share` | 新项目默认在仓库外私存，已有 `loop-lessons/` 和指定的项目目录继续使用。跨项目共用需要明确同意。[错题本](SKILL.md#step-5--keep-the-lesson-book) |
 | 回填决定 | `grow-loop status --format shell`、`grow-loop answer`、`grow-loop resume` | [壳接口](docs/SHELL-API.md) |
-| 汇报进度 | `grow-loop report` | 从台账算出的中文战报，汇报时贴原文 |
+| 汇报进度 | `grow-loop report --brief` | 聊天默认贴短报。需要逐包明细、耗时、历史取舍或核心想法变更全文时再用 `grow-loop report`。旧版完成包只提示核对范围，不能据此认定要返工。 |
 | 导出证据 | `grow-loop evidence` | [本地提交与证据](SKILL.md#step-8--commit-locally-and-generate-evidence) |
+| 运行日志 | `grow-loop gc --dry-run`、`grow-loop gc --logs-only` | 前者只列出候选文件和字节数，后者清理当前工作区里符合保留规则的派单日志。 |
+
+### 日志保留
+
+所有包已提交、没有未决事项并生成默认 `evidence.md` 后，Loop 才会处理有完整记录的派单日志。空日志可在此时回收，成功派单的非空日志至少保留 7 天，已解决的失败至少保留 30 天。生成默认交付证据或再次初始化、追加交付时，会顺带检查当前工作区。没有后台定时任务。
+
+正在执行、暂停待恢复、旧版缺少标记、原文件被改动或证据仍引用的日志都会保留。清理只处理可核实的派单 `stdout.log`、`stderr.log`。验证命令的日志、任务书、审查报告、状态、用户原话、错题本和结构化证据都保留。历史工作区不会被自动迁移或整目录删除。
 
 ## 中途改动
 

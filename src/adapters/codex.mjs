@@ -63,11 +63,15 @@ export const codexAdapter = {
     });
     try {
       if (!res.ok) return null;
-      return JSON.parse(res.stdout).models
+      const models = JSON.parse(res.stdout).models
         .filter((m) => m.visibility === 'list' && /^[\w][\w.:+-]{0,95}$/.test(m.slug))
         .sort((a, b) => a.priority - b.priority)
-        .map((m) => m.slug)
         .slice(0, 20);
+      if (opts.withEfforts) return models.map(m => ({
+        model: m.slug, levels: Array.isArray(m.supported_reasoning_levels)
+          ? m.supported_reasoning_levels.map(l => l?.effort) : []
+      }));
+      return models.map(m => m.slug);
     } catch {
       return null;
     }

@@ -1,5 +1,6 @@
 // Generated from packages/agent-core/adapters/dsh.mjs in Trunks820/grow. Run npm run sync.
 import fs from 'node:fs';
+import { dshUsage } from './usage.mjs';
 import {
   classifyInfraError,
   probeExecutable,
@@ -23,43 +24,20 @@ function resolveDshCommand(cfg, cwd) {
 function parseDshJsonl(stdoutPath) {
   if (!fs.existsSync(stdoutPath)) return { sessionId: null, turns: 0, usage: null };
   let sessionId = null;
-  let turns = 0;
-  let sumIn = 0;
-  let sumOut = 0;
-  let sumCacheRead = 0;
-  let lastTotal = 0;
-
-  for (const line of fs.readFileSync(stdoutPath, 'utf8').split(/\r?\n/)) {
-    if (!line.trim().startsWith('{')) continue;
-    try {
-      const obj = JSON.parse(line);
-      if (obj.sessionID && !sessionId) sessionId = obj.sessionID;
-      if (obj.session_id && !sessionId) sessionId = obj.session_id;
-      const u = (obj.message && obj.message.usage) || obj.usage;
-      if (u && typeof u === 'object') {
-        turns += 1;
-        sumIn += Number(u.inputTokens ?? u.input ?? 0);
-        sumOut += Number(u.outputTokens ?? u.output ?? 0);
-        sumCacheRead += Number(u.cacheReadTokens ?? u.cacheRead ?? 0);
-        if (Number(u.totalTokens || 0) > lastTotal) lastTotal = Number(u.totalTokens || 0);
+  function* events() {
+    for (const line of fs.readFileSync(stdoutPath, 'utf8').split(/\r?\n/)) {
+      if (!line.trim().startsWith('{')) continue;
+      try {
+        const obj = JSON.parse(line);
+        sessionId ||= obj.sessionID || obj.session_id || null;
+        yield obj;
+      } catch {
+        // ignore non-JSON
       }
-    } catch {
-      // ignore non-JSON
     }
   }
-  return {
-    sessionId,
-    turns,
-    usage: turns > 0
-      ? {
-          turns,
-          sum_input_tokens: sumIn,
-          sum_output_tokens: sumOut,
-          sum_cache_read_tokens: sumCacheRead,
-          peak_turn_total_tokens: lastTotal
-        }
-      : null
-  };
+  const usage = dshUsage(events());
+  return { sessionId, turns: usage?.turns ?? 0, usage };
 }
 
 /**

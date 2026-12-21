@@ -80,7 +80,8 @@ Use a loop manifest for a hand-authored package list, or import a JSON handoff f
 | `forwarded_findings` | No | Findings added by `forward`. Each entry has `from_pack_id`, `content`, `reason`, and `at` (ISO 8601 timestamp). They appear in initial and repair implementation prompts. |
 | `acceptance_criteria` | Yes | Observable verification criteria injected into `task.md` and checked during `VERIFY`/`REVIEW`. A package without at least one criterion stops at `NEEDS_FILL` before it starts. |
 | `verify_commands` | No | Array of local verification commands. Runs after global `verification.commands` and appears in implementation and repair briefs. Dispatch warns when a command names a test file that matches no path or glob in either scope list. Command arguments that are themselves patterns are skipped. |
-| `open_questions` | No | Non-empty array triggers `PAUSED_FOR_HUMAN` (`AMBIGUITY`) before `IMPLEMENT`. |
+| `open_questions` | No | Unanswered requirement decisions trigger `AMBIGUITY` before implementation. Keep the text array for older clients. Missing setup documentation goes in the verification instructions. |
+| `open_question_ids` | No | Stable question IDs aligned with the text array. Each ID must be unique within a package. A human answer can cover the same group of questions and packages in a single handoff import. The prompt lists the affected packages. Text alone, separate imports and external approvals do not confer this permission. |
 | `external_effects` | No | Non-empty array (e.g., `["prod-db-migration", "webhook-notify"]`) triggers `PAUSED_FOR_HUMAN` (`EXTERNAL_EFFECT`) before `IMPLEMENT`. |
 | `tags` | For handoffs | Lesson cards whose 对得上标签 match are added to `task.md`, after tool and file matches. |
 

@@ -3,6 +3,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
+import { workspaceLock } from '../src/workspace-lock.mjs';
+import { collectLogs, markDispatchLogs, maintainLogs } from '../src/log-gc.mjs';
 
 import {
   addScopeTodos,
@@ -61,6 +63,7 @@ import { buildTaskPrompt, completionSections, isScopeDirectory, parseCompletionN
 import { addProjectCard, describeCard, disableCard, legacyLessonNotice, loadCards, relatedProjectCards, selectCards, shareCard, textBlock } from '../src/lesson-cards.mjs';
 import { generateEvidencePack } from '../src/evidence.mjs';
 import { buildProgressReport } from '../src/report.mjs';
+import { tokenSnapshot } from '../src/token-usage.mjs';
 import { buildRedactor } from '../src/redact.mjs';
 import { buildEnvironment, getVerificationCommands, recordVerificationBaseline, runVerification } from '../src/verify.mjs';
 import { executorForPhase, sessionPlan } from '../src/dispatch-policy.mjs';
@@ -148,9 +151,10 @@ Usage:
   grow-loop review withdraw --finding <n> --reason "<text>" (--missing-locator | --diff-quote <file>) [--pack <ID>]
   grow-loop resume    [--decision "<text>"] [--action approve|repair|continue|retry|commit|switch_instance|expand|revert|ignore|abort] [--instance <id>]
   grow-loop evidence  [--repo <dir>] [--state-dir <dir>] [--out <path>]
-  grow-loop report    [--repo <dir>] [--state-dir <dir>]
+  grow-loop gc        (--dry-run | --logs-only) [--repo <dir>] [--state-dir <dir>]
+  grow-loop report    [--brief] [--repo <dir>] [--state-dir <dir>]
 
-Default state directory: <repo>/.loop/ (auto-added to .gitignore; override with --state-dir or GROW_LOOP_STATE_DIR)
+State directory: --state-dir > GROW_LOOP_STATE_DIR > existing <repo>/.loop/ > ~/.grow/workspaces/ (new projects)
 To replace an existing manifest and reset workspace state, use grow-loop init --force with --manifest <file> or --handoff <file>.
 `);
 }
@@ -221,6 +225,7 @@ function cmdInit(flags) {
   const existingState = flags.force ? null : readJsonSafe(paths.statePath);
   // A rebuilt state forgets earlier commits, so a kept manifest must stand on its own too.
   if (writeManifest || !existingState) validateDependencies(manifest, existingState?.packs, inputRedactor);
+  if (fs.existsSync(paths.statePath)) maintainLogs(flags, false, manifest);
   if (!fs.existsSync(paths.configPath) || flags.force) {
     writeJsonAtomic(paths.configPath, profileTemplate);
   }
@@ -233,7 +238,7 @@ function cmdInit(flags) {
     writeJsonAtomic(paths.manifestSnapshotPath, manifest);
   }
 
-  const gitignoreResult = flags['no-gitignore']
+  const gitignoreResult = flags['no-gitignore'] || (!flags['state-dir'] && !process.env.GROW_LOOP_STATE_DIR)
     ? { updated: false, reason: 'skipped_by_flag' }
     : ensureGitignoreEntry(repoDir, stateDir);
 
@@ -292,6 +297,7 @@ function cmdImport(flags) {
     throw new Error(`Pack ${summary.imported_packs[duplicateIndex].id} already exists.`);
   }
   const manifest = { ...ctx.manifest, packs: [...ctx.manifest.packs, ...imported.packs] };
+  maintainLogs(flags, false, manifest);
   writeManifestWithReason(ctx, manifest, reason, 'handoff_import');
   // New packs keep the workspace's core ideas; changing them takes the human's words.
   const ideasDiffer = imported.core_ideas && !sameCoreIdeas(ctx.manifest.core_ideas, imported.core_ideas);
@@ -398,7 +404,7 @@ async function cmdProbe(flags) {
 
 function cmdStatus(flags) {
   if (flags.format !== undefined && flags.format !== 'shell') throw new Error('Use --format shell, or omit --format.');
-  const ctx = loadWorkspace(flags.repo, flags['state-dir'], { allowPendingManifest: true });
+  const ctx = loadWorkspace(flags.repo, flags['state-dir'], { allowPendingManifest: true, readOnly: true });
   if (flags.format === 'shell') {
     outJson(buildShellStatus(ctx));
     return;
@@ -820,7 +826,7 @@ function observeExecutor(state, instance, { executable_path: file, executor_vers
   return { old_path: previous.path, old_version: previous.version, new_path: file, new_version: version };
 }
 
-async function cmdDispatch(flags) {
+async function cmdDispatch(flags, lock) {
   const dispatchStarted = performance.now();
   const ctx = loadWorkspace(flags.repo, flags['state-dir']);
   const packId = flags.pack || ctx.state.active_pack_id;
@@ -957,6 +963,7 @@ async function cmdDispatch(flags) {
       const newVersion = change.new_version ?? '未知版本';
       warnings.push(`${redactor.redactString(instanceId)} 的程序换了：${oldVersion} → ${newVersion}`);
     }
+    lock.release();
     result = await adapter.run({
       ...adapterInput,
       env: readOnly ? undefined : buildEnvironment(ctx.config.verification),
@@ -966,17 +973,21 @@ async function cmdDispatch(flags) {
       timeoutSec: flags.timeout ? Number(flags.timeout) : undefined,
       onSessionStarted(sessionId) {
         startedSessionId = sessionId;
-        const latest = readJsonSafe(ctx.paths.statePath);
-        const current = latest.packs[packId];
-        const run = current?.inflight_run;
-        if (run?.run_id !== runId || current.status === 'COMMITTED' || latest.loop_status === 'ABORTED') return;
-        run.session_id = sessionId;
-        if (!readOnly && !run.route_changed && current.active_instance === instanceId) {
-          rememberSession(current, sessionId, stage, instanceId, sessionKey);
-        }
-        saveState(ctx.stateDir, latest);
+        try { lock.acquire(); } catch (err) { warnings.push(err.message); return; }
+        try {
+          const latest = readJsonSafe(ctx.paths.statePath);
+          const current = latest.packs[packId];
+          const run = current?.inflight_run;
+          if (run?.run_id !== runId || current.status === 'COMMITTED' || latest.loop_status === 'ABORTED') return;
+          run.session_id = sessionId;
+          if (!readOnly && !run.route_changed && current.active_instance === instanceId) {
+            rememberSession(current, sessionId, stage, instanceId, sessionKey);
+          }
+          saveState(ctx.stateDir, latest);
+        } finally { lock.release(); }
       }
     });
+    lock.acquire();
     if (adapter.kind === 'custom-cmd' && instanceCfg.session_id_pattern && !result.session_id &&
         result.infra_error !== EXECUTABLE_NOT_FOUND) {
       warnings.push('custom-cmd 的 session_id_pattern 本次未匹配到会话号。');
@@ -996,6 +1007,7 @@ async function cmdDispatch(flags) {
       appendEvent(ctx.stateDir, ctx.config, {
         type: 'dispatch_finished', run_id: runId, pack_id: pack.id, stage,
         elapsed_seconds: result.elapsed_seconds ?? null, status: result.status,
+        token_usage: tokenSnapshot(result),
         ...(managed && { executor_version: result.executor_version })
       });
       // An operator may have changed the route, scope, or todos while the adapter ran.
@@ -1047,6 +1059,7 @@ async function cmdDispatch(flags) {
               ? toolFailureSummary(runDir, result, infraError, redactor) : failedRunSummary(runDir, result, instanceId, markdown, redactor))
           });
           recordOutOfScopeReport(ctx, packId, runId, markdown, warnings);
+          markDispatchLogs(ctx, runDir, packId, result, transition);
         } else if (readOnly && result.infra_error === EXECUTABLE_NOT_FOUND) {
           transition = recordInfraFailure(ctx, current, {
             instance: instanceId, infraError: result.infra_error, summary: result.summary, stage
@@ -1056,6 +1069,7 @@ async function cmdDispatch(flags) {
             packId, reportPath: result.final_md, reviewer: instanceId, reviewerModel: instanceCfg.model || null,
             reviewRound, runId, executor, dispatch
           });
+          markDispatchLogs(ctx, runDir, packId, result, transition);
         }
       } else {
         // A newer dispatch, a commit or an abort superseded this run; keep a trace of the result.
@@ -1068,6 +1082,7 @@ async function cmdDispatch(flags) {
     }
   } finally {
     if (result?.status !== 'host_action_required') {
+      lock.acquire();
       const latest = readJsonSafe(ctx.paths.statePath);
       const current = latest.packs[packId];
       if (current?.inflight_run?.run_id === runId) {
@@ -1356,14 +1371,16 @@ function cmdReview(sub, flags) {
 }
 
 function cmdReport(flags) {
-  const ctx = loadWorkspace(flags.repo, flags['state-dir'], { allowPendingManifest: true });
-  process.stdout.write(buildProgressReport(ctx));
+  if (flags.brief !== undefined && flags.brief !== true) throw Error('请单独使用 --brief。');
+  const ctx = loadWorkspace(flags.repo, flags['state-dir'], { allowPendingManifest: true, readOnly: true });
+  process.stdout.write(buildProgressReport(ctx, { brief: flags.brief === true }));
 }
 
 function cmdEvidence(flags) {
   const ctx = loadWorkspace(flags.repo, flags['state-dir']);
   const outPath = flags.out ? path.resolve(flags.out) : undefined;
   const res = generateEvidencePack(ctx, outPath);
+  if (res.path === ctx.paths.evidenceMdPath) maintainLogs(flags, true);
   outJson(res);
 }
 
@@ -1381,8 +1398,18 @@ async function main() {
     return;
   }
 
+  let lock;
   try {
+    const readOnly = ['status', 'report'].includes(cmd) || (cmd === 'probe' && flags.local !== undefined)
+      || (cmd === 'gc' && flags['dry-run'] === true);
+    if (!readOnly) {
+      const dir = resolveStateDir(flags.repo, flags['state-dir']);
+      lock = workspaceLock(dir);
+      lock.acquire();
+      if (dir !== resolveStateDir(flags.repo, flags['state-dir'])) throw Error('工作区已变化，请重试。');
+    }
     if (cmd === 'init') cmdInit(flags);
+    else if (cmd === 'gc') outJson(collectLogs(flags, positionals));
     else if (cmd === 'use') await cmdUse(flags);
     else if (cmd === 'import') cmdImport(flags);
     else if (cmd === 'probe') await cmdProbe(flags);
@@ -1395,7 +1422,7 @@ async function main() {
     else if (cmd === 'lesson') cmdLesson(positionals[1], flags);
     else if (cmd === 'ideas') cmdIdeas(flags);
     else if (cmd === 'next') cmdNext(flags);
-    else if (cmd === 'dispatch') await cmdDispatch(flags);
+    else if (cmd === 'dispatch') await cmdDispatch(flags, lock);
     else if (cmd === 'verify') await cmdVerify(flags);
     else if (cmd === 'record') cmdRecord(positionals[1], flags);
     else if (cmd === 'resume') cmdResume(flags);
@@ -1413,6 +1440,8 @@ async function main() {
       process.stderr.write(`[grow-loop error] ${err.message || err}\n`);
     }
     process.exitCode = 1;
+  } finally {
+    lock?.release();
   }
 }
 

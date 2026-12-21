@@ -7,6 +7,7 @@ import { completionSections } from './task-builder.mjs';
 import { getPackDef, getTierReviews, passedByLabel, TIER_LABELS, tierKey } from './router.mjs';
 import { acceptanceEvidenceFromNote, packAcceptance } from './acceptance.mjs';
 import { packTimings } from './report.mjs';
+import { tokenSummary, usageRows } from './token-usage.mjs';
 
 function esc(val) {
   return String(val ?? '无记录').replace(/\|/g, '\\|').replace(/\r?\n/g, ' ');
@@ -218,18 +219,21 @@ export function generateEvidencePack(ctx, outputPath) {
   // 6. Per-pack runs, duration & token usage
   lines.push('### 6. 每包轮次、耗时与 Token 消耗');
   lines.push('');
-  lines.push('| 包号 | 运行目录 (含 Dry-Run) | 实现与审查耗时 (秒) | Token 实录 | 金额成本 |');
-  lines.push('|---|---|---|---|---|');
+  const packs = new Map(state.pack_order.map(id => [id, collectRunStats(paths.runsDir, id)]));
+  const tokens = usageRows(events, packs);
+  lines.push(...tokenSummary(tokens), '',
+    '按工具分别统计。累计回执按同包、同角色、同实例的实际会话计算差额。— 表示无记录。主助手用量和金额无记录。', '',
+    '| 包号 | 运行目录 (含 Dry-Run) | 实现与审查耗时 (秒) |',
+    '|---|---|---|');
   const timing = packTimings(events);
   const breakdown = [];
   const seconds = value => Number.isFinite(value) ? value.toFixed(2) : '—';
   for (const id of state.pack_order) {
-    const runs = collectRunStats(paths.runsDir, id);
+    const runs = packs.get(id);
     const row = timing.get(redactor.redactString(id)) ?? {};
     const stageTime = {};
     let totalSec = 0;
     let hasSec = false;
-    const usageParts = [];
     let dryCount = 0;
     for (const r of runs) {
       if (r.verification) {
@@ -246,17 +250,26 @@ export function generateEvidencePack(ctx, outputPath) {
         stageTime[stage] = (stageTime[stage] ?? 0) + r.result.elapsed_seconds;
         hasSec = true;
       }
-      if (r.result && r.result.usage) {
-        usageParts.push(`${r.run_id}: ${JSON.stringify(r.result.usage)}`);
-      }
     }
     const times = ['implement', 'review', 'verify', 'retry', 'prepare', 'waiting'].map(key => seconds(stageTime[key] ?? row[key]));
     breakdown.push(`| ${esc(id)} | ${times.join(' | ')} | ${row.fresh + row.resume ? row.fresh + ' / ' + row.resume : '—'} |`);
     lines.push(
-      `| **${esc(id)}** | ${runs.length} (dry-run: ${dryCount}) | ${hasSec ? totalSec.toFixed(2) : '无记录'} | ${esc(usageParts.length ? usageParts.join('; ') : '无记录')} | 无记录 |`
+      `| **${esc(id)}** | ${runs.length} (dry-run: ${dryCount}) | ${hasSec ? totalSec.toFixed(2) : '无记录'} |`
     );
   }
   lines.push('');
+
+  if (tokens.length) {
+    lines.push('#### 每次派单的 Token 增量', '',
+      '| 包号 | 派单 | 工具 | 输入 | 非缓存输入（Codex） | 缓存读取 | 输出 | 备注 |',
+      '|---|---|---|---:|---:|---:|---:|---|');
+    for (const r of tokens) {
+      const values = [r.input, r.fresh, r.cache, r.output].map(n => r.reason ? '—' : n ?? '—');
+      const note = r.reason ?? (r.partial.length ? '部分计数缺失' : '');
+      lines.push(`| ${esc(r.pack)} | ${esc(r.id)} | ${esc(r.tool)} | ${values.join(' | ')} | ${note} |`);
+    }
+    lines.push('');
+  }
 
   lines.push('#### 分阶段耗时（秒）', '',
     '| 包号 | 实现 | 审查 | 验证 | 其中重跑 | 派单准备 | 已结束的等人时间 | 外部新开 / 请求续用 |',

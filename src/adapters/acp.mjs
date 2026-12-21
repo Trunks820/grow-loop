@@ -1,5 +1,6 @@
 // Generated from packages/agent-core/adapters/acp.mjs in Trunks820/grow. Run npm run sync.
 import fs from 'node:fs';
+import { reportedUsage } from './usage.mjs';
 import { runAcp } from '../acp.mjs';
 import { readRegistration } from '../registry.mjs';
 import { writeDryRunReceipt, writeFinalMarkdown, writeRunResult, writeMissingExecutableResult } from './base.mjs';
@@ -47,9 +48,10 @@ export const acpAdapter = {
     if (route.error) return writeMissingExecutableResult(runDir, details, route.error, redactor);
     const start = Date.now();
     let id = null;
+    let usage = null;
     const receipt = data => writeRunResult(runDir, {
       ...details, executable_path: route.cmd, elapsed_seconds: (Date.now() - start) / 1000, session_id: id,
-      executor_version: null, final_md: null, usage: null, ...data
+      executor_version: null, final_md: null, usage, ...data
     }, redactor);
     if ((resolvedCommand && resolvedCommand.stamp !== route.stamp) || (readOnly && !route.review)) {
       return receipt({ status: 'infra_error', exit_code: -1, infra_error: 'ACP_CONFIG', summary: '登记已变化或没有只读授权。' });
@@ -59,6 +61,7 @@ export const acpAdapter = {
         cwd: repoDir, env, signal, resumeSessionId, readOnly, model: cfg.model, effort: cfg.reasoning_effort,
         timeoutMs: (timeoutSec || cfg.timeout_sec || 3600) * 1000,
         prompt: fs.readFileSync(taskFilePath, 'utf8'),
+        onUsage(raw) { usage = reportedUsage(raw); },
         onSessionStarted(session) { id = session; onSessionStarted?.(session); }
       });
       return receipt({ status: 'completed', exit_code: 0, executor_version: result.version,

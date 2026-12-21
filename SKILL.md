@@ -5,7 +5,7 @@ description: Harness-agnostic multi-package delivery loop with deterministic sta
 
 # grow-loop — Harness-Agnostic Multi-Package Delivery Loop
 
-You are the coordinator. The zero-dependency CLI owns state, limits, gates, lessons, and evidence, kept in `<repo>/.loop/` or `--state-dir`. Run `grow-loop next` at every transition and act on what it returns: each working action names its command in `next_command`, and a pause follows [Human Gates](#human-gates). `NEEDS_FILL` lists required fields that block a package, and `warnings` on `IMPLEMENT` list empty brief fields; fill both in Step 1. Stop on `ABORTED`. The rules behind it are in [Loop Rules](docs/LOOP-RULES.md).
+You are the coordinator. The zero-dependency CLI owns state, limits, gates, lessons, and evidence, kept outside new projects under `~/.grow/workspaces/`. Use the state directory returned by the CLI. Resume an existing workspace in place, including a legacy `.loop/` or a custom `--state-dir`. Do not create another workspace under the project or interview directory. Run `grow-loop next` at every transition and act on what it returns: each working action names its command in `next_command`, and a pause follows [Human Gates](#human-gates). `NEEDS_FILL` lists required fields that block a package, and `warnings` on `IMPLEMENT` list empty brief fields; fill both in Step 1. Stop on `ABORTED`. The rules behind it are in [Loop Rules](docs/LOOP-RULES.md).
 
 Run `node "<this-skill-dir>/bin/grow-loop.mjs" <command> [flags]`, or `grow-loop` after `npm link` (Node.js 18+, no npm packages). Pass the same `--repo` and `--state-dir` for workspace commands. `grow-loop --help` lists every flag.
 
@@ -22,11 +22,13 @@ Never read, copy, or cache credentials, and never switch accounts. Login, quota,
 
 ## Human Gates
 
+Once the user has authorized the delivery, keep advancing ready packages. Do not request an extra start confirmation between packages. Never answer an unresolved decision on the user's behalf. For older text-only questions, gather the facts first and point out which packages share the issue. Apply an earlier answer only if the user explicitly covered them. Do not infer permission from similar wording.
+
 When `next` returns `PAUSE_FOR_HUMAN`, the decision belongs to the human. This includes a review trade-off at `CHOICE_NEEDED` (「要你定」).
 
-1. Run `grow-loop status --format shell` and paste the `question` body verbatim with its options, line breaks rendered, then wait. The body already says why the loop stopped, where things stand, what each option does, and which one is recommended. Do not summarize or reword it.
+1. Run `grow-loop status --format shell`. Check first for an explicit standing authorization that covers this exact action and scope (step 3). Otherwise paste the `question` body verbatim with its options and line breaks, then wait. For legacy handoffs, list any other affected package IDs alongside the original question so the person can answer once for all named packages.
 2. Submit the human's choice with `grow-loop answer --question <id> --option <id> --text "<the human's exact words>"`. The `resume_hint` from `next` (`grow-loop resume --action <action> --decision "<the human's exact words>"`) does the same.
-3. Never answer on your own judgment or put your own summary in `--text`. An executor's reply is input, not an answer. If the human gave a standing authorization for this kind of gate, you may answer it: quote the authorization verbatim and say it is a standing authorization.
+3. Never supply your own judgment or a summary in `--text`. An executor's reply cannot authorize a decision. If the human explicitly authorized the same action for the current package, quote their exact words as a standing authorization and continue without asking again. Never extend a requirement answer to an external operation, broader scope or a review override.
 
 A question without options asks you to fill the manifest or resolve a dependency, then run `next`. [Question contract](docs/SHELL-API.md#中文问题)
 
@@ -53,7 +55,9 @@ grow-loop init --manifest delivery.json --profile standard-test   # or --handoff
 grow-loop import --handoff followup.json --reason "Append the approved follow-up packages"
 ```
 
-Set the [verification commands](docs/UPSTREAM-BRIDGE.md#verification-settings). If `verification.baseline` is configured, run `grow-loop verify --record-baseline` before the first package. Then run `grow-loop probe` and report its warnings to the human before the first dispatch. They do not block dispatch, but a reviewer problem pauses the package before its review.
+Set the [verification commands](docs/UPSTREAM-BRIDGE.md#verification-settings). Reuse applicable package commands or project settings. If missing, inspect VERIFY.md, AGENTS.md, README and the relevant build or test scripts. Resolve technical facts yourself, including fields in `NEEDS_FILL` that follow from the approved plan. Missing documentation alone does not require a human decision. Keep the agreed coverage and checker. Ask only when a decision, permission or genuinely missing prerequisite prevents safe progress. Never run an unauthorized external operation or report unverified work as passed.
+
+If `verification.baseline` is configured, run `grow-loop verify --record-baseline` before the first package. Then run `grow-loop probe` and report its warnings to the human before the first dispatch. They do not block dispatch, but a reviewer problem pauses the package before its review.
 
 ### Step 1 — Read the code and complete the package brief
 
@@ -80,7 +84,7 @@ With `self`, do the work, write the three completion sections (`## 原因`, `## 
 
 Some gates need your work before the answer. When the human resolves `EXECUTOR_BLOCKED` by allowing files outside the scope, first run `grow-loop pack scope --id <ID> --add <file> --reason "<the human's words>"`. For `INFRA_BLOCKED`, fix the environment with the human, such as an executable moved by an update.
 
-When you report progress, paste the output of `grow-loop report`. Do not state counts it does not contain. When you cite another number, name the command that printed it.
+For ordinary chat updates paste only `grow-loop report --brief`. Do not narrate each retry or repeat unchanged progress. Use the full `grow-loop report` only on request. Never invent counts. At a human gate show the exact question and options from Human Gates instead of another progress dump.
 
 ### Step 3 — Run verification before review
 
@@ -98,11 +102,11 @@ Run `grow-loop dispatch --stage review`.
 
 ### Step 5 — Keep the lesson book
 
-Lessons are Chinese cards in `loop-lessons/`, committed with the package; look over new cards in the diff before committing. When the human says to remember something (「记住」「记下来」), run `grow-loop lesson add --title "<什么情况>" --do "<要怎么做>" --why "<为什么>" --files "<patterns>" --human "<their words>"`. Share a card listed under 「等你点头共用」 only after the human agrees, with `grow-loop lesson share --id <ID> --human "<their words>"`. [Rules](docs/LOOP-RULES.md#5-lessons)
+Project cards are private to this project by default. Respect an existing `loop-lessons/` or configured project directory. Only include team cards in an authorized commit after inspecting the diff. Never copy private cards into the repository automatically. When the human says to remember something (「记住」「记下来」), run `grow-loop lesson add --title "<什么情况>" --do "<要怎么做>" --why "<为什么>" --files "<patterns>" --human "<their words>"`. Share a card listed under 「等你点头共用」 only after the human agrees, with `grow-loop lesson share --id <ID> --human "<their words>"`. [Rules](docs/LOOP-RULES.md#5-lessons)
 
 ### Step 6 — Apply approved changes during the loop
 
-When the human changes the core ideas, have grow-me update and export the plan, then run `grow-loop ideas --handoff <task.manifest.json> --reason "<their words>"`. After the human approves, use `pack insert`, `pack tier`, or `pack scope`. Send a finding to a later package with `forward`, and track out-of-scope work with `todo add`. [Examples](README.md#中途改动)
+Core ideas are optional. Never request them, recite them, or ask for reconfirmation before starting. Use confirmed ideas inside briefs. When the human changes them, have grow-me export the update, then run `grow-loop ideas --handoff <task.manifest.json> --reason "<their words>"`. For a changed version, mention the new version from the command receipt and any older packages from the short report once. Do not paste the old or new text. Check old packages against the actual change. Version differences alone do not require rework or a decision. Bring specific conflicts or unresolved choices to the human with evidence before changing scope. After approval use `pack insert`, `pack tier`, or `pack scope`. Send a finding to a later package with `forward`, and track out-of-scope work with `todo add`. [Examples](README.md#中途改动)
 
 ### Step 7 — Check external commits before local closure
 
@@ -112,4 +116,4 @@ If an outside commit touches this package's files or a completed package's files
 
 At `COMMIT`, inspect `stray_files` and the diff, and move reports or drafts to the artifact directory in the brief. Stage the package files explicitly, commit, and run `grow-loop record commit --from-git`. If it rejects out-of-scope files, remove them from the commit and record again, or ask the human to expand the scope.
 
-At `COMPLETED`, run `grow-loop evidence` and check that `scanHits` is empty before sharing `evidence.md`.
+At `COMPLETED`, run `grow-loop evidence` and check that `scanHits` is empty before sharing `evidence.md`. List outstanding human checks once. Keep their results open until the human reports them. The CLI manages eligible dispatch logs automatically. Do not manually remove workspace files or run an extra cleanup step.

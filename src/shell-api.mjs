@@ -196,6 +196,12 @@ function gateFacts(ctx, pack) {
   const { gate } = pack;
   switch (gate.reason) {
     case 'AMBIGUITY':
+      if (gate.question_scope?.ids.length) {
+        return { why: '需要你决定以下需求。', state: [
+          `本次回答适用于工作包 ${gate.question_scope.pack_ids.join('、')}，不授权外部操作。`,
+          bullets(gate.questions.map((text, i) => `${gate.question_scope.ids[i]}：${text}`))
+        ] };
+      }
       return { why: '清单里这个包还有没回答的需求问题，按规矩开工前要先定下来。', state: ['要回答的问题：', bullets(gate.questions ?? [])] };
     case 'EXTERNAL_EFFECT':
       return { why: '这个包声明了会影响工作区以外的操作，按规矩要你授权。', state: ['要授权的操作：', bullets(gate.questions ?? [])] };

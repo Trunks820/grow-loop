@@ -227,7 +227,7 @@ function addDecisions(lines, packDef, pack) {
   const approvals = Object.entries(pack.resolved_gates || {}).map(([gate_reason, approval]) => ({
     ...approval, gate_reason, action: 'approve', at: approval.approved_at
   }));
-  const gateDecisions = [...approvals, ...(pack.decisions || [])];
+  const gateDecisions = [...approvals, ...(pack.decisions || []), ...(pack.reused_answers || [])];
   const questions = new Set([...textItems(packDef.open_questions), ...gateDecisions.flatMap((entry) => textItems(entry.questions))]);
   if (questions.size) {
     lines.push('本包提出的问题', ...[...questions].map((question) => `- ${question}`), '');
@@ -238,8 +238,12 @@ function addDecisions(lines, packDef, pack) {
     lines.push(`- 方案问题：${question || '未记录'}（时间：${at || '未记录'}）`, '');
     addVerbatim(lines, decision);
   }
-  for (const { gate_reason, action, decision, at } of gateDecisions) {
+  for (const { gate_reason, action, decision, at, question_scope, questions, from_pack } of gateDecisions) {
     lines.push(`- 门禁 \`${gate_reason}\`（${action}，时间：${at || '未记录'}）`, '');
+    if (question_scope?.ids.length) {
+      lines.push(`  ${from_pack ? `沿用工作包 ${from_pack} 的回答，` : ''}适用于工作包 ${question_scope.pack_ids.join('、')}。`,
+        ...questions.map((text, i) => `  - ${question_scope.ids[i]}：${text}`), '');
+    }
     addVerbatim(lines, decision);
   }
   if (!decisions.length && !gateDecisions.length) lines.push('暂无决定记录。', '');
@@ -321,8 +325,8 @@ function addLessonCards(lines, cards) {
 // The plan's core ideas go into every brief verbatim; a reviewer reports a change that goes against one.
 function addCoreIdeas(lines, ctx, stage) {
   const ideas = ctx.manifest?.core_ideas;
-  if (!ideas?.items?.length) return;
-  lines.push('## 核心想法（别做反）', `这是用户定的，这件事最要紧的几条${ideas.confirmed === false ? '（AI 归纳，用户还没看过）' : ''}。`, '');
+  if (!ideas?.items?.length || ideas.confirmed === false) return;
+  lines.push('## 核心想法（别做反）', '这是用户定的，这件事最要紧的几条。', '');
   lines.push(...ideas.items.map(({ text }, index) => `${index + 1}. ${text}`));
   if (stage === 'review') lines.push('', '改动跟哪条对着干，就当普通问题报，在 `detail` 里写明违背第几条；没有对着干就不用提。');
   lines.push('');

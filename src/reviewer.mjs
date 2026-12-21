@@ -36,19 +36,21 @@ export function localReviewDecision(host, tools, options, identity) {
   if (chosen.detection_only) {
     return ask('detection_only', '仅发现程序，尚未验证调用方式和只读权限。请改选已支持的工具。');
   }
-  if (host.model && namedModel && host.model.toLowerCase() === namedModel.toLowerCase()) {
+  const sameModel = host.model && namedModel && host.model.toLowerCase() === namedModel.toLowerCase();
+  if (sameModel && options.purpose !== 'gap') {
     return ask('same_model', '双方声明了相同模型。独立实例可以另作复核，跨模型审查需要另选。');
   }
 
-  const modelComparison = host.model && namedModel ? 'different_labels' : 'unknown';
+  const modelComparison = sameModel ? 'same_label' : host.model && namedModel ? 'different_labels' : 'unknown';
   const fingerprint = createHash('sha256').update(JSON.stringify([
-    request, host, identity, chosen, instance, reviewerModel
+    request, host, identity, chosen, instance, reviewerModel, ...(options.reviewerEffort ? [options.reviewerEffort] : [])
   ])).digest('hex');
   if (reuse !== undefined && reuse !== fingerprint) {
     return ask('selection_changed', '需求、宿主、审查实例或工具状态已变，请重新选择。');
   }
 
   const cfg = { kind: chosen.adapter, model: reviewerModel, ...(['auto', 'acp'].includes(chosen.adapter) && { agent: chosen.tool }) };
+  if (options.reviewerEffort) cfg.reasoning_effort = options.reviewerEffort;
   const pending = [];
   if (!chosen.check_on_use && chosen.adapter !== 'acp' && chosen.auth_status !== 'verified_by_cli') pending.push('authorization');
   if (!chosen.adapter_read_only) pending.push('read_only_adapter');

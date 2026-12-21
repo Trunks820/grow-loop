@@ -213,6 +213,8 @@ export async function runAcp(command, options) {
     options.beforePrompt?.();
     onSessionStarted?.(id, resume);
     const result = await rpc.call('session/prompt', { sessionId: id, prompt: [{ type: 'text', text: prompt }] });
+    // Only the prompt receipt reports tokens. usage_update.used is context occupancy.
+    options.onUsage?.(result.usage);
     if (result.stopReason !== 'end_turn' || !text.trim()) {
       throw fail(result.stopReason === 'cancelled' ? 'ACP_CANCELLED' : 'ACP_INCOMPLETE', 'ACP 本轮未正常完成或没有有效答复。');
     }

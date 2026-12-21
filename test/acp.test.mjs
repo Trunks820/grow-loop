@@ -45,7 +45,8 @@ lines.on('line', line => {
     if(mode==='review'&&current==='read-only')update('VERDICT: PASS\n'+'~~~json\n{"verdict":"PASS","summary":"OK","findings":[],"acceptance":[{"id":"AC1","result":"pass","evidence":"verified"}]}\n~~~'.replaceAll('~',String.fromCharCode(96)));
     else if(mode==='impl')update('## 原因\n原因\n## 怎么解决的\n方案\n## 怎么验证的\n测试');
     else {update('你');update('好');}
-    send({id,result:{stopReason:mode==='truncated'?'max_tokens':'end_turn'}});
+    send({id,result:{stopReason:mode==='truncated'?'max_tokens':'end_turn',
+      usage:{inputTokens:120,outputTokens:15,cachedReadTokens:0,_meta:{excluded:'private'}}}});
   }
 });
 `;
@@ -157,6 +158,7 @@ test('selecting by name needs no protocol, preserves configured routes and binds
   assert.equal(r.calls(),before);
   const run = r.cli('dispatch');
   assert.equal(run.result.session_id,'acp:fixture-session');
+  assert.deepEqual(run.result.usage,{input_tokens:120,output_tokens:15,cache_read_tokens:0});
   r.cli('record','verify','--passed','--allow-self-report');
   assert.match(JSON.stringify(r.cli('next')), /REVIEWER_INVALID/);
   assert.equal(r.calls().split('\n').filter(m=>m==='session/prompt').length,1);
@@ -173,6 +175,7 @@ test('Loop ACP returns a normal completion note and rejects an alias of the impl
   const run=r.cli('dispatch');
   assert.equal(run.result.status,'completed');
   assert.equal(run.result.session_id,'fixture-session');
+  assert.deepEqual(run.result.usage,{input_tokens:120,output_tokens:15,cache_read_tokens:0});
   assert.doesNotMatch(fs.readFileSync(run.result.final_md,'utf8'),/foreign|private/);
   r.cli('record','verify','--passed','--allow-self-report');
   const next=r.cli('next');

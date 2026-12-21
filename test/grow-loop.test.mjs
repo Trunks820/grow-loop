@@ -60,6 +60,8 @@ const PKG_ROOT = path.resolve(__dirname, '..');
 const CLI_PATH = path.join(PKG_ROOT, 'bin', 'grow-loop.mjs');
 // Shared lesson cards and settings go to a throwaway home, never the real ~/.grow-loop.
 process.env.GROW_LOOP_HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'grow-loop-home-'));
+process.env.GROW_HOME = path.join(process.env.GROW_LOOP_HOME, 'workspace-home');
+delete process.env.GROW_LOOP_STATE_DIR;
 process.on('exit', () => fs.rmSync(process.env.GROW_LOOP_HOME, { recursive: true, force: true }));
 
 test('documented grow-loop commands and options exist on the CLI', () => {
@@ -199,12 +201,14 @@ function reviewArgs(verdict, findings = [], reviewer = 'reviewer-cli', acceptanc
 
 function setupCtx(packs, configOverrides = {}) {
   const repoDir = makeTempDir('grow-loop-repo-');
-  const stateDir = resolveStateDir(repoDir);
+  // These fixtures exercise existing repository-local workspaces and team cards.
+  const stateDir = resolveStateDir(repoDir, '.loop');
   const baseProfile = JSON.parse(
     fs.readFileSync(path.join(PKG_ROOT, 'profiles', 'standard-test.json'), 'utf8')
   );
   const config = {
     ...baseProfile,
+    lessons: { project_dir: 'loop-lessons' },
     ...configOverrides,
     routing: { ...baseProfile.routing, ...(configOverrides.routing || {}) },
     budgets: { ...baseProfile.budgets, ...(configOverrides.budgets || {}) },
@@ -233,11 +237,11 @@ function setupCtx(packs, configOverrides = {}) {
   return { repoDir, stateDir, ctx: loadWorkspace(repoDir, stateDir) };
 }
 
-test('state dir defaults to <repo>/.loop with auto .gitignore, while external --state-dir leaves repo untouched', () => {
+test('explicit repository-local state supports .gitignore, while external --state-dir leaves repo untouched', () => {
   const repoDir = makeTempDir('grow-loop-gi-');
   const externalStateDir = makeTempDir('grow-loop-ext-');
   try {
-    const defaultDir = resolveStateDir(repoDir);
+    const defaultDir = resolveStateDir(repoDir, '.loop');
     assert.equal(defaultDir, path.join(repoDir, '.loop'));
 
     const res1 = ensureGitignoreEntry(repoDir, defaultDir);
@@ -262,6 +266,241 @@ test('state dir defaults to <repo>/.loop with auto .gitignore, while external --
     fs.rmSync(repoDir, { recursive: true, force: true });
     fs.rmSync(externalStateDir, { recursive: true, force: true });
   }
+});
+
+test('new worktrees isolate state and personal cards, preserve team cards and reject ambiguous resumes', t => {
+  const base = makeTempDir('grow-worktrees-');
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const dirs = ['one', 'two'].map(name => path.join(base, name, 'same'));
+  for (const dir of dirs) fs.mkdirSync(dir, { recursive: true });
+  const [one, two] = dirs;
+  const a = runCli(['init'], one);
+  const b = runCli(['init'], two);
+  assert.notEqual(a.state_dir, b.state_dir);
+  assert.ok(a.state_dir.startsWith(path.resolve(process.env.GROW_HOME) + path.sep));
+  const add = ['lesson', 'add', '--title', '保留原值', '--do', '检查旧数据', '--why', '兼容', '--tags', 'ui', '--human', '记住'];
+  runCli(add, one);
+  assert.equal(runCli(['lesson', 'list'], one).project.length, 1);
+  assert.equal(runCli(['lesson', 'list'], two).project.length, 0);
+  assert.deepEqual(fs.readdirSync(one), []);
+  fs.mkdirSync(path.join(two, 'loop-lessons'));
+  runCli(add, two);
+  assert.equal(fs.readdirSync(path.join(two, 'loop-lessons')).length, 1);
+  assert.match(runCliFailure(['init', '--force', '--state-dir', a.state_dir], two).stderr, /does not match/);
+  runCli(['init', '--state-dir', '.loop', '--no-gitignore'], one);
+  assert.match(runCliFailure(['status'], one).stderr, /--state-dir/);
+  assert.equal(runCli(['status', '--state-dir', '.loop'], one).loop_status, 'IDLE');
+});
+
+test('concurrent CLI writes preserve both todo entries in the external workspace', async t => {
+  const dir = makeTempDir('grow-lock-');
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const input = path.join(dir, 'plan.json');
+  writeJsonAtomic(input, { packs: [startablePack({ id: 'W1' })] });
+  const init = runCli(['init', '--manifest', input], dir);
+  await Promise.all(['first', 'second'].map(text => promisify(execFile)(process.execPath,
+    [CLI_PATH, 'todo', 'add', '--pack', 'W1', '--text', text, '--reason', 'remember'], { cwd: dir })));
+  assert.deepEqual(readJsonSafe(init.files.state).todos.map(todo => todo.content).sort(), ['first', 'second']);
+});
+
+test('shared handoff answers survive restart without accepting a different question or external operation', t => {
+  const dir = makeTempDir('grow-handoff-scope-');
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'input.json');
+  const packs = ['W7', 'W8', 'W9'].map(id => startablePack({
+    id, title: id, tags: ['app'], risk: 'low', depends_on: [],
+    open_questions: ['是否显示姓名？', '是否展示名次？'], open_question_ids: ['Q1', 'Q2']
+  }));
+  packs[0].open_questions.unshift('保留旧布局？');
+  packs[0].open_question_ids.unshift('local');
+  packs[1].open_question_ids.reverse();
+  packs[1].open_questions.reverse();
+  packs[1].external_effects = ['对外通知'];
+  packs[2].open_question_ids = ['other', 'Q2'];
+  packs[2].open_questions[1] = '是否显示历史名次？';
+  writeJsonAtomic(file, { project: 'ranking', upstream_source: 'session s / revision 1', packs });
+  const cli = (...args) => runCli(args, dir);
+  const init = cli('init', '--handoff', file);
+  const manifest = readJsonSafe(init.files.manifest);
+  for (const pack of manifest.packs) pack.risk = 'low';
+  writeJsonAtomic(init.files.manifest, manifest);
+  cli('manifest-ack', '--reason', 'fill risk');
+  const answer = decision => cli('resume', '--action', 'approve', '--decision', decision);
+  assert.deepEqual(cli('next').gate.questions, ['保留旧布局？']);
+  assert.deepEqual(answer('保留').next.gate.question_scope.pack_ids, ['W7', 'W8']);
+  assert.match(cli('status', '--format', 'shell').question.body, /W7、W8/);
+  assert.equal(answer('第一项否，第二项是').next.action, 'IMPLEMENT');
+  recordCommitOutcome(loadWorkspace(dir), { sha: 'abc123' });
+  assert.equal(cli('next').gate.reason, 'EXTERNAL_EFFECT');
+  assert.equal(answer('同意通知').next.action, 'IMPLEMENT');
+  const ctx = loadWorkspace(dir);
+  const [copy] = ctx.state.packs.W8.reused_answers;
+  assert.deepEqual(copy.questions, ['是否显示姓名？', '是否展示名次？']);
+  assert.equal(copy.decision, '第一项否，第二项是');
+  assert.equal(copy.from_pack, 'W7');
+  recordCommitOutcome(ctx, { sha: 'def456' });
+  assert.deepEqual(cli('next').gate.questions, packs[2].open_questions);
+});
+
+test('restoring old wording after a revision never resurrects the decision of a committed pack', t => {
+  const dir = makeTempDir('grow-revised-answer-');
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const handoff = path.join(dir, 'plan.json');
+  const packs = ['A', 'B'].map(id => startablePack({
+    id, title: id, tags: ['ui'], open_questions: ['沿用旧布局？'], open_question_ids: ['Q1']
+  }));
+  writeJsonAtomic(handoff, { project: 'ui', upstream_source: 'session s', packs });
+  const cli = (...args) => runCli(args, dir);
+  const init = cli('init', '--handoff', handoff);
+  const plan = readJsonSafe(init.files.manifest);
+  function update() {
+    writeJsonAtomic(init.files.manifest, plan);
+    cli('manifest-ack', '--reason', 'approved update');
+  }
+  for (const p of plan.packs) p.risk = 'low';
+  update();
+  assert.equal(cli('next').gate.reason, 'AMBIGUITY');
+  cli('resume', '--action', 'approve', '--decision', '是');
+  recordCommitOutcome(loadWorkspace(dir), { sha: 'fixture-A' });
+  plan.packs[1].open_questions[0] = '改用新布局？';
+  update();
+  plan.packs[1].open_questions[0] = '沿用旧布局？';
+  update();
+  assert.equal(cli('next').gate.reason, 'AMBIGUITY');
+  assert.ok(readJsonSafe(init.files.state).packs.A.decisions.some(d => d.superseded && d.decision === '是'));
+});
+
+test('log retention preserves evidence, active runs and replaced files; dry run never deletes', t => {
+  const { repoDir, ctx } = setupCtx([{ id: 'W' }], {
+    executors: { 'tier1-cli': { kind: 'custom-cmd', executable: process.execPath, args: ['-e',
+      "console.log('## 原因\\n演练\\n## 怎么解决的\\n完成\\n## 怎么验证的\\n运行检查'); console.error('diagnostics')"] },
+      'reviewer-cli': { ...FIXTURE_REVIEWER, executable: 'fixture-independent-review' } },
+    verification: { commands: [shellQuote(process.execPath) + ' --version'] }
+  });
+  t.after(() => fs.rmSync(repoDir, { recursive: true, force: true }));
+  const cli = (...args) => runCli(args, repoDir);
+  assert.equal(cli('next').action, 'IMPLEMENT');
+  const failedCfg = structuredClone(ctx.config);
+  failedCfg.executors['tier1-cli'].args = ['-e', "console.log('expected fixture failure'); process.exitCode = 1"];
+  writeJsonAtomic(ctx.paths.configPath, failedCfg);
+  const failed = cli('dispatch', '--stage', 'implement');
+  assert.equal(failed.transition.outcome, 'repair_tier1');
+  const failedLog = path.join(failed.run_dir, 'stdout.log');
+  const emptyLog = path.join(failed.run_dir, 'stderr.log');
+  assert.ok(fs.existsSync(emptyLog));
+  writeJsonAtomic(ctx.paths.configPath, ctx.config);
+  const run = cli('dispatch', '--stage', 'implement');
+  assert.equal(run.transition.outcome, 'ready_for_verify');
+  const stream = path.join(run.run_dir, 'stdout.log');
+  const changed = path.join(run.run_dir, 'stderr.log');
+  fs.appendFileSync(changed, 'edited after dispatch');
+  assert.equal(cli('gc', '--dry-run').reason, 'workspace_not_complete');
+  const verify = cli('verify');
+  assert.equal(verify.passed, true);
+  const verified = path.join(verify.run_dir, 'cmd-1', 'stdout.log');
+  assert.equal(cli(...reviewArgs('pass')).outcome, 'review_passed');
+  recordCommitOutcome(loadWorkspace(repoDir), { sha: 'abc123' });
+  const { statePath, eventsPath, evidenceMdPath } = ctx.paths;
+  const state = readJsonSafe(statePath);
+  const events = readEvents(eventsPath);
+  assert.ok(events.some(e => e.type === 'log_retention_recorded'));
+  // Simulate an older completed delivery without touching the log content or timestamps.
+  const then = new Date(Date.now() - 35 * 86400000).toISOString();
+  state.created_at = state.packs.W.completed_at = then;
+  writeJsonAtomic(statePath, state);
+  for (const e of events) {
+    e.ts = then;
+    if (e.type === 'log_retention_recorded') e.workspace = then;
+  }
+  const saveEvents = list => fs.writeFileSync(eventsPath, list.map(e => JSON.stringify(e) + '\n').join(''));
+  saveEvents(events);
+  cli('evidence');
+  assert.equal(fs.existsSync(emptyLog), false);
+  assert.equal(cli('gc', '--dry-run').bytes, 0);
+  const history = readEvents(eventsPath);
+  const receipt = history.find(e => e.type === 'logs_delivered');
+  assert.ok(receipt);
+  receipt.ts = new Date(Date.now() - 9 * 86400000).toISOString();
+  saveEvents(history);
+  const evidence = fs.readFileSync(evidenceMdPath, 'utf8');
+  fs.appendFileSync(evidenceMdPath, '\n' + stream);
+  assert.equal(cli('gc', '--logs-only').deleted, 0);
+  fs.writeFileSync(evidenceMdPath, evidence);
+  const dry = cli('gc', '--dry-run');
+  assert.deepEqual(dry.candidates, [path.relative(ctx.stateDir, stream)]);
+  assert.equal(dry.bytes, fs.statSync(stream).size);
+  assert.equal(cli('gc', '--logs-only').deleted, 1);
+  assert.equal(fs.existsSync(stream), false);
+  assert.equal(cli('gc', '--logs-only').deleted, 0);
+  assert.ok(fs.existsSync(failedLog));
+  receipt.ts = then;
+  saveEvents(history);
+  const earlierBrief = path.join(run.run_dir, 'task.md');
+  const original = fs.readFileSync(earlierBrief, 'utf8');
+  fs.appendFileSync(earlierBrief, '\n' + failedLog);
+  assert.equal(cli('gc', '--logs-only').deleted, 0);
+  fs.writeFileSync(earlierBrief, original);
+  assert.equal(cli('gc', '--logs-only').deleted, 1);
+  assert.equal(fs.existsSync(failedLog), false);
+  for (const file of [changed, verified, 'task.md', 'result.json', 'final.md']) {
+    assert.ok(fs.existsSync(path.resolve(run.run_dir, file)), file);
+  }
+  assert.equal(fs.readFileSync(evidenceMdPath, 'utf8'), evidence);
+});
+
+test('a missing run guide never stops two normal packages or silently changes verification into human acceptance', t => {
+  const dir = makeTempDir('grow-ordinary-');
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const handoff = path.join(dir, 'input.json');
+  const packs = ['W7', 'W8'].map(id => startablePack({
+    id, title: id, tags: ['app'], depends_on: id === 'W8' ? ['W7'] : [],
+    open_questions: [], external_effects: [],
+    acceptance_criteria: ['AC1 · 静态验证，运行方式待核实', 'AC2 · 手势体验'],
+    acceptance_details: [{ id: 'AC1', checker: 'ai', evidence: ['output'] }, { id: 'AC2', checker: 'human', evidence: [] }]
+  }));
+  writeJsonAtomic(handoff, { project: 'app', upstream_source: 'test', packs });
+  const cli = (...args) => runCli(args, dir);
+  const init = cli('init', '--handoff', handoff);
+  const manifest = readJsonSafe(init.files.manifest);
+  for (const p of manifest.packs) p.risk = 'low';
+  writeJsonAtomic(init.files.manifest, manifest);
+  cli('manifest-ack', '--reason', 'fill risk from project');
+  const config = useFixtureReviewer(readJsonSafe(init.files.config));
+  config.routing.tier1 = 'self';
+  config.executors.self = { kind: 'self' };
+  config.verification.commands = [shellQuote(process.execPath) + ' --version'];
+  writeJsonAtomic(init.files.config, config);
+  for (const { id } of packs) {
+    const next = cli('next');
+    assert.equal(next.pack_id, id);
+    assert.equal(next.action, 'IMPLEMENT');
+    assert.deepEqual(packAcceptance(manifest.packs.find(p => p.id === id)).map(a => a.checker), ['ai', 'human']);
+    cli('record', 'implement', '--passed');
+    assert.equal(cli('verify').passed, true);
+    assert.equal(cli(...reviewArgs('pass', [], 'fixture-reviewer')).outcome, 'review_passed');
+    recordCommitOutcome(loadWorkspace(dir), { sha: id + '-fixture' });
+  }
+  assert.equal(cli('next').action, 'COMPLETED');
+  assert.equal(readEvents(getStatePaths(init.state_dir).eventsPath).filter(e => e.type === 'gate_paused').length, 0);
+});
+
+test('a changed decision invalidates the old approval even after implementation', t => {
+  const { repoDir, ctx } = setupCtx([{ id: 'W7', open_questions: ['仅本人可见？'] }]);
+  t.after(() => fs.rmSync(repoDir, { recursive: true, force: true }));
+  const cli = (...args) => runCli(args, repoDir);
+  assert.equal(cli('next').gate.reason, 'AMBIGUITY');
+  cli('resume', '--action', 'approve', '--decision', '仅本人可见');
+  cli('record', 'implement', '--passed');
+  cli('record', 'verify', '--passed', '--allow-self-report');
+  assert.equal(cli(...reviewArgs('pass')).outcome, 'review_passed');
+  const manifest = readJsonSafe(ctx.paths.manifestPath);
+  manifest.packs[0].open_questions = ['是否允许管理员查看？'];
+  writeJsonAtomic(ctx.paths.manifestPath, manifest);
+  cli('manifest-ack', '--reason', 'new visibility decision');
+  assert.equal(cli('next').gate.reason, 'AMBIGUITY');
+  cli('resume', '--action', 'approve', '--decision', '允许管理员查看');
+  assert.equal(cli('next').action, 'VERIFY');
+  assert.ok(!readJsonSafe(ctx.paths.statePath).packs.W7.passed_by);
 });
 
 test('init without a manifest starts empty and preserves existing files unless forced', () => {
@@ -827,7 +1066,7 @@ test('next runs a reverse-ordered plan through the full flow in dependency order
       { id: 'W1', title: 'Login API', open_questions: ['Keep the old endpoint?'], scope_files: ['api.txt'] },
       { id: 'W4', title: 'Docs', scope_files: ['docs.txt'] }
     ].map(startablePack) });
-    cli('init', '--manifest', planPath);
+    cli('init', '--manifest', planPath, '--state-dir', '.loop');
     const planConfig = path.join(repoDir, '.loop', 'config.json');
     writeJsonAtomic(planConfig, useFixtureReviewer(readJsonSafe(planConfig)));
     fixtureCommit(repoDir, 'fixture baseline', '.gitignore');
@@ -1643,6 +1882,10 @@ test('report counts packages, repairs, verifications and missing notes straight 
     cli('record', 'verify', '--passed', '--allow-self-report', '--command', 'npm test', '--summary', '全过');
 
     const text = report();
+    const short = runCliText(['report','--brief'],repoDir);
+    assert.match(short,/已完成 0\/3 包 · A 补检查 · 审查中/);
+    assert.match(short,/验证自报通过/);
+    assert.doesNotMatch(short,/实跑|技术债|核心想法|secret-pack|fixture-private-marker/);
     const events = readEvents(ctx.paths.eventsPath);
     assert.equal(events.filter(({ type, pack_id }) => type === 'implement_completed' && pack_id === 'A').length, 2);
     assert.equal(events.filter(({ type }) => type === 'verify_recorded').length, 2);
@@ -1684,12 +1927,41 @@ test('report counts packages, repairs, verifications and missing notes straight 
     state.loop_status = 'ABORTED';
     saveState(ctx.stateDir, state);
     const stopped = report();
+    assert.match(runCliText(['report','--brief'],repoDir),/已终止 · 已完成 1\/3 包（外部 1）/);
     assert.match(stopped, /- 工作包 3 个：已提交 0，loop 外完成 1，已终止 2/);
     assert.match(stopped, /- 当前：已终止/);
     assert.match(stopped, /- 现在等你：无/);
     assert.match(stopped, /\| A \| 已终止 \|/);
   } finally {
     fs.rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
+test('chat reports stay bounded even with a hundred packages and long idea changes', () => {
+  for (const size of [1,10,30,100]) {
+    const {repoDir,ctx}=setupCtx(Array.from({length:size},(_,i)=>({id:'W'+(i+1),title:'业务'.repeat(160),scope_files:['a.txt']})));
+    try {
+      const report=()=>runCliText(['report','--brief'],repoDir).trim();
+      runCli(['next'],repoDir);
+      assert.ok(report().length<=80);
+      const manifest=readJsonSafe(ctx.paths.manifestSnapshotPath);
+      manifest.core_ideas={version:2,confirmed:true,items:[{id:'I1',text:'新版'.repeat(200)}],
+        changed_at:'2026-12-21',reason:'变更原因',previous_items:['旧版'.repeat(200)]};
+      for (const file of [ctx.paths.manifestPath,ctx.paths.manifestSnapshotPath]) writeJsonAtomic(file,manifest);
+      const state=readJsonSafe(ctx.paths.statePath);
+      for(const pack of Object.values(state.packs)) Object.assign(pack,{status:'COMMITTED',core_ideas_version:1,passed_by:{kind:'no_review'}});
+      state.loop_status='COMPLETED';
+      state.active_pack_id=null;
+      saveState(ctx.stateDir,state);
+      const final=report();
+      assert.ok(final.length<=300);
+      assert.match(final,/审查通过 0 包/);
+      assert.match(final,/核心想法 v2/);
+      assert.doesNotMatch(final,/变更原因|新版新版|旧版旧版|返工由你定/);
+      if(size>3) assert.ok(final.includes(size+' 个包'));
+      assert.equal(report(),final);
+      assert.match(runCliText(['report'],repoDir),/变更原因/);
+    } finally {fs.rmSync(repoDir,{recursive:true,force:true});}
   }
 });
 
@@ -1750,6 +2022,9 @@ test('a Codex reply reporting unfinished implementation pauses with options and 
       if (args.includes('expired-thread')) { console.error('Session not found'); process.exit(1); }
       fs.copyFileSync(${JSON.stringify(replyFile)}, args[args.indexOf('--output-last-message') + 1]);
       console.log(JSON.stringify({ type: 'thread.started', thread_id: ${JSON.stringify(sessionId)} }));
+      console.log(JSON.stringify({ type: 'turn.completed', usage: args.includes('resume')
+        ? { input_tokens: 2467469, cached_input_tokens: 2364863, output_tokens: 7295 }
+        : { input_tokens: 2364956, cached_input_tokens: 2264374, output_tokens: 6031 } }));
       if (args.includes('--mock-infra')) console.error('Error: 429 rate_limit_exceeded');
       if (args.includes('--mock-infra') || args.includes('--mock-failed')) process.exitCode = 1;
     `);
@@ -1850,6 +2125,9 @@ test('a Codex reply reporting unfinished implementation pauses with options and 
     fs.writeFileSync(replyFile, '## 没做完\n\n还差接口说明。', 'utf8');
     const stillBlocked = cli('dispatch');
     assert.equal(stillBlocked.run_id, preview.run_id);
+    assert.match(runCliText(['report'], repoDir), /Codex（2 次）输入 2467469，非缓存输入 102606，缓存读取 2364863，输出 7295/);
+    const evidence = fs.readFileSync(cli('evidence').path, 'utf8');
+    assert.match(evidence, /Codex \| 102513 \| 2024 \| 100489 \| 1264 \|/);
     assert.equal(stillBlocked.transition.gate.summary, '还差接口说明。');
     const actualArgs = readJsonSafe(argsFile);
     assert.ok(actualArgs.includes('resume'));
@@ -2630,7 +2908,7 @@ test('a missing executable pauses implementation and review with a Chinese reaso
   }
 });
 
-test('live dispatch records executor versions, warns on change, and proceeds when a version probe times out', () => {
+test('live dispatch records executor versions, warns on change, and proceeds when a version probe times out', async () => {
   const { repoDir, ctx } = setupCtx([{ id: 'A', scope_files: ['app.mjs'] }], { probe: { timeout_ms: 1200 } });
   const cli = (...args) => runCli(args, repoDir);
   const mock = path.join(repoDir, 'executor.cjs');
@@ -2694,9 +2972,9 @@ test('live dispatch records executor versions, warns on change, and proceeds whe
     checkDispatch(cli('dispatch'), null);
     assert.equal(fs.readFileSync(probeCalls, 'utf8'), 'probe\n'.repeat(3));
   } finally {
-    // Under load Windows taskkill can keep the fixture's cwd locked past the
-    // first 1.5s. Retry only cleanup, not the version probe or the dispatch.
-    fs.rmSync(repoDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    // The timed-out child can hold its cwd on Windows. Use async removal so
+    // cleanup can back off on EPERM while the process exits. Never rerun dispatch.
+    await fs.promises.rm(repoDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -2731,7 +3009,7 @@ test('grow-loop verify runs configured commands itself; self-reported passes nee
       project: 'verify-demo',
       packs: [startablePack({ id: 'W01', title: 'Add a file checked by verification', acceptance_criteria: ['fixed.txt exists'] })]
     });
-    runCli(['init', '--repo', repoDir, '--profile', 'standard-test', '--manifest', manifestPath]);
+    runCli(['init', '--repo', repoDir, '--profile', 'standard-test', '--manifest', manifestPath, '--state-dir', '.loop']);
     const configPath = path.join(repoDir, '.loop', 'config.json');
     const cfg = JSON.parse(fs.readFileSync(configPath, 'utf8'));
     fs.writeFileSync(path.join(repoDir, 'check.mjs'), "import fs from 'node:fs';\nif (!fs.existsSync('fixed.txt')) { console.error('assertion failed: fixed.txt missing'); process.exit(3); }\n", 'utf8');
@@ -3613,6 +3891,9 @@ test('要你定: a wrong finding can be withdrawn while its review\'s trade-off 
     cli('record', 'implement', '--passed');
     cli('record', 'verify', '--passed');
     assert.equal(cli('record', 'review', '--report', file, '--reviewer', 'reviewer-cli').outcome, 'paused_choice_needed');
+    const gateBefore = cli('status','--format','shell').question;
+    assert.match(runCliText(['report','--brief'],repoDir),/^待你决定/);
+    assert.deepEqual(cli('status','--format','shell').question,gateBefore);
     const withdrawn = cli('review', 'withdraw', '--finding', '1', '--missing-locator', '--reason', '文件不存在');
     assert.equal(withdrawn.outcome, 'paused_choice_needed');
     const pack = readJsonSafe(ctx.paths.statePath).packs.W;
@@ -4190,7 +4471,10 @@ test('core ideas from the plan go into every dev and review brief and change onl
     assert.deepEqual([event.from_version, event.to_version, event.reason], [1, 2, '「不自动销账」挪到错题本的规矩里']);
     cli('next');
     const next = brief(cli('dispatch', '--dry-run'));
-    assert.match(next, /这是用户定的，这件事最要紧的几条（AI 归纳，用户还没看过）。\n\n1\. 错题本只记下次怎么做。\n2\. 宁少勿滥。\n3\. 放在看得见的地方。\n\n/);
+    assert.doesNotMatch(next, /## 核心想法|错题本只记下次怎么做|宁少勿滥/);
+    const short = runCliText(['report','--brief'], repoDir);
+    assert.match(short,/核心想法 v2（未确认） · W1 按旧版完成/);
+    assert.doesNotMatch(short,/不自动销账|要不要返工/);
     assert.doesNotMatch(next, /不自动销账/);
     assert.deepEqual(cli('status', '--format', 'shell').core_ideas, { version: 2, confirmed: false, stale_packs: ['W1'] });
     assert.match(runCliText(['report'], repoDir),
@@ -4560,7 +4844,7 @@ test('full CLI E2E flow: init -> probe -> next -> dispatch dry-run -> record -> 
         }
       ]
     });
-    const initRes = runCli(['init', '--repo', repoDir, '--profile', 'live-smoke', '--manifest', manifestPath]);
+    const initRes = runCli(['init', '--repo', repoDir, '--profile', 'live-smoke', '--manifest', manifestPath, '--state-dir', '.loop']);
     assert.equal(initRes.ok, true);
     assert.equal(initRes.gitignore.updated, true);
     assert.equal(initRes.state_dir, path.join(repoDir, '.loop'));
@@ -4623,7 +4907,7 @@ test('full CLI E2E flow: init -> probe -> next -> dispatch dry-run -> record -> 
     assert.equal(n2.pack_id, 'W02');
     assert.equal(n2.injected_lessons.length, 1);
     assert.doesNotMatch(n2.injected_lessons[0].title, /sk-secretkey/);
-    const cardFile = path.join(repoDir, n2.injected_lessons[0].path);
+    const cardFile = path.resolve(repoDir, n2.injected_lessons[0].path.replace(/^~\//, () => os.homedir() + '/'));
     assert.doesNotMatch(fs.readFileSync(cardFile, 'utf8'), /sk-secretkey/);
 
     fs.writeFileSync(path.join(repoDir, 'index.js'), 'import { hello } from "./hello.js";\nconsole.log(hello("world"));\n', 'utf8');
@@ -6237,8 +6521,8 @@ test('a grow-me handoff keeps each criterion\'s evidence and checker', () => {
         acceptance_details: [...ACCEPTANCE_PACK.acceptance_details, { id: 'AC4', evidence: 'not-a-list', checker: 'robot' }],
         open_questions: [], external_effects: [], scope_files: [], tags: [] }]
     });
-    runCli(['init', '--handoff', handoff], repoDir);
-    const [pack] = readJsonSafe(path.join(repoDir, '.loop', 'manifest.json')).packs;
+    const init = runCli(['init', '--handoff', handoff], repoDir);
+    const [pack] = readJsonSafe(init.files.manifest).packs;
     assert.deepEqual(pack.acceptance_details, [...ACCEPTANCE_PACK.acceptance_details, { id: 'AC4', evidence: [], checker: 'ai' }]);
   } finally {
     fs.rmSync(repoDir, { recursive: true, force: true });

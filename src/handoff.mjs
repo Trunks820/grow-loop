@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { defaultRedactor } from './redact.mjs';
 import { isScopeDirectory, repoRelativePath } from './scope-paths.mjs';
@@ -65,6 +66,8 @@ export function readHandoff(filePath, existingIds = [], redactor = defaultRedact
   const { project = path.parse(fileName).name, upstream_source = fallbackSource } = input;
   const source = upstream_source ?? fallbackSource;
   const sourceRef = typeof source === 'string' ? source : JSON.stringify(source);
+  // Two imports may have the same filename, project and question numbers.
+  const questionBatch = randomUUID();
   const packs = input.packs.map((entry) => {
     const { id, title, goal } = entry;
     const label = `Pack ${redactor.redactString(id)}`;
@@ -94,6 +97,15 @@ export function readHandoff(filePath, existingIds = [], redactor = defaultRedact
       ...(decisions.length && { decisions }),
       upstream_ref: `${sourceRef}#${id}`, handoff: { source }
     };
+    if (entry.open_question_ids != null) {
+      const ids = entry.open_question_ids;
+      if (!hasTextEntries(ids) || !hasTextEntries(pack.open_questions)
+        || ids.length !== pack.open_questions.length || new Set(ids).size !== ids.length) {
+        throw new Error(`${label} needs one unique open_question_ids entry per open question.`);
+      }
+      pack.open_question_ids = ids;
+      pack.handoff.question_batch = questionBatch;
+    }
     pack.handoff.needs = packNeeds(pack);
     return pack;
   });
