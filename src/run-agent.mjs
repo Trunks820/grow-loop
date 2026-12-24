@@ -233,6 +233,11 @@ function workspaceSpec({ tool, role, model, resumeSessionId, runDir }, flags) {
   return null;
 }
 
+function workspaceSession(events) {
+  return events.map(e => e.session_id ?? e.sessionID ?? e.conversation_id ?? e.result?.conversation_id)
+    .find(v => typeof v === 'string' && /^[\w][\w.:-]{0,255}$/.test(v));
+}
+
 function workspaceResult(tool, events) {
   const last = events.at(-1);
   if (events.some(e => e.event === 'error' || e.type === 'error' || e.is_error || e.result?.denied_actions?.length))
@@ -241,9 +246,7 @@ function workspaceResult(tool, events) {
   if (tool === 'grok' && last?.type === 'result' && !last.is_error && last.subtype === 'success') text = last.result;
   if (tool === 'agy' && last?.event === 'result' && last.result?.status === 'SUCCESS') text = last.result.response;
   if (tool === 'dsh' && last?.type === 'final' && last.reason?.kind === 'completed') text = last.text;
-  const id = events.map(e => e.session_id ?? e.sessionID ?? e.conversation_id ?? e.result?.conversation_id)
-    .find(v => typeof v === 'string' && /^[\w][\w.:-]{0,255}$/.test(v));
-  return { text, sessionId: id };
+  return { text, sessionId: workspaceSession(events) };
 }
 
 export async function runAgent(options) {
@@ -288,11 +291,6 @@ export async function runAgent(options) {
   const result = await runBoundedCommand(info.exe, command, {
     cwd, env, signal, timeoutMs, exactExecutable: true, stdinText, maxOutputChars: workspace ? 4 * 1024 * 1024 : 256 * 1024
   });
-  signal?.throwIfAborted();
-  if (!result.ok && !result.timedOut && resumeSessionId &&
-      /(?:no (?:conversation|session|thread) found|unknown session|(?:session|thread|conversation)[^\r\n]{0,160}(?:not found|does not exist|expired))/i.test(result.stderr))
-    throw error('原会话已失效，请核对改动后用 --fresh。', 'cli_resume');
-  if (!result.ok) throw classify(tool, result.stderr + '\n' + cliErrorText(result.stdout), result.timedOut);
   const lines = () => result.stdout.trim().split(/\r?\n/).flatMap(raw => {
     const line = raw.trim();
     // Permit only benign version notices. Unknown text or broken events may hide an error or tool call.
@@ -301,12 +299,26 @@ export async function runAgent(options) {
     if (!event || typeof event !== 'object' || Array.isArray(event)) throw Error();
     return [event];
   });
+  // Usage is independent of success. Never interpret an error receipt as a deliverable.
+  let events;
+  if (workspace) {
+    try {
+      events = lines();
+      const receipt = events.findLast(e => e.result?.usage || e.usage);
+      options.onUsage?.(receipt?.result?.usage ?? receipt?.usage, events, workspaceSession(events));
+    } catch {
+      // Keep the original exit classification on malformed or truncated output.
+    }
+  }
+  signal?.throwIfAborted();
+  if (!result.ok && !result.timedOut && resumeSessionId &&
+      /(?:no (?:conversation|session|thread) found|unknown session|(?:session|thread|conversation)[^\r\n]{0,160}(?:not found|does not exist|expired))/i.test(result.stderr))
+    throw error('原会话已失效，请核对改动后用 --fresh。', 'cli_resume');
+  if (!result.ok) throw classify(tool, result.stderr + '\n' + cliErrorText(result.stdout), result.timedOut);
   let output;
   try {
     if (workspace) {
-      const events = lines();
-      options.onUsage?.(events.at(-1)?.result?.usage ?? events.at(-1)?.usage, events);
-      output = workspaceResult(tool, events);
+      if (events) output = workspaceResult(tool, events);
     } else output = { text: driver.decode({
       get events() { return lines(); }, get json() { return JSON.parse(result.stdout); }
     }) };

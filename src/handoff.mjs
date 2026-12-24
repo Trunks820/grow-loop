@@ -87,8 +87,9 @@ export function readHandoff(filePath, existingIds = [], redactor = defaultRedact
       throw new Error(`${label} must have an array for acceptance_details.`);
     }
     const acceptanceDetails = (entry.acceptance_details ?? []).filter((detail) => typeof detail?.id === 'string')
-      .map(({ id: criterion, evidence, checker }) => ({
+      .map(({ id: criterion, evidence, checker, final }) => ({
         id: criterion,
+        ...(final === true && { final: true }),
         evidence: Array.isArray(evidence) ? evidence.filter((type) => typeof type === 'string') : [],
         checker: checker === 'human' ? 'human' : 'ai'
       }));
@@ -97,6 +98,12 @@ export function readHandoff(filePath, existingIds = [], redactor = defaultRedact
       ...(decisions.length && { decisions }),
       upstream_ref: `${sourceRef}#${id}`, handoff: { source }
     };
+    if (entry.preserve_behaviors != null) {
+      if (!Array.isArray(entry.preserve_behaviors) || !entry.preserve_behaviors.every(item => typeof item === 'string' && item.trim())) {
+        throw new Error(`${label} needs readable strings in preserve_behaviors.`);
+      }
+      pack.preserve_behaviors = [...new Set(entry.preserve_behaviors)];
+    }
     if (entry.open_question_ids != null) {
       const ids = entry.open_question_ids;
       if (!hasTextEntries(ids) || !hasTextEntries(pack.open_questions)

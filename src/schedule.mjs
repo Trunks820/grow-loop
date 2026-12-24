@@ -73,6 +73,33 @@ export function explainBlock(state, manifest, packId) {
   return { stuck, blocked: describeBlockedPacks(state, manifest).filter(({ id }) => stuck || id === packId) };
 }
 
+// Discard every chain ending in a ready package once. Only a cycle or a
+// package waiting on a cycle can remain. Keep exact per-package diagnostics.
+function unresolvedChains(edges) {
+  const remaining = new Map();
+  const dependents = new Map();
+  const ready = [];
+  for (const [id, deps] of edges) {
+    if (!deps.length) ready.push(id);
+    else remaining.set(id, deps.length);
+    for (const dep of deps) {
+      if (!dependents.has(dep)) dependents.set(dep, []);
+      dependents.get(dep).push(id);
+    }
+  }
+  for (const id of ready) {
+    for (const child of dependents.get(id) ?? []) {
+      const count = remaining.get(child) - 1;
+      if (count) remaining.set(child, count);
+      else {
+        remaining.delete(child);
+        ready.push(child);
+      }
+    }
+  }
+  return remaining;
+}
+
 function findCycle(startId, edges) {
   const path = [];
   const seen = new Set();
@@ -102,6 +129,7 @@ export function describeBlockedPacks(state, manifest) {
   // A package past preflight no longer waits, so only packages before it can form a cycle.
   const waits = (id) => inOrder.has(id) && Boolean(state.packs[id]) && stillWaits(state.packs[id]);
   const edges = new Map(order.filter(waits).map((id) => [id, packDependencies(packDefs.get(id)).filter(waits)]));
+  const unresolved = unresolvedChains(edges);
   const blocked = [];
   for (const id of order) {
     if (state.packs[id]?.status !== 'PENDING') continue;
@@ -112,7 +140,7 @@ export function describeBlockedPacks(state, manifest) {
       waiting_on: deps.filter((dep) => inOrder.has(dep)),
       unknown: deps.filter((dep) => !Object.hasOwn(state.packs, dep)),
       removed: deps.filter((dep) => Object.hasOwn(state.packs, dep) && !inOrder.has(dep)),
-      cycle: findCycle(id, edges)
+      cycle: unresolved.has(id) ? findCycle(id, edges) : null
     });
   }
   return blocked;
@@ -144,7 +172,7 @@ export function validateDependencies(manifest, history = {}, redactor = defaultR
   const waits = (id) => ids.has(id) && (!record(id) || stillWaits(record(id)));
   const edges = new Map(manifest.packs.filter(({ id }) => waits(id)).map((pack) => [pack.id,
     (pack.depends_on || []).filter(waits)]));
-  for (const id of edges.keys()) {
+  for (const id of unresolvedChains(edges).keys()) {
     const cycle = findCycle(id, edges);
     if (cycle) throw new Error(`Packs depend on each other in a cycle: ${cycle.map(label).join(' -> ')}.`);
   }

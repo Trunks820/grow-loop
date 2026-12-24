@@ -1,5 +1,5 @@
 import fs from 'node:fs';
-import { reconcileQuestionScopes, refreshQuestions } from './question-scope.mjs';
+import { questionGroups, reconcilePackRequirements, reconcileQuestionScopes, refreshQuestions } from './question-scope.mjs';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { buildRedactor, defaultRedactor } from './redact.mjs';
@@ -7,6 +7,7 @@ import { dependencyGraph, selectActivePack, validateDependencies } from './sched
 
 import { ensureDir, writeJsonAtomic } from './io.mjs';
 import { projectWorkspace } from './workspace.mjs';
+import { publishProgress } from './plan-progress.mjs';
 export { ensureDir, writeJsonAtomic };
 export const DEFAULT_STATE_DIR_NAME = '.loop';
 
@@ -278,6 +279,7 @@ export function createInitialState(repoDir, stateDir, profileName, manifest) {
  */
 export function syncManifestIntoState(state, manifest) {
   const order = [];
+  let groups;
   for (const p of manifest.packs || []) {
     order.push(p.id);
     if (!Object.hasOwn(state.packs, p.id)) {
@@ -288,7 +290,10 @@ export function syncManifestIntoState(state, manifest) {
       state.packs[p.id].title = p.title || state.packs[p.id].title;
       state.packs[p.id].risk = p.risk || state.packs[p.id].risk;
     }
-    if (state.packs[p.id].questions_changed) refreshQuestions(state, state.packs[p.id], manifest);
+    if (state.packs[p.id].questions_changed) {
+      groups ??= questionGroups(manifest);
+      refreshQuestions(state, state.packs[p.id], manifest, groups, p);
+    }
   }
   state.pack_order = order;
   const restart = ['COMPLETED', 'IDLE'].includes(state.loop_status)
@@ -299,9 +304,13 @@ export function syncManifestIntoState(state, manifest) {
 }
 
 export function saveState(stateDir, state) {
-  const { statePath } = getStatePaths(stateDir);
+  const { statePath, manifestPath } = getStatePaths(stateDir);
   state.updated_at = new Date().toISOString();
   writeJsonAtomic(statePath, state);
+  if (state.plan_progress?.length) {
+    try { return publishProgress(state, readManifest(manifestPath)); }
+    catch { process.stderr.write('[grow-loop] 未能读取清单同步网页，Loop 状态已保留。\n'); return false; }
+  }
 }
 
 export function addScopeTodos(ctx, { packId, runId = null, texts, reason }) {
@@ -419,8 +428,10 @@ export function writeManifestWithReason(ctx, manifest, reason, source, details) 
   }
 
   const changes = pending?.changes || describeManifestChanges(previous, manifest, config);
+  const invalidated = reconcilePackRequirements(state, previous, manifest);
   if (!alreadyWritten) writeJsonAtomic(paths.manifestPath, manifest);
-  appendEvent(stateDir, config, { type: 'manifest_changed', source, reason: reason.trim(), changes, ...(details && { details }) });
+  appendEvent(stateDir, config, { type: 'manifest_changed', source, reason: reason.trim(), changes,
+    ...(invalidated.length && { acceptance_invalidated: invalidated }), ...(details && { details }) });
   reconcileQuestionScopes(state, previous, manifest);
   syncManifestIntoState(state, manifest);
   saveState(stateDir, state);

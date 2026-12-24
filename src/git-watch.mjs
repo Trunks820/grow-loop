@@ -6,6 +6,7 @@ import { ALLOWED_GATE_REASONS, createGate } from './gate.mjs';
 import { isLessonPath } from './lesson-cards.mjs';
 import { buildRedactor } from './redact.mjs';
 import { scopeMatcher } from './scope-paths.mjs';
+import { progressFiles } from './plan-progress.mjs';
 import { appendEvent, readEvents, saveState } from './state.mjs';
 
 function git(cwd, args, input) {
@@ -36,7 +37,7 @@ function gitWithIndex(cwd, args, indexFile) {
  * The worktree as a commit would store it, written to a tree object through a scratch index so the
  * real index and the worktree stay untouched. Line endings and filters apply exactly as in a commit.
  */
-export function snapshotReviewedTree(repoDir, scratchDir) {
+export function snapshotReviewedTree(repoDir, scratchDir, plans) {
   const realIndex = git(repoDir, ['rev-parse', '--path-format=absolute', '--git-path', 'index'])?.trim();
   if (!realIndex) return null;
   const indexFile = path.join(scratchDir, `review-index-${process.pid}-${Date.now()}`);
@@ -46,7 +47,10 @@ export function snapshotReviewedTree(repoDir, scratchDir) {
     // The copied index keeps the real one's file times, which can match a same-size edit made in the
     // same second; rehashing every tracked file keeps such an edit from looking unchanged.
     if (gitWithIndex(repoDir, ['add', '--renormalize', '--', '.'], indexFile) === null) return null;
-    if (gitWithIndex(repoDir, ['add', '-A', '--', '.'], indexFile) === null) return null;
+    const progress = progressFiles(repoDir, plans).map(file => ':(literal)' + file);
+    const untracked = progress.length ? git(repoDir, ['ls-files', '--others', '-z', '--', ...progress]) : '';
+    const exclude = gitPaths(untracked ?? '').map(file => ':(exclude,literal)' + file);
+    if (gitWithIndex(repoDir, ['add', '-A', '--', '.', ...exclude], indexFile) === null) return null;
     return gitWithIndex(repoDir, ['write-tree'], indexFile)?.trim() || null;
   } finally {
     rmSync(indexFile, { force: true });
@@ -320,7 +324,8 @@ export function scanOutOfScopeChanges(ctx, pack, packDef) {
   const scope = scopeFiles(repoDir, packDef, pack);
   // Lesson cards are written by grow-loop between runs and go into the package's commit.
   const stray = changes.filter(({ path: file }) => !scope.has(file) && !isStatePath(ctx, file) && !isLessonPath(ctx, file));
-  const candidates = stray.filter(({ path: file }) => !isArtifact(file));
+  const progress = new Set(progressFiles(repoDir, ctx.state.plan_progress));
+  const candidates = stray.filter(({ path: file, status }) => !isArtifact(file) && !(status === '??' && progress.has(file)));
   const current = start == null ? null : hashWorktreeChanges(repoDir,
     candidates.filter(({ path: file }) => Object.hasOwn(start, file)));
   if (current === null) {

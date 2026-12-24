@@ -4,6 +4,21 @@ export const BLOCKING_REVIEW_SEVERITIES = ['BLOCKER', 'HIGH'];
 const REVIEW_SEVERITIES = ['BLOCKER', 'HIGH', 'MEDIUM', 'LOW'];
 // What a later review says about each problem left from the review before it.
 export const PRIOR_RESULTS = ['fixed', 'open'];
+
+// Older workspaces kept missing evidence among the blocking findings.
+export function priorAcceptanceGaps(pack) {
+  const gaps = new Map();
+  for (const item of pack?.pending_blocking_findings ?? []) {
+    if (String(item.locator ?? '').startsWith('acceptance:')) gaps.set(item.locator, item);
+  }
+  for (const { id, result, note, evidence } of pack?.last_review?.acceptance ?? []) {
+    if (result !== 'no_evidence') continue;
+    const locator = 'acceptance:' + id;
+    if (!gaps.has(locator)) gaps.set(locator, { locator, title: id + ' 没交证据', severity: 'no_evidence', detail: note || evidence });
+  }
+  return [...gaps.values()];
+}
+
 // Answers the loop keeps for itself at a choice stop.
 const RESERVED_CHOICE_IDS = ['other', 'abort'];
 
@@ -64,7 +79,8 @@ function locateInvalidJson(json) {
  * Parse the Markdown format emitted by the closing review task. With `acceptanceIds`, the report must
  * give a result for each of those criteria; with `priorTitles`, one for each problem left from the last review.
  */
-export function parseReviewReport(markdown, blockingSeverities = getBlockingReviewSeverities(), { acceptanceIds = null, priorTitles = null } = {}) {
+export function parseReviewReport(markdown, blockingSeverities = getBlockingReviewSeverities(),
+  { acceptanceIds = null, priorTitles = null, priorGaps = [] } = {}) {
   const lines = markdown.split(/\r\n|\n|\r/);
   const verdictLines = [];
   const jsonBlocks = [];
@@ -231,6 +247,23 @@ export function parseReviewReport(markdown, blockingSeverities = getBlockingRevi
       });
     }
   }
+  // Older briefs listed acceptance gaps alongside code findings. Ignore only an
+  // exact redundant verdict. Never invent evidence, discard notes or settle a code issue.
+  const redundant = [];
+  if (priorTitles && prior?.length && priorGaps.length && !errors.length) {
+    const gaps = new Map(priorGaps.map(({ title, locator }) => [title, locator.slice('acceptance:'.length)]));
+    const results = new Map((acceptance ?? []).map(({ id, result }) => [id, result]));
+    const seen = new Set();
+    prior = prior.filter(item => {
+      const { title, result } = item;
+      const id = gaps.get(title);
+      if (!results.has(id) || priorTitles.includes(title) || seen.has(id) ||
+          result !== (results.get(id) === 'pass' ? 'fixed' : 'open')) return true;
+      seen.add(id);
+      redundant.push({ id, ...item });
+      return false;
+    });
+  }
   if (priorTitles) {
     const given = (prior ?? []).map(({ title }) => title);
     for (const title of priorTitles.filter((expected) => !given.includes(expected))) {
@@ -254,6 +287,6 @@ export function parseReviewReport(markdown, blockingSeverities = getBlockingRevi
   }
   return errors.length ? { errors } : {
     verdict, summary: data.summary ?? '', findings, ...(acceptance && { acceptance }), ...(prior && { prior }),
-    ...(choices?.length && { choices })
+    ...(choices?.length && { choices }), ...(redundant.length && { redundant })
   };
 }

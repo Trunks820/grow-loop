@@ -40,6 +40,7 @@ export function packAcceptance(packDef) {
     return {
       id,
       text: match[2].trim(),
+      ...(detail?.final === true && { final: true }),
       evidence: Array.isArray(detail?.evidence) ? detail.evidence.filter((type) => typeof type === 'string') : [],
       checker: detail?.checker === 'human' ? 'human' : 'ai'
     };
@@ -54,9 +55,10 @@ export function reviewedAcceptance(packDef) {
 // The executor's per-criterion lines in 「怎么验证的」, such as "- AC1：跑了 npm test，输出最后一行 ok".
 export function acceptanceEvidenceFromNote(verification, ids) {
   const found = new Map();
+  const wanted = new Set(ids);
   for (const line of String(verification ?? '').split(/\r?\n/)) {
     const match = line.trim().match(/^(?:[-*+]\s*)?(\S+?)\s*[:：]\s*(.+)$/);
-    if (match && ids.includes(match[1]) && !found.has(match[1])) found.set(match[1], match[2].trim());
+    if (match && wanted.delete(match[1])) found.set(match[1], match[2].trim());
   }
   return found;
 }

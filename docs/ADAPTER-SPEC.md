@@ -68,7 +68,7 @@ For `codex` and `claude`, `"model": "default"` leaves the model to the CLI: no `
 
 ### Local reviewer selection
 
-Use the standalone mode before there is a workspace. It reads the current process environment and checks known commands on its PATH. It never loads a project profile, accepts executable arguments, sends a prompt or writes Loop state. Regular `grow-loop probe` still checks configured instances and records its cache and event.
+Use the standalone mode before there is a workspace. It reads the current process environment and checks known commands on its PATH. It never loads a project profile, accepts executable arguments, sends a prompt or writes Loop state. In a workspace use `grow-loop probe --routed` at startup for the assigned executors, fallback and enabled reviewer. Plain `grow-loop probe` checks all configured instances. Both record a cache and an event. Probes do not authorize actions or establish access to downstream tools.
 
 ```sh
 grow-loop probe --local

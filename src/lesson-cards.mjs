@@ -4,6 +4,7 @@ import path from 'node:path';
 import { appendEvent, ensureDir, getStatePaths, readEvents, readJsonSafe } from './state.mjs';
 import { buildRedactor, maskSecretLines } from './redact.mjs';
 import { projectWorkspace } from './workspace.mjs';
+import { repoRelativePath } from './scope-paths.mjs';
 
 // A lesson is one Markdown card: a few property lines for grow-loop, then the text for people.
 // Existing team books stay in place. New project books are private to one worktree.
@@ -362,6 +363,42 @@ export function patternsOverlap(left, right) {
   return b.prefix[a.prefix.length] === '/';
 }
 
+// Older review cards kept raw locators. The card list parser may already have
+// split a second line range off from its file at the comma.
+function locatorFiles(value, stripAnchor = false) {
+  return value.split(/[,，;；、\n]/).map((part) => part.trim())
+    .filter((part) => !part.startsWith('acceptance:') && !/^\d+(?:[-:]\d+)?$/.test(part))
+    .map((part) => (stripAnchor ? part.split('#')[0] : part).replace(/[:：]\s*\d+(?:[-:]\d+)?$/, '').trim())
+    .filter(Boolean);
+}
+
+// Resolve a basename only against concrete paths in this package. Never guess
+// a directory from a glob or from two different paths with the same name.
+function resolveShortName(name, scope) {
+  if (/[\\/]/.test(name) || !patternPrefix(name).exact) return name;
+  let match;
+  for (const file of scope) {
+    const { prefix, exact } = patternPrefix(file);
+    if (!exact || prefix.endsWith('/') || path.posix.basename(prefix) !== name) continue;
+    if (match && match !== prefix) return null;
+    match = prefix;
+  }
+  return match ?? name;
+}
+
+export function reviewCardFiles(locator, scope = [], repoDir) {
+  const result = new Set();
+  if (typeof locator !== 'string' || locator.trim().startsWith('acceptance:')) return [];
+  for (const file of locatorFiles(locator, true)) {
+    const relative = repoRelativePath(file, repoDir);
+    if (!relative || relative === '.') continue;
+    const resolved = resolveShortName(relative, scope) ?? relative;
+    const directory = path.posix.dirname(resolved);
+    result.add(directory === '.' ? resolved : directory + '/**');
+  }
+  return [...result];
+}
+
 export function executorTool(config, instanceId) {
   const cfg = config?.executors?.[instanceId];
   return String(cfg?.tool || cfg?.kind || 'self').toLowerCase();
@@ -371,7 +408,12 @@ export function executorTool(config, instanceId) {
 function packMatch(card, packDef) {
   const files = Array.isArray(packDef?.scope_files) ? packDef.scope_files : [];
   const tags = new Set((packDef?.tags || []).map((tag) => String(tag).toLowerCase()));
-  if (card.files.some((pattern) => files.some((file) => patternsOverlap(pattern, file)))) return 2;
+  for (const pattern of card.files) {
+    for (const name of locatorFiles(pattern)) {
+      const resolved = resolveShortName(name, files);
+      if (resolved && files.some((file) => patternsOverlap(resolved, file))) return 2;
+    }
+  }
   return card.tags.some((tag) => tags.has(tag.toLowerCase())) ? 1 : 0;
 }
 

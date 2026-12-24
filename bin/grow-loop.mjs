@@ -3,7 +3,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { workspaceLock } from '../src/workspace-lock.mjs';
+import { bindProgress } from '../src/plan-progress.mjs';
 import { collectLogs, markDispatchLogs, maintainLogs } from '../src/log-gc.mjs';
 
 import {
@@ -18,8 +20,10 @@ import {
   invalidateSession,
   loadWorkspace,
   ManifestChangedError,
+  readEvents,
   readJsonSafe,
   readManifest,
+  readVerificationBaseline,
   rememberSession,
   resolveStateDir,
   saveState,
@@ -38,6 +42,7 @@ import {
   pauseForReviewer,
   priorReviewItems,
   recordCommitOutcome,
+  recordEvidence,
   recordExternalCompletion,
   recordInfraFailure,
   recordImplementOutcome,
@@ -47,11 +52,13 @@ import {
   requirePackFields,
   resolveTierInstance,
   resumeFromGate,
+  runPackCommand,
+  reviewerAssessment,
   reviewerProblem,
   startOrAdvanceActivePack,
   withdrawFinding
 } from '../src/router.mjs';
-import { describeToolFailure, EXECUTABLE_NOT_FOUND, reportsToolProblem, SOFT_INFRA_ERRORS, TOOL_REPORTED_ERROR, TOOL_SILENT_EXIT } from '../src/adapters/base.mjs';
+import { describeToolFailure, EXECUTABLE_NOT_FOUND, extractCliErrorText, reportsToolProblem, SOFT_INFRA_ERRORS, TOOL_REPORTED_ERROR, TOOL_SILENT_EXIT } from '../src/adapters/base.mjs';
 import { getAdapter } from '../src/adapters/index.mjs';
 import { programIdentity } from '../src/registry.mjs';
 import { agentCommand } from '../src/agents.mjs';
@@ -59,21 +66,21 @@ import { agentInfo } from '../src/run-agent.mjs';
 import { identifyHost } from '../src/host.mjs';
 import { discoverInstalled } from '../src/discovery.mjs';
 import { probeAllInstances, probeDispatchVersion, probeLocalReview } from '../src/probe.mjs';
-import { buildTaskPrompt, completionSections, isScopeDirectory, parseCompletionNote, parseImplementBlockedReason, parseOutOfScopeItems, TASK_BRIEF_FORMAT, taskBriefWarnings } from '../src/task-builder.mjs';
-import { addProjectCard, describeCard, disableCard, legacyLessonNotice, loadCards, relatedProjectCards, selectCards, shareCard, textBlock } from '../src/lesson-cards.mjs';
+import { buildTaskPrompt, completionSections, isScopeDirectory, parseCompletionNote, parseImplementBlockedReason, parseOutOfScopeItems, matchesPreview, taskFingerprint, taskBriefWarnings } from '../src/task-builder.mjs';
+import { addProjectCard, describeCard, disableCard, legacyLessonNotice, loadCards, selectCards, shareCard, textBlock } from '../src/lesson-cards.mjs';
 import { generateEvidencePack } from '../src/evidence.mjs';
 import { buildProgressReport } from '../src/report.mjs';
 import { tokenSnapshot } from '../src/token-usage.mjs';
 import { buildRedactor } from '../src/redact.mjs';
 import { buildEnvironment, getVerificationCommands, recordVerificationBaseline, runVerification } from '../src/verify.mjs';
 import { executorForPhase, sessionPlan } from '../src/dispatch-policy.mjs';
-import { parseReviewReport } from '../src/review-report.mjs';
-import { reviewedAcceptance } from '../src/acceptance.mjs';
+import { parseReviewReport, priorAcceptanceGaps } from '../src/review-report.mjs';
+import { acceptanceEvidenceFromNote, packAcceptance, reviewedAcceptance } from '../src/acceptance.mjs';
 import { ALLOWED_GATE_REASONS } from '../src/gate.mjs';
-import { checkExternalCommits, readGitHeadCommit } from '../src/git-watch.mjs';
+import { checkExternalCommits, readGitHeadCommit, scanOutOfScopeChanges } from '../src/git-watch.mjs';
 import { packFillSteps, packNeeds, readHandoff, sameCoreIdeas } from '../src/handoff.mjs';
 import { packDependencies, validateDependencies } from '../src/schedule.mjs';
-import { acknowledgeManifest, answerQuestion, buildQuestion, buildShellStatus, dispatchStillRunning } from '../src/shell-api.mjs';
+import { acknowledgeManifest, answerQuestion, buildQuestion, buildShellStatus, dispatchReceipt, dispatchStillRunning } from '../src/shell-api.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -83,6 +90,7 @@ const PKG_VERSION = JSON.parse(fs.readFileSync(path.join(PKG_ROOT, 'package.json
 function parseArgs(argv) {
   const positionals = [];
   const flags = Object.create(null);
+  let duplicate;
   for (let i = 0; i < argv.length; i++) {
     const tok = argv[i];
     if (tok.startsWith('--')) {
@@ -96,6 +104,7 @@ function parseArgs(argv) {
         value = next;
         i++;
       }
+      if (key in flags) duplicate = key;
       if (key === 'add') {
         (flags.add ??= []).push(value);
       } else {
@@ -105,10 +114,16 @@ function parseArgs(argv) {
       positionals.push(tok);
     }
   }
-  return { positionals, flags };
+  return { positionals, flags, duplicate };
 }
 
 function outJson(obj) {
+  const next = obj?.next_command ?? obj?.now?.next_command ?? obj?.next?.next_command;
+  if (next?.startsWith('grow-loop run-pack ')) {
+    const { flags } = parseArgs(process.argv.slice(2));
+    const reuse = ['repo', 'state-dir', 'host'].filter(key => flags[key] !== undefined);
+    if (reuse.length) obj.reuse_flags = reuse.map(key => '--' + key);
+  }
   process.stdout.write(JSON.stringify(obj, null, 2) + '\n');
 }
 
@@ -119,7 +134,8 @@ Usage:
   grow-loop init      [--repo <dir>] [--state-dir <dir>] [--profile standard-test|live-smoke] [--manifest <file> | --handoff <file>] [--project <name>] [--no-gitignore] [--force]
   grow-loop import    --handoff <file> --reason "<text>" [--repo <dir>] [--state-dir <dir>]
   grow-loop ideas     --handoff <file> --reason "<人的原话>" [--repo <dir>] [--state-dir <dir>]
-  grow-loop probe     [--repo <dir>] [--state-dir <dir>] [--timeout <ms>]
+  grow-loop probe     [--routed] [--repo <dir>] [--state-dir <dir>] [--timeout <ms>]
+  grow-loop progress  --handoff <task.manifest.json> [--repo <dir>] [--state-dir <dir>]
   grow-loop agents available
   grow-loop use       [--tier1 <tool>] [--tier2 <tool>] [--reviewer <tool>] [--host <tool>]
   grow-loop agents list
@@ -127,7 +143,7 @@ Usage:
   grow-loop agents check <id>
   grow-loop agents remove <id>
   grow-loop probe --local [--host <tool>] [--host-instance <id>] [--host-model <model>] [--timeout <ms>] [--request <id> --reviewer <tool> [--instance <id>] [--reviewer-model <model>] [--reuse <fingerprint>]]
-  grow-loop status    [--format shell] [--repo <dir>] [--state-dir <dir>]
+  grow-loop status    [--format shell] [--brief] [--repo <dir>] [--state-dir <dir>]
   grow-loop answer    --question <id> --option <id> [--text "<text>"] [--repo <dir>] [--state-dir <dir>]
   grow-loop manifest-ack --reason "<text>" [--repo <dir>] [--state-dir <dir>]
   grow-loop pack insert --file <pack.json> (--after <ID> | --before <ID>) --reason "<text>"
@@ -142,10 +158,13 @@ Usage:
   grow-loop lesson share --id <ID> --human "<人的原话>"
   grow-loop lesson list
   grow-loop next      [--repo <dir>] [--state-dir <dir>]
+  grow-loop run-pack  --pack <active-id> [--host <tool>] [--repo <dir>] [--state-dir <dir>]
+                      Run one previewed package through verification and review. Never commit.
   grow-loop dispatch  [--repo <dir>] [--state-dir <dir>] [--stage implement|review] [--host <tool>] [--dry-run] [--resume [<session-id>] | --fresh] [--task-file <path>]
   grow-loop verify    [--repo <dir>] [--state-dir <dir>] [--pack <id>] [--timeout <sec>] [--mark-env "<reason>" | --record-baseline]
-  grow-loop record    <implement|verify|review|commit|external> [flags]
-  grow-loop record implement (--passed [--note-file <final.md>] | --blocked "<reason>") [--executor-tool <tool>] [--executor-model <model>] [--executor-effort <effort>]
+  grow-loop record    <implement|verify|evidence|review|commit|external> [flags]
+  grow-loop record evidence --note-file <证据.md> [--pack <id>]
+  grow-loop record implement (--passed [--note-file <final.md>] | --failed | --blocked "<reason>" | --infra-error <code>) [--summary <text>] [--executor-tool <tool>] [--executor-model <model>] [--executor-effort <effort>]
   grow-loop record review --report <report.md> [--reviewer <instance>] [--executor-tool <tool>] [--executor-model <model>] [--executor-effort <effort>]
   grow-loop record external --pack <ID> --note "<what was completed outside the loop>"
   grow-loop review withdraw --finding <n> --reason "<text>" (--missing-locator | --diff-quote <file>) [--pack <ID>]
@@ -232,7 +251,9 @@ function cmdInit(flags) {
   if (writeManifest) writeJsonAtomic(paths.manifestPath, manifest);
 
   if (!existingState) {
-    saveState(stateDir, createInitialState(repoDir, stateDir, profileName, manifest));
+    const initial = createInitialState(repoDir, stateDir, profileName, manifest);
+    if (sourceFlag === 'handoff') bindProgress(initial, manifest, sourceFile);
+    saveState(stateDir, initial);
   }
   if (writeManifest || !fs.existsSync(paths.manifestSnapshotPath)) {
     writeJsonAtomic(paths.manifestSnapshotPath, manifest);
@@ -297,6 +318,7 @@ function cmdImport(flags) {
     throw new Error(`Pack ${summary.imported_packs[duplicateIndex].id} already exists.`);
   }
   const manifest = { ...ctx.manifest, packs: [...ctx.manifest.packs, ...imported.packs] };
+  bindProgress(ctx.state, manifest, file);
   maintainLogs(flags, false, manifest);
   writeManifestWithReason(ctx, manifest, reason, 'handoff_import');
   // New packs keep the workspace's core ideas; changing them takes the human's words.
@@ -349,6 +371,11 @@ async function cmdUse(flags) {
   if (Object.values(state.packs).some(pack => pack.inflight_run)) throw Error('有派单正在进行，请等它结束再更换工具。');
   const roles = ['tier1', 'tier2', 'reviewer'].filter(role => flags[role] !== undefined);
   if (!roles.length) throw Error('请指定 --tier1、--tier2 或 --reviewer。');
+  // Accept preview.2 commands. Naming the reviewer for a configured developer is sufficient.
+  const legacyAllow = flags['allow-same-tool-review'];
+  if (legacyAllow !== undefined && (legacyAllow !== true || !roles.includes('reviewer'))) {
+    throw Error('--allow-same-tool-review 必须与本次明确指定的 --reviewer 一起使用。');
+  }
   const selected = {};
   for (const role of roles) {
     const tool = flags[role];
@@ -358,13 +385,21 @@ async function cmdUse(flags) {
       if (!info.review) throw Error('所选工具没有独立只读授权。');
       await checkIndependent(info, flags, state.repo_dir);
     }
-    const name = 'local-' + tool;
+    const base = 'local-' + tool;
+    const sameTool = role === 'reviewer' && (legacyAllow ||
+      [config.routing.tier1, config.routing.tier2].includes(base));
+    const separate = sameTool || (role === 'reviewer' && config.routing.reviewer === base + '-reviewer');
+    const name = separate ? base + '-reviewer' : base;
     const previous = config.executors[name];
     if (previous && previous.local_tool !== tool) throw Error('已有同名执行器，请保留原配置并改用其他名称。');
     const kind = ['codex', 'claude'].includes(tool) ? tool : 'auto';
     config.executors[name] = { ...previous, kind, local_tool: tool, model: previous?.model || 'default',
       ...(kind === 'auto' && { agent: tool }), agent_fingerprint: info.fingerprint };
     config.routing[role] = name;
+    if (role === 'reviewer') {
+      delete config.routing.same_tool_review;
+      if (sameTool) config.routing.same_tool_review = { reviewer: name, tool, fingerprint: info.fingerprint };
+    }
     selected[role] = tool;
   }
   const { tier1, tier2, reviewer } = config.routing;
@@ -372,13 +407,23 @@ async function cmdUse(flags) {
     const cfg = config.executors[name];
     return cfg && programIdentity(getAdapter(cfg.kind).resolveCommand?.(cfg, state.repo_dir)?.cmd);
   };
+  const warnings = [];
   if (reviewer && reviewer !== 'self') {
     const key = identity(reviewer);
-    if ([tier1, tier2].some(name => name === reviewer || key && key === identity(name)))
-      throw Error('同一工具不能既开发又审查，请另选审查员。');
+    const overlap = [tier1, tier2].filter(name => name === reviewer || key && key === identity(name));
+    const tool = config.executors[reviewer]?.local_tool;
+    if (overlap.some(name => !tool || config.executors[name]?.local_tool !== tool)) {
+      throw Error('同一工具不可通过不同别名同时开发和审查，请按工具名称选择。');
+    }
+    if (overlap.length) {
+      warnings.push(config.routing.same_tool_review
+        ? '该工具参与开发的包将使用新会话只读复核，不能视为跨模型独立审查。'
+        : '该工具参与开发的包会在派审前暂停。请用 use --reviewer 指定复核工具以分开两个会话。');
+    }
   }
   writeJsonAtomic(paths.configPath, config);
-  outJson({ selected, dispatched: false });
+  outJson({ selected, dispatched: false, ...(warnings.length && { warnings }),
+    ...(config.routing.same_tool_review && { same_tool_review: config.routing.same_tool_review.reviewer }) });
 }
 
 async function cmdProbe(flags) {
@@ -396,7 +441,15 @@ async function cmdProbe(flags) {
     return;
   }
   const ctx = loadWorkspace(flags.repo, flags['state-dir']);
+  if (flags.routed !== undefined && flags.routed !== true) throw Error('请单独使用 --routed。');
+  const pack = ctx.state.packs[ctx.state.active_pack_id];
+  const routes = flags.routed ? new Set([
+    pack?.active_instance || resolveTierInstance(ctx.config, 'tier1'),
+    resolveTierInstance(ctx.config, 'tier2'),
+    ...(getBudgets(ctx.config).reviewMode === 'none' ? [] : [resolveTierInstance(ctx.config, 'reviewer', pack)])
+  ]) : null;
   const report = await probeAllInstances(ctx, {
+    routes,
     timeoutMs: flags.timeout ? Number(flags.timeout) : undefined
   });
   outJson(report);
@@ -405,8 +458,9 @@ async function cmdProbe(flags) {
 function cmdStatus(flags) {
   if (flags.format !== undefined && flags.format !== 'shell') throw new Error('Use --format shell, or omit --format.');
   const ctx = loadWorkspace(flags.repo, flags['state-dir'], { allowPendingManifest: true, readOnly: true });
-  if (flags.format === 'shell') {
-    outJson(buildShellStatus(ctx));
+  if (flags.brief !== undefined && flags.brief !== true) throw Error('请单独使用 --brief。');
+  if (flags.format === 'shell' || flags.brief) {
+    outJson(buildShellStatus(ctx, { brief: !!flags.brief }));
     return;
   }
   const redactor = buildRedactor(ctx.config?.redaction?.extra_patterns || []);
@@ -646,6 +700,12 @@ function cmdTodo(sub, flags) {
 function cmdNext(flags) {
   const ctx = loadWorkspace(flags.repo, flags['state-dir']);
   const directive = startOrAdvanceActivePack(ctx);
+  if (['IMPLEMENT', 'VERIFY', 'REVIEW'].includes(directive.action)) {
+    const pack = ctx.state.packs[directive.pack_id];
+    if (pack && (pack.inflight_run || dispatchReceipt(pack, readEvents(ctx.paths.eventsPath))?.unconfirmed)) {
+      directive.next_command = 'grow-loop status --brief';
+    }
+  }
   const notice = legacyLessonNotice(ctx);
   if (notice) saveState(ctx.stateDir, ctx.state);
   const { warnings } = lessonWarnings(ctx);
@@ -725,13 +785,15 @@ function recordReviewReport(ctx, { packId, reportPath, reviewer, reviewerModel, 
   const acceptanceIds = reviewedAcceptance(getPackDef(ctx.manifest, packId || ctx.state.active_pack_id)).map(({ id }) => id);
   // A review after the first gives a verdict on each problem the last one left.
   const priorTitles = pack ? priorReviewItems(ctx, pack).map(({ key }) => key) : [];
+  const priorGaps = priorAcceptanceGaps(pack);
   report ??= parseReviewReport(markdown, getBudgets(ctx.config).blockingSeverities,
-    { acceptanceIds, priorTitles: priorTitles.length ? priorTitles : null });
+    { acceptanceIds, priorTitles, priorGaps });
   if (report.errors) {
     const redactor = buildRedactor(ctx.config?.redaction?.extra_patterns || []);
     const invalid = {
       outcome: 'review_report_invalid',
       report_path: redactor.redactString(reportPath),
+      recovery: '保留原报告，先核对下列错误。验收结论只写入 acceptance，prior 严格照任务书示例标题填写。不要重跑整轮或由总控代写。仅在允许手工登记时用原审查员更正的报告执行 record review --report <file> --reviewer <instance>。受管或同工具复核须保留只读派单来源。',
       errors: report.errors
     };
     appendEvent(ctx.stateDir, ctx.config, {
@@ -745,53 +807,13 @@ function recordReviewReport(ctx, { packId, reportPath, reviewer, reviewerModel, 
     process.exitCode = 1;
     return invalid;
   }
-  return recordReviewOutcome(ctx, { ...report, packId, reportPath, reviewer, reviewerModel, reviewRound, runId, executor, dispatch });
+  const { redundant, ...validated } = report;
+  const outcome = recordReviewOutcome(ctx, { ...validated, packId, reportPath, reviewer, reviewerModel, reviewRound, runId, executor, dispatch });
+  if (redundant) outcome.redundant_acceptance = buildRedactor(ctx.config?.redaction?.extra_patterns || []).redactValue(redundant);
+  return outcome;
 }
 
-function taskFingerprint(ctx, pack, packDef, stage, instanceId) {
-  const { paths } = ctx;
-  const inputs = {
-    status: pack.status,
-    tier1_repairs: pack.tier1_repairs,
-    tier2_repairs: pack.tier2_repairs,
-    review_rounds: pack.review_rounds,
-    tier1_reviews: pack.tier1_reviews,
-    tier2_reviews: pack.tier2_reviews,
-    review_limits: [pack.tier1_review_limit, pack.tier2_review_limit],
-    repair_limits: [pack.tier1_repair_limit, pack.tier2_repair_limit],
-    current_tier: pack.current_tier,
-    active_instance: pack.active_instance,
-    last_verify: pack.last_verify,
-    findings: pack.pending_blocking_findings,
-    decisions: pack.decisions,
-    continue_pending: stage === 'implement' ? pack.continue_pending : undefined,
-    gates: pack.resolved_gates,
-    completion_note: stage === 'review' ? pack.completion_note : undefined,
-    choice_answers: pack.choice_answers,
-    brief_format: TASK_BRIEF_FORMAT,
-    config: ctx.config
-  };
-  const hash = createHash('sha256').update(JSON.stringify(inputs));
-  // The cards in this brief, and for a review the cards it must not repeat: editing a card changes the brief.
-  const role = stage === 'review' ? 'review' : 'dev';
-  hash.update(JSON.stringify([
-    selectCards(ctx, packDef, { role, instance: instanceId }).map(({ id, title, do: action, why, path: file }) => [id, title, action, why, file]),
-    role === 'review' ? relatedProjectCards(ctx, packDef).map(({ id, title }) => [id, title]) : []
-  ]));
-  const files = [paths.manifestSnapshotPath, paths.techDebtJsonPath];
-  if (stage === 'implement' && ctx.config?.verification?.baseline) files.push(paths.baselinePath);
-  for (const file of files) {
-    hash.update('\0');
-    try {
-      hash.update(fs.readFileSync(file));
-    } catch (error) {
-      if (error.code !== 'ENOENT') throw error;
-    }
-  }
-  return hash.digest('hex');
-}
-
-function prepareDispatch(ctx, pack, packDef, stage, instanceId, suppliedTask) {
+function prepareDispatch(ctx, pack, packDef, stage, instanceId, suppliedTask, fingerprint) {
   const prepared = pack.prepared_run;
   const reusable = prepared?.stage === stage && prepared.instance === instanceId;
   const startedAt = new Date().toISOString();
@@ -802,11 +824,11 @@ function prepareDispatch(ctx, pack, packDef, stage, instanceId, suppliedTask) {
     : fs.mkdtempSync(path.join(runsDir, [stamp, stage, encodeURIComponent(instanceId), ''].join('-')));
   ensureDir(runDir);
   ensureDir(path.join(ctx.paths.artifactsDir, pack.id));
-  const fingerprint = taskFingerprint(ctx, pack, packDef, stage, instanceId);
   const generatedTask = path.join(runDir, 'task.md');
   let taskFile = suppliedTask;
   if (!taskFile) {
     taskFile = reusable && prepared.task_file === generatedTask && prepared.fingerprint === fingerprint && fs.existsSync(generatedTask)
+      && (!prepared.brief_digest || createHash('sha256').update(fs.readFileSync(generatedTask)).digest('hex') === prepared.brief_digest)
       ? generatedTask : buildTaskPrompt(ctx, { pack, packDef, stage, runDir, instance: instanceId });
   }
   // A brief someone else wrote carries no cards that grow-loop knows of.
@@ -826,9 +848,8 @@ function observeExecutor(state, instance, { executable_path: file, executor_vers
   return { old_path: previous.path, old_version: previous.version, new_path: file, new_version: version };
 }
 
-async function cmdDispatch(flags, lock) {
+async function cmdDispatch(flags, lock, ctx = loadWorkspace(flags.repo, flags['state-dir']), requirePreview = false) {
   const dispatchStarted = performance.now();
-  const ctx = loadWorkspace(flags.repo, flags['state-dir']);
   const packId = flags.pack || ctx.state.active_pack_id;
   const pack = ctx.state.packs[packId];
   const packDef = getPackDef(ctx.manifest, packId);
@@ -836,6 +857,7 @@ async function cmdDispatch(flags, lock) {
   if (pack.status === 'COMMITTED') throw new Error(`Pack ${packId} is already committed.`);
   if (ctx.state.loop_status === 'ABORTED') throw new Error('The loop was aborted.');
   requireHandoffPreflight(pack, packDef, ctx);
+  if (pack.evidence_pending && pack.status !== 'IMPLEMENT') return buildNextDirective(ctx, pack, packDef);
   requirePackFields(pack, packDef, ctx);
 
   const stage = String(flags.stage || (pack.status === 'REVIEW' ? 'review' : 'implement')).toLowerCase();
@@ -858,16 +880,15 @@ async function cmdDispatch(flags, lock) {
   const redactor = buildRedactor(ctx.config?.redaction?.extra_patterns || []);
   const gitCheck = checkPackGit(ctx, pack, packDef, readOnly);
   if (gitCheck.action === 'PAUSE_FOR_HUMAN') {
-    outJson(gitCheck);
-    return;
+    return gitCheck;
   }
-  const reviewer = readOnly ? reviewerProblem(ctx, pack, instanceId) : null;
+  const { problem: reviewer, review_mode } = readOnly ? reviewerAssessment(ctx, pack, instanceId) : {};
+  const reviewMeta = review_mode ? { review_mode } : {};
   if (reviewer && flags.instance) throw new Error(reviewer);
   if (reviewer) {
     // A configured reviewer that does not qualify stops before anything runs; nothing is charged.
     const paused = pauseForReviewer(ctx, pack, instanceId, reviewer);
-    outJson({ ...buildNextDirective(ctx, pack, packDef), transition: paused });
-    return;
+    return { ...buildNextDirective(ctx, pack, packDef), transition: paused };
   }
   const inflight = pack.inflight_run;
   if (!flags['dry-run'] && dispatchStillRunning(inflight)) {
@@ -877,6 +898,11 @@ async function cmdDispatch(flags, lock) {
     throw new Error('This pack has a self run awaiting grow-loop record ' + inflight.stage + '.');
   }
   const warnings = taskBriefWarnings(packDef, ctx.config, ctx.state.repo_dir);
+  if (review_mode) {
+    if (flags.resume !== undefined) throw Error('同工具复核必须使用全新只读会话，不能使用 --resume。');
+    if (flags['task-file'] !== undefined) throw Error('同工具复核须使用 Loop 生成的只读任务书。');
+    warnings.push('同工具只读复核，使用全新会话，未验证跨模型独立性。');
+  }
   if (adapter.kind === 'custom-cmd') {
     if (!instanceCfg.model) warnings.push('custom-cmd 未配置 model，执行记录里的模型会是空的。');
     if (!instanceCfg.session_id_pattern && Array.isArray(instanceCfg.resume_args) &&
@@ -890,9 +916,23 @@ async function cmdDispatch(flags, lock) {
   }
   const resolvedCommand = adapter.resolveCommand?.(instanceCfg, ctx.state.repo_dir);
   const { key: sessionKey, id: resumeSessionId } = sessionPlan({
-    state: ctx.state, pack, stage, phase, instance: instanceId, cfg: instanceCfg, command: resolvedCommand, flags, warnings
+    state: ctx.state, pack, stage, phase, instance: instanceId, cfg: instanceCfg, command: resolvedCommand,
+    flags: review_mode ? { ...flags, fresh: true } : flags, warnings
   });
-  const prepared = prepareDispatch(ctx, pack, packDef, stage, instanceId, suppliedTask);
+  // Manual overrides must not recover a review session as a developer (or vice
+  // versa), even after a role change cleared its entry in the live state.
+  if (resumeSessionId && typeof flags.resume === 'string' && readEvents(ctx.paths.eventsPath).some(e =>
+    e.session_id === resumeSessionId && (e.type === 'dispatch_finished' && e.stage !== stage ||
+      e.type === 'implement_completed' && readOnly || e.type === 'review_recorded' && !readOnly))) {
+    throw Error('会话属于其他角色，请使用 --fresh。');
+  }
+  const fingerprint = taskFingerprint(ctx, pack, packDef, stage, instanceId);
+  if (requirePreview) {
+    if (!matchesPreview(pack, stage, instanceId, fingerprint)) {
+      return { action: 'PREVIEW_REQUIRED', next_command: 'grow-loop dispatch --dry-run --stage ' + stage };
+    }
+  }
+  const prepared = prepareDispatch(ctx, pack, packDef, stage, instanceId, suppliedTask, fingerprint);
   const { run_id: runId, run_dir: runDir, task_file: taskFilePath, lessons_used: lessonsUsed } = prepared;
   const adapterInput = {
     instanceId, cfg: instanceCfg, repoDir: ctx.state.repo_dir, runDir, taskFilePath,
@@ -901,6 +941,9 @@ async function cmdDispatch(flags, lock) {
 
   if (flags['dry-run']) {
     const receipt = await adapter.dryRun(adapterInput);
+    if (!suppliedTask && flags.instance === undefined && flags.fresh === undefined && flags.resume === undefined) {
+      prepared.brief_digest = createHash('sha256').update(fs.readFileSync(taskFilePath)).digest('hex');
+    }
     pack.prepared_run = prepared;
     saveState(ctx.stateDir, ctx.state);
     appendEvent(ctx.stateDir, ctx.config, {
@@ -911,8 +954,9 @@ async function cmdDispatch(flags, lock) {
       run_id: runId,
       lessons_used: lessonsUsed
     });
-    outJson({ run_id: runId, run_dir: runDir, dry_run: receipt, warnings: [...warnings, ...(receipt.warnings ?? [])], ...gitCheck });
-    return;
+    const next = flags.instance === undefined && stage === pack.status.toLowerCase() &&
+      !dispatchReceipt(pack, readEvents(ctx.paths.eventsPath))?.unconfirmed && runPackCommand(ctx, pack, packDef);
+    return { run_id: runId, run_dir: runDir, dry_run: receipt, ...(next && { next_command: next }), ...reviewMeta, warnings: [...warnings, ...(receipt.warnings ?? [])], ...gitCheck };
   }
 
   const startedAt = new Date().toISOString();
@@ -921,7 +965,7 @@ async function cmdDispatch(flags, lock) {
     kind: adapter.kind, tier: pack.current_tier || 'tier1', active_instance: pack.active_instance,
     started_at: startedAt, session_id: resumeSessionId, session_key: sessionKey, pid: process.pid
   };
-  const dispatch = { tier: pack.inflight_run.tier, instance: instanceId, sessionKey };
+  const dispatch = { tier: pack.inflight_run.tier, instance: instanceId, sessionKey, ...reviewMeta };
   if (!readOnly && !resumeSessionId && adapter.kind !== 'self' && pack.active_instance === instanceId) {
     pack.last_session_id = null;
     pack.last_session_route = null;
@@ -950,6 +994,7 @@ async function cmdDispatch(flags, lock) {
     }
     appendEvent(ctx.stateDir, ctx.config, {
       type: 'dispatch_started', pack_id: pack.id, stage, instance: instanceId, read_only: readOnly,
+      ...reviewMeta,
       run_id: runId, started_at: startedAt, resumed_session: resumeSessionId || null, lessons_used: lessonsUsed, ...executable,
       program_identity: programIdentity(resolvedCommand?.cmd),
       phase, tier: dispatch.tier, executor_tool: adapter.kind, executor_effort: instanceCfg.reasoning_effort ?? null,
@@ -1006,6 +1051,7 @@ async function cmdDispatch(flags, lock) {
       }
       appendEvent(ctx.stateDir, ctx.config, {
         type: 'dispatch_finished', run_id: runId, pack_id: pack.id, stage,
+        ...((startedSessionId || result.session_id) && { session_id: startedSessionId || result.session_id }),
         elapsed_seconds: result.elapsed_seconds ?? null, status: result.status,
         token_usage: tokenSnapshot(result),
         ...(managed && { executor_version: result.executor_version })
@@ -1060,15 +1106,25 @@ async function cmdDispatch(flags, lock) {
           });
           recordOutOfScopeReport(ctx, packId, runId, markdown, warnings);
           markDispatchLogs(ctx, runDir, packId, result, transition);
+        } else if (readOnly && (result.status === 'failed' || result.infra_error === TOOL_REPORTED_ERROR) &&
+            permissionFailure(readLogTail(path.join(runDir, 'stdout.log')), readLogTail(path.join(runDir, 'stderr.log')))) {
+          transition = recordInfraFailure(ctx, current, {
+            instance: instanceId, infraError: 'INFRA_PERMISSION', summary: permissionAdvice, stage
+          });
         } else if (readOnly && result.infra_error === EXECUTABLE_NOT_FOUND) {
           transition = recordInfraFailure(ctx, current, {
             instance: instanceId, infraError: result.infra_error, summary: result.summary, stage
           });
         } else if (readOnly && result.status === 'completed' && !result.infra_error && result.final_md) {
+          if (review_mode && (result.read_only !== true ||
+              (startedSessionId && result.session_id && result.session_id !== startedSessionId))) {
+            throw Error('无法核实同工具复核的只读会话，未采纳报告。');
+          }
           transition = recordReviewReport(ctx, {
             packId, reportPath: result.final_md, reviewer: instanceId, reviewerModel: instanceCfg.model || null,
             reviewRound, runId, executor, dispatch
           });
+          if (transition.redundant_acceptance) warnings.push('已按 acceptance 核对并略去 prior 中结论一致的重复验收项，原报告保留。');
           markDispatchLogs(ctx, runDir, packId, result, transition);
         }
       } else {
@@ -1092,8 +1148,19 @@ async function cmdDispatch(flags, lock) {
     }
   }
 
-  outJson({ run_id: runId, run_dir: runDir, result, transition, warnings, ...gitCheck,
-    ...(transition?.question && { question: transition.question }) });
+  if (['INFRA_PERMISSION', 'ACP_PERMISSION'].includes(transition?.gate?.error_class ?? result?.infra_error)) {
+    warnings.push(permissionAdvice);
+  }
+  return { run_id: runId, run_dir: runDir, result, transition, warnings, ...reviewMeta, ...gitCheck,
+    ...(transition?.question && { question: transition.question }) };
+}
+
+const permissionAdvice = '请核对受派会话的子进程权限、沙箱和审批策略。工具可见不代表能调用，不要自动提权或重派。';
+
+// Only failed CLI diagnostics count. A successful agent can quote denied calls in ordinary work.
+function permissionFailure(stdout, stderr) {
+  const diagnostic = extractCliErrorText(stdout) + '\n' + stderr;
+  return /access (?:is )?denied|permission[_ ]denied|\b(?:EPERM|EACCES)\b|拒绝访问|访问被拒绝|os error 5\b|approval[ _-]policy\W{1,16}(?:is\s+)?never\b|禁止(?:申请|请求)?审批/i.test(diagnostic);
 }
 
 // The tool's environment problem counts only when it handed back no completion note or blocked section.
@@ -1105,6 +1172,7 @@ function implementInfraError(result, markdown, runDir) {
   if (result.infra_error || handedBack) return result.infra_error || null;
   const stdout = readLogTail(path.join(runDir, 'stdout.log'));
   const stderr = readLogTail(path.join(runDir, 'stderr.log'));
+  if (result.status === 'failed' && permissionFailure(stdout, stderr)) return 'INFRA_PERMISSION';
   if (reportsToolProblem(stdout, stderr)) return TOOL_REPORTED_ERROR;
   if (result.status === 'failed' && !String(markdown ?? '').trim() && !stderr.trim()) return TOOL_SILENT_EXIT;
   return null;
@@ -1179,8 +1247,40 @@ function executorFlags(flags) {
     .map((field) => ['executor_' + field, requireText(flags['executor-' + field], 'executor-' + field)]));
 }
 
+function validateRecordArgs(positionals, flags, duplicate) {
+  const sub = positionals[1];
+  const results = sub === 'implement' ? ['passed', 'failed', 'blocked', 'infra-error'] : ['passed', 'failed'];
+  const fields = {
+    implement: [...results, 'summary', 'note-file', 'run-id', 'session-id', 'executor-tool', 'executor-model', 'executor-effort'],
+    verify: [...results, 'summary', 'command', 'allow-self-report'],
+    evidence: ['note-file']
+  };
+  if (!Object.hasOwn(fields, sub)) return;
+  const allowed = new Set(['repo', 'state-dir', 'pack', ...fields[sub]]);
+  if (positionals.length !== 2) throw Error('record ' + sub + ' 不接受额外位置参数。');
+  if (duplicate !== undefined) throw Error('record ' + sub + ' 参数重复：--' + duplicate);
+  for (const key of Object.keys(flags)) {
+    if (!allowed.has(key)) throw Error('record ' + sub + ' 不支持 --' + key +
+      (sub === 'implement' && key === 'report' ? '。完成说明请用 --passed --note-file <file>，审查报告请用 record review --report <file>。' : '。'));
+    if (key === 'passed' || key === 'failed' || key === 'allow-self-report') {
+      if (flags[key] !== true) throw Error('--' + key + ' 不接受参数。');
+    } else requireText(flags[key], key);
+  }
+  if (sub === 'evidence') return requireText(flags['note-file'], 'note-file');
+  if (results.filter(key => key in flags).length !== 1) {
+    throw Error('record ' + sub + ' 必须且只能指定一个结果：' + results.map(key => '--' + key).join('、') + '。');
+  }
+  if ('note-file' in flags && !flags.passed) throw Error('Use --note-file only with --passed.');
+}
+
 function cmdRecord(sub, flags) {
   const ctx = loadWorkspace(flags.repo, flags['state-dir']);
+  if (sub === 'evidence') {
+    const markdown = readFinalReply(path.resolve(requireText(flags['note-file'], 'note-file')));
+    if (!markdown) throw Error('请提供可读的验收证据文件。');
+    outJson(recordEvidence(ctx, { packId: flags.pack, markdown }));
+    return;
+  }
   if (sub === 'external') {
     outJson(recordExternalCompletion(ctx, { packId: flags.pack, note: flags.note }));
     return;
@@ -1191,13 +1291,9 @@ function cmdRecord(sub, flags) {
   const packDef = getPackDef(ctx.manifest, packId);
 
   if (sub === 'implement') {
-    if ('blocked' in flags && 'passed' in flags) {
-      throw new Error('Use either --blocked "<reason>" or --passed.');
-    }
-    const passed = Boolean(flags.passed) && !flags.failed && !flags['infra-error'];
+    const passed = flags.passed === true;
     let completionNote = null;
     if (flags['note-file'] !== undefined) {
-      if (!passed) throw new Error('Use --note-file only with --passed.');
       const markdown = readFinalReply(path.resolve(requireText(flags['note-file'], 'note-file')));
       if (markdown === null) throw new Error('--note-file must point to a readable Markdown file.');
       if (parseImplementBlockedReason(markdown)) {
@@ -1315,41 +1411,192 @@ function cmdRecord(sub, flags) {
   }
 
   if (sub === 'lesson') throw new Error('0.3.0 起 record lesson 改成了 grow-loop lesson add，要附上人的原话（--human）。');
-  throw new Error(`Unknown record subcommand "${sub}". Use: implement | verify | review | commit | external`);
+  throw new Error(`Unknown record subcommand "${sub}". Use: implement | verify | evidence | review | commit | external`);
 }
 
-async function cmdVerify(flags) {
+async function cmdVerify(flags, ctx = loadWorkspace(flags.repo, flags['state-dir'])) {
   const recordBaseline = 'record-baseline' in flags;
   if (recordBaseline && 'mark-env' in flags) {
     throw new Error('--record-baseline 和 --mark-env 不能一起用。');
   }
-  const ctx = loadWorkspace(flags.repo, flags['state-dir']);
   const timeoutSec = flags.timeout ? Number(flags.timeout) : undefined;
   if (recordBaseline) {
-    outJson(await recordVerificationBaseline(ctx, { timeoutSec }));
-    return;
+    return recordVerificationBaseline(ctx, { timeoutSec });
   }
   const packId = flags.pack || ctx.state.active_pack_id;
   const pack = ctx.state.packs[packId];
   const gitCheck = checkPackGit(ctx, pack, getPackDef(ctx.manifest, packId),
     pack?.status === 'VERIFY' || Boolean(pack?.last_verify?.repair_undo && typeof flags['mark-env'] === 'string' && flags['mark-env'].trim()));
   if (gitCheck.action === 'PAUSE_FOR_HUMAN') {
-    outJson(gitCheck);
-    return;
+    return gitCheck;
   }
   const res = await runVerification(ctx, {
     packId,
     timeoutSec,
     markEnv: flags['mark-env']
   });
-  outJson({ ...res, ...gitCheck, ...(res.transition?.question && { question: res.transition.question }) });
+  return { ...res, ...gitCheck, ...(res.transition?.question && { question: res.transition.question }) };
+}
+
+// Only advance after an expected, recorded transition. A failed review must
+// consume one of the existing repair rounds before a new implementation runs.
+function canContinuePack(action, outcome, current, previousRepairs) {
+  if (!current) return false;
+  if (action === 'IMPLEMENT') return outcome === 'ready_for_verify' && current.status === 'VERIFY';
+  if (action === 'VERIFY') {
+    return (outcome === 'ready_for_review' && current.status === 'REVIEW') ||
+      (outcome === 'ready_to_commit' && current.status === 'READY_TO_COMMIT');
+  }
+  if (outcome === 'review_passed') return current.status === 'READY_TO_COMMIT';
+  return ['repair_tier1', 'repair_tier2', 'escalated_tier2', 'escalated_tier2_on_review_cap'].includes(outcome)
+    && current.status === 'IMPLEMENT' && getRepairRounds(current) > previousRepairs;
+}
+
+// One pinned package. No background process, gate answers, commits or automatic replay.
+async function runPack(flags, lock) {
+  for (const key of Object.keys(flags)) {
+    if (!['pack', 'host', 'repo', 'state-dir'].includes(key)) throw Error('run-pack 不支持 --' + key);
+  }
+  const id = requireText(flags.pack, 'pack');
+  const load = () => loadWorkspace(flags.repo, flags['state-dir']);
+  let ctx = load();
+  const { config, manifest, stateDir } = ctx;
+  const steps = [];
+  const warnings = new Set();
+  const stop = (action, detail = {}) => ({
+    pack_id: id, action, steps, warnings: [...warnings],
+    ...(steps.some(step => step.review_mode === 'same_tool') && { review_mode: 'same_tool' }), ...detail
+  });
+  for (;;) {
+    const pack = ctx.state.packs[id];
+    if (!Object.hasOwn(ctx.state.packs, id) || id !== ctx.state.active_pack_id ||
+        ctx.stateDir !== stateDir || ctx.state.loop_status !== 'RUNNING') {
+      return stop('CHECK_STATUS', { next_command: 'grow-loop status --format shell' });
+    }
+    if (!isDeepStrictEqual(ctx.config, config) || !isDeepStrictEqual(ctx.manifest, manifest)) {
+      return stop('PLAN_CHANGED', { next_command: 'grow-loop next' });
+    }
+    if (Object.values(ctx.state.packs).some(p => p.inflight_run) ||
+        (!steps.length && !pack.gate && dispatchReceipt(pack, readEvents(ctx.paths.eventsPath))?.unconfirmed)) {
+      return stop('CHECK_DISPATCH', { next_command: 'grow-loop status --format shell' });
+    }
+    if (pack.status === 'PENDING') return stop('PREFLIGHT_REQUIRED', { next_command: 'grow-loop next' });
+    const def = getPackDef(ctx.manifest, id);
+    const directive = buildNextDirective(ctx, pack, def);
+    const { action, next_command, question } = directive;
+    for (const warning of directive.warnings ?? []) warnings.add(warning);
+    if (directive.git_watch?.message) warnings.add(directive.git_watch.message);
+    if (directive.worktree_notice) warnings.add(directive.worktree_notice);
+    if (action === 'COMMIT') {
+      return stop('READY_TO_COMMIT', {
+        passed_by: pack.passed_by?.kind, verify_dir: pack.last_verify?.run_dir,
+        ...(pack.passed_by?.review_mode && { review_mode: pack.passed_by.review_mode }),
+        human_checks: packAcceptance(def).filter(c => c.checker === 'human').map(c => c.id)
+      });
+    }
+    if (action === 'EVIDENCE_INCOMPLETE') {
+      const { missing, details, hint } = directive;
+      return stop(action, { missing, details, hint, next_command });
+    }
+    if (!['IMPLEMENT', 'VERIFY', 'REVIEW'].includes(action)) return stop(action, { question, next_command });
+    if (def.external_effects?.length && action !== 'REVIEW') {
+      return stop('HOST_REQUIRED', { stage: action.toLowerCase(), reason: 'EXTERNAL_EFFECT',
+        hint: '核对已授权的操作及实跑记录，按阶段手动执行，不自动重放外部操作。' });
+    }
+    if (!getVerificationCommands(config, def).length && action !== 'REVIEW') return stop('VERIFY_COMMANDS_REQUIRED');
+    if (config.verification?.baseline && !readVerificationBaseline(ctx.paths.baselinePath)) {
+      return stop('BASELINE_REQUIRED');
+    }
+    const stage = action.toLowerCase();
+    const previousRepairs = getRepairRounds(pack);
+    let receipt;
+    if (action === 'VERIFY') {
+      receipt = await cmdVerify(flags, ctx);
+    } else {
+      const instance = action === 'REVIEW' ? directive.reviewer_instance : directive.instance;
+      if (action === 'IMPLEMENT') {
+        if ((config.executors?.[instance]?.kind ?? 'self') === 'self') return stop('HOST_REQUIRED', { stage, next_command });
+        const watch = checkPackGit(ctx, pack, def, true);
+        if (watch.question) return stop(watch.action, { question: watch.question });
+        if (watch.git_watch?.message) warnings.add(watch.git_watch.message);
+        if (pack.base_commit && (watch.git_watch?.status === 'skipped' ||
+            (watch.git_watch?.branch !== undefined && watch.git_watch.branch !== pack.base_branch))) {
+          return stop('CHECK_WORKTREE');
+        }
+        const scan = scanOutOfScopeChanges(ctx, pack, def);
+        if (scan.notices.worktree_notice) warnings.add(scan.notices.worktree_notice);
+        if (scan.files?.length || (scan.files === null && scan.git_expected)) {
+          return stop('CHECK_WORKTREE', { next_command: 'grow-loop status' });
+        }
+      }
+      if (action === 'REVIEW') {
+        const note = pack.completion_note;
+        const required = reviewedAcceptance(def).map(c => c.id);
+        const given = note?.criterion_evidence
+          ? new Set(note.criterion_evidence.map(c => c.id))
+          : acceptanceEvidenceFromNote(note?.verification, required);
+        const supplied = acceptanceEvidenceFromNote(pack.evidence_note, required);
+        // The reviewer may already have independently located evidence absent from the developer's note.
+        const checked = new Set(!pack.review_changed_questions && pack.last_review?.at >= pack.last_verify?.at
+          ? (pack.last_review.acceptance ?? []).filter(c => c.result === 'pass').map(c => c.id) : []);
+        const missing = required.filter(key => !given.has(key) && !supplied.has(key) && !checked.has(key));
+        if (missing.length) {
+          pack.evidence_pending = missing.map(id => ({ id, note: '完成说明缺少该项证据' }));
+          delete pack.prepared_run;
+          saveState(stateDir, ctx.state);
+          const request = buildNextDirective(ctx, pack, def);
+          return stop(request.action, { missing, details: request.details, hint: request.hint, next_command: request.next_command });
+        }
+      }
+      if (action === 'REVIEW' && (config.executors?.[instance]?.kind ?? 'self') === 'self') {
+        return stop('HOST_REQUIRED', { stage, next_command });
+      }
+      if (steps.length && action === 'IMPLEMENT') {
+        const preview = await cmdDispatch({ ...flags, stage, 'dry-run': true }, lock, ctx);
+        if (!preview.dry_run) return stop(preview.action, { question: preview.question });
+        for (const warning of preview.warnings) warnings.add(warning);
+      }
+      receipt = await cmdDispatch({ ...flags, stage }, lock, ctx, action === 'IMPLEMENT' || !steps.length);
+    }
+    if (receipt.action) return stop(receipt.action, { question: receipt.question, next_command: receipt.next_command });
+    const outcome = receipt.transition?.outcome;
+    if (receipt.git_watch?.message) warnings.add(receipt.git_watch.message);
+    if (receipt.transition?.worktree_notice) warnings.add(receipt.transition.worktree_notice);
+    for (const warning of receipt.warnings ?? []) warnings.add(warning);
+    steps.push({ stage, run_dir: receipt.run_dir, outcome: outcome ?? receipt.result?.status,
+      ...(receipt.review_mode && { review_mode: receipt.review_mode }),
+      ...(action === 'VERIFY' && { passed: receipt.passed, flaky: receipt.flaky }) });
+    if (receipt.question) return stop('PAUSE_FOR_HUMAN', { question: receipt.question });
+    if (action === 'VERIFY' && (!receipt.passed || receipt.flaky)) {
+      return stop('CHECK_VERIFICATION', { summary: receipt.summary, next_command: 'grow-loop next' });
+    }
+    // The executor ran without our workspace lock. Re-read the confirmed plan
+    // and state before handing any further command to another tool.
+    ctx = load();
+    const current = ctx.state.packs[id];
+    if (current?.gate) return stop('PAUSE_FOR_HUMAN', { question: buildQuestion(ctx, current) });
+    if (action !== 'VERIFY' && receipt.result?.status !== 'completed') {
+      return stop('CHECK_DISPATCH', { outcome, status: receipt.result?.status, error: receipt.result?.infra_error });
+    }
+    if (outcome === 'evidence_incomplete') {
+      const { missing, details, hint, next_command } = receipt.transition;
+      return stop('EVIDENCE_INCOMPLETE', { missing, details, hint, next_command });
+    }
+    if (outcome === 'review_report_invalid') {
+      const { errors, report_path, recovery } = receipt.transition;
+      return stop('CHECK_RESULT', { outcome, errors, report_path, recovery });
+    }
+    if (!canContinuePack(action, outcome, current, previousRepairs)) {
+      return stop('CHECK_RESULT', { outcome, errors: receipt.transition?.errors, next_command: 'grow-loop next' });
+    }
+  }
 }
 
 function cmdResume(flags) {
   const ctx = loadWorkspace(flags.repo, flags['state-dir']);
   const res = resumeFromGate(ctx, {
     packId: flags.pack || ctx.state.active_pack_id,
-    action: flags.action || 'approve',
+    action: flags.action ?? 'approve',
     decision: flags.decision || '',
     instance: flags.instance || null
   });
@@ -1390,7 +1637,7 @@ async function main() {
     catch (err) { process.stderr.write('[grow-loop] ' + err.message + '\n'); process.exitCode = 1; }
     return;
   }
-  const { positionals, flags } = parseArgs(process.argv.slice(2));
+  const { positionals, flags, duplicate } = parseArgs(process.argv.slice(2));
   const cmd = positionals[0];
 
   if (!cmd || cmd === 'help' || flags.help || flags.h) {
@@ -1400,6 +1647,7 @@ async function main() {
 
   let lock;
   try {
+    if (cmd === 'record') validateRecordArgs(positionals, flags, duplicate);
     const readOnly = ['status', 'report'].includes(cmd) || (cmd === 'probe' && flags.local !== undefined)
       || (cmd === 'gc' && flags['dry-run'] === true);
     if (!readOnly) {
@@ -1412,6 +1660,15 @@ async function main() {
     else if (cmd === 'gc') outJson(collectLogs(flags, positionals));
     else if (cmd === 'use') await cmdUse(flags);
     else if (cmd === 'import') cmdImport(flags);
+    else if (cmd === 'progress') {
+      const ctx = loadWorkspace(flags.repo, flags['state-dir']);
+      if (!bindProgress(ctx.state, ctx.manifest, requireText(flags.handoff, 'handoff'))) {
+        throw Error('请指定 Grow Me 导出的 task.manifest.json。');
+      }
+      const published = saveState(ctx.stateDir, ctx.state);
+      outJson({ bound: true, published, file: 'task.loop.html' });
+      if (!published) process.exitCode = 1;
+    }
     else if (cmd === 'probe') await cmdProbe(flags);
     else if (cmd === 'status') cmdStatus(flags);
     else if (cmd === 'answer') cmdAnswer(flags);
@@ -1422,8 +1679,12 @@ async function main() {
     else if (cmd === 'lesson') cmdLesson(positionals[1], flags);
     else if (cmd === 'ideas') cmdIdeas(flags);
     else if (cmd === 'next') cmdNext(flags);
-    else if (cmd === 'dispatch') await cmdDispatch(flags, lock);
-    else if (cmd === 'verify') await cmdVerify(flags);
+    else if (cmd === 'dispatch') outJson(await cmdDispatch(flags, lock));
+    else if (cmd === 'verify') outJson(await cmdVerify(flags));
+    else if (cmd === 'run-pack') {
+      if (positionals.length !== 1) throw Error('Usage: grow-loop run-pack --pack <active-id>');
+      outJson(await runPack(flags, lock));
+    }
     else if (cmd === 'record') cmdRecord(positionals[1], flags);
     else if (cmd === 'resume') cmdResume(flags);
     else if (cmd === 'review') cmdReview(positionals[1], flags);

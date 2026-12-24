@@ -91,10 +91,9 @@ const SCENARIOS = {
     review: [pass({ acceptance: acceptance(['pass', 'pass', 'omit']) })]
   },
   'missing-evidence': {
-    summary: '执行者漏交 AC2 的证据，审查员把 AC2 标成"没证据"；停在派修复之前',
-    implement: ['write-missing-evidence', 'write'],
-    review: [pass({ acceptance: acceptance(['pass', 'no_evidence', 'pass']) }), pass()],
-    stop: 'repair'
+    summary: '执行者漏交 AC2 的证据，等待总控补证',
+    implement: ['write-missing-evidence'],
+    review: [pass({ acceptance: acceptance(['pass', 'no_evidence', 'pass']) }), pass()]
   },
   'review-writes-rule': {
     summary: '审查员给挡住的问题写了「下次怎么做」，变成一张卡片；停在派修复之前',
@@ -303,6 +302,7 @@ const OUTCOMES = {
   ready_for_review: '通过，等审查',
   ready_to_commit: '通过，可以提交',
   review_passed: '通过，可以提交',
+  evidence_incomplete: '等待总控补齐验收证据',
   repair_tier1: '没过，安排一档修复',
   repair_tier2: '没过，安排二档修复',
   escalated_tier2: '没过，升到二档修复',
@@ -382,6 +382,10 @@ function drive(out, { toEnd = false, honorStop = true } = {}) {
       const result = cli(out, 'verify');
       say(`跑测试：${describe(result)}`);
     } else if (phase === 'REVIEW') {
+      if (status.now.reason === 'EVIDENCE_INCOMPLETE') {
+        say(`请先补证：${status.now.next_command} --repo "${out}"`);
+        return;
+      }
       if (stopAt === 'review') {
         say(`按剧本停在派审查之前。看审查任务书：node bin/grow-loop.mjs dispatch --stage review --dry-run --repo "${out}"`);
         return;

@@ -42,10 +42,11 @@ export const autoAdapter = {
     const start = Date.now();
     let session = null;
     let usage = null;
+    let transport;
     const receipt = data => writeRunResult(runDir, {
       instance_id: instanceId, kind: 'auto', agent: cfg.agent, stage, read_only: readOnly,
       executable_path: route.cmd, elapsed_seconds: (Date.now() - start) / 1000, session_id: session,
-      final_md: null, executor_version: null, usage, ...data
+      final_md: null, executor_version: null, usage, transport, ...data
     }, redactor);
     if (route.error || resolvedCommand?.stamp !== route.stamp || readOnly && !route.review)
       return receipt({ status: 'infra_error', exit_code: -1, infra_error: 'INFRA_CHANGED',
@@ -65,7 +66,9 @@ export const autoAdapter = {
         prompt: fs.readFileSync(taskFilePath, 'utf8'), signal: controller.signal, env,
         timeoutMs: (timeoutSec || cfg.timeout_sec || 3600) * 1000,
         transport: previous?.[1], resumeSessionId: previous?.[2],
-        onUsage(raw, events) {
+        onUsage(raw, events, id) {
+          transport = events ? 'native' : 'acp';
+          if (events && id) session = 'native:' + id;
           usage = events && cfg.agent === 'dsh' ? dshUsage(events) : reportedUsage(raw);
         },
         onSessionStarted(id) { session = 'acp:' + id; onSessionStarted?.(session); }

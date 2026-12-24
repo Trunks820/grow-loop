@@ -23,7 +23,7 @@ export async function probeAllInstances(ctx, options = {}) {
   const redactor = buildRedactor(config?.redaction?.extra_patterns || []);
   const executors = config?.executors || { self: { kind: 'self' } };
 
-  const entries = Object.entries(executors);
+  const entries = Object.entries(executors).filter(([id]) => !options.routes || options.routes.has(id));
   const intelCfg = config?.code_intel || { tool: 'none' };
   const probeIntel = async () => {
     if (!intelCfg.tool || intelCfg.tool === 'none') {
@@ -42,7 +42,7 @@ export async function probeAllInstances(ctx, options = {}) {
     });
   };
 
-  // Probe all configured executors and optional code intelligence hook concurrently.
+  // A startup check skips unused instances. Explicit full diagnostics keep their original scope.
   const [results, codeIntel] = await Promise.all([
     Promise.all(entries.map(async ([instanceId, instanceCfg]) => {
       const adapter = getAdapter(instanceCfg?.kind || 'self');
@@ -53,7 +53,8 @@ export async function probeAllInstances(ctx, options = {}) {
   ]);
 
   // The configured reviewer is checked the way a review dispatch checks it, before any package runs.
-  const reviewer = config?.routing?.reviewer || config?.routing?.tier2 || config?.routing?.tier1 || 'self';
+  const active = options.routes && ctx.state.packs[ctx.state.active_pack_id];
+  const reviewer = active?.review_instance || config?.routing?.reviewer || config?.routing?.tier2 || config?.routing?.tier1 || 'self';
   const reviewerCfg = executors[reviewer];
   const reviewerWarning = reviewer === 'self' || (reviewerCfg && String(reviewerCfg.kind ?? 'self').toLowerCase() === 'self')
     ? `审查员「${reviewer}」是总控自己，派审查时会停下：在 routing.reviewer 指定另一个执行实例。`
@@ -62,8 +63,10 @@ export async function probeAllInstances(ctx, options = {}) {
 
   const report = {
     probed_at: new Date().toISOString(),
-    ...(reviewerWarning && { review_warnings: [redactor.redactString(reviewerWarning)] }),
+    ...(options.routes && { scope: 'routed' }),
+    ...(reviewerWarning && !(options.routes && config.review?.mode === 'none') && { review_warnings: [redactor.redactString(reviewerWarning)] }),
     zero_custody_notice: 'Probes inspect local CLI presence/status only. No credential files read; no paid LLM calls made. Probe OK does not guarantee server quota.',
+    execution_context: '未核实受派会话内的工具调用权限。按本次任务核对实际沙箱、子进程和审批限制，未验证的能力标为未知。',
     instances: results,
     code_intel: codeIntel
   };

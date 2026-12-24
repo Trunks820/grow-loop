@@ -5,12 +5,13 @@ import { appendEvent, expandPackScope, invalidateSession, readEvents, readJsonSa
 import { buildRedactor } from './redact.mjs';
 import { repoRelativePath } from './scope-paths.mjs';
 import { packFillSteps, packNeeds } from './handoff.mjs';
-import { ambiguityGate, pendingQuestions, questionGroups, refreshQuestions } from './question-scope.mjs';
-import { parseBlockedParts, taskBriefWarnings } from './task-builder.mjs';
+import { ambiguityGate, approvedEffectKeys, effectGate, pendingEffects, pendingQuestions, questionGroups, refreshQuestions } from './question-scope.mjs';
+import { acceptanceEvidenceFromNote, packAcceptance, reviewedAcceptance } from './acceptance.mjs';
+import { matchesPreview, parseBlockedParts, taskBriefWarnings, taskFingerprint } from './task-builder.mjs';
 import { getVerificationCommands } from './verify.mjs';
 import { ALLOWED_GATE_REASONS, createGate, PREFLIGHT_GATE_REASONS } from './gate.mjs';
 import { deferInRoundTechDebt, inRoundTechDebt, recordReviewTechDebt } from './tech-debt.mjs';
-import { addProjectCard, deleteProjectCard, describeCard, selectCards, textBlock } from './lesson-cards.mjs';
+import { addProjectCard, deleteProjectCard, describeCard, reviewCardFiles, selectCards, textBlock } from './lesson-cards.mjs';
 import { getBlockingReviewSeverities } from './review-report.mjs';
 import { programIdentity } from './registry.mjs';
 import { getAdapter } from './adapters/index.mjs';
@@ -50,28 +51,50 @@ export function resolveTierInstance(config, tier, pack) {
 // Who may review: not the coordinator, not one of this package's implementers, and with a model in the
 // config, so the record says who reviewed with what. Returns the problem in words, or null.
 export function reviewerProblem(ctx, pack, reviewer) {
+  return reviewerAssessment(ctx, pack, reviewer).problem ?? null;
+}
+
+// A tool on standby is not a contributor. Only an explicitly selected, distinct
+// managed review instance may review work made by the same registered tool.
+export function reviewerAssessment(ctx, pack, reviewer) {
   const cfg = ctx.config?.executors?.[reviewer];
   const actual = [];
   const implementers = pack && packImplementers(ctx, pack, actual);
   const problem = reviewerConfigProblem(reviewer, cfg, implementers, ctx.paths?.configPath);
-  if (problem) return problem;
+  if (problem) return { problem };
   // Do not let a second config ID or a change from native CLI to ACP erase who wrote the code.
   const kind = String(cfg.kind).toLowerCase();
-  const previous = [...(implementers ?? [])].map(name => ctx.config.executors[name]).filter(Boolean);
   const resolve = c => getAdapter(c.kind).resolveCommand?.(c, ctx.state.repo_dir);
   const route = resolve(cfg);
-  if (kind === 'auto' && !route?.review) return route?.error || '所选工具没有只读审查授权。';
-  if (kind === 'acp' && !route?.review) return route?.error || '该 ACP 程序未通过只读登记，请改选独立审查员。';
+  if (kind === 'auto' && !route?.review) return { problem: route?.error || '所选工具没有只读审查授权。' };
+  if (kind === 'acp' && !route?.review) return { problem: route?.error || '该 ACP 程序未通过只读登记，请改选独立审查员。' };
   const key = programIdentity(route?.cmd);
-  if (key && (actual.some(row => (row.program_identity || programIdentity(row.executable_path)) === key) ||
-      previous.some(c => programIdentity(resolve(c)?.cmd) === key))) {
-    return '该程序参与过本包开发，不能换实例名或协议后给自己审查。';
+  const conflicts = new Set(actual
+    .filter(row => key && (row.program_identity || programIdentity(row.executable_path)) === key)
+    .map(row => row.instance));
+  for (const name of implementers ?? []) {
+    const dev = ctx.config.executors[name];
+    if (dev && ((cfg.local_tool && cfg.local_tool === dev.local_tool) ||
+        (key && programIdentity(resolve(dev)?.cmd) === key))) conflicts.add(name);
   }
-  return null;
+  if (!conflicts.size) return {};
+  const { routing } = ctx.config;
+  const grant = routing?.same_tool_review;
+  const tool = cfg.local_tool;
+  const managed = tool && key && grant?.reviewer === reviewer && routing.reviewer === reviewer &&
+    reviewer === 'local-' + tool + '-reviewer' && grant.tool === tool && grant.fingerprint &&
+    grant.fingerprint === cfg.agent_fingerprint &&
+    (['codex', 'claude'].includes(tool) ? kind === tool : kind === 'auto' && cfg.agent === tool) &&
+    [...conflicts].every(name => name === 'local-' + tool && ctx.config.executors[name]?.local_tool === tool);
+  if (!managed) return { problem: '该程序参与过本包开发，不能换实例名或协议后给自己审查。受管工具可用 use --reviewer 指定同工具新会话只读复核。' };
+  if (['args','extra_args','prefix_args','executable','env','shell','read_only_args'].some(k => Object.hasOwn(cfg, k))) {
+    return { problem: '同工具复核只能使用受管工具的默认只读启动参数。' };
+  }
+  return { review_mode: 'same_tool' };
 }
 
 function packImplementers(ctx, pack, actual) {
-  const instances = new Set([pack.active_instance].filter(Boolean));
+  const instances = new Set();
   const events = ctx.paths?.eventsPath ? readEvents(ctx.paths.eventsPath) : [];
   for (const event of events) {
     const { type, pack_id: packId, stage, instance } = event;
@@ -81,6 +104,7 @@ function packImplementers(ctx, pack, actual) {
       actual.push(event);
     }
   }
+  if (!instances.size && pack.active_instance) instances.add(pack.active_instance);
   return instances;
 }
 
@@ -100,7 +124,8 @@ export function getPackDef(manifest, packId) {
 }
 
 export function requireHandoffPreflight(pack, packDef, ctx) {
-  if (packDef?.handoff && (pack.status === 'PENDING' || PREFLIGHT_GATE_REASONS.has(pack.gate?.reason))) {
+  const preflight = pack.status === 'PENDING' || PREFLIGHT_GATE_REASONS.has(pack.gate?.reason);
+  if (pack.gate?.reason === 'EXTERNAL_EFFECT' || (preflight && (packDef?.handoff || pendingEffects(pack, packDef).length))) {
     const error = new Error('Run "grow-loop next" and follow its directive to finish handoff preflight.');
     if (ctx) error.question = buildQuestion(ctx, pack);
     throw error;
@@ -251,9 +276,9 @@ export function startOrAdvanceActivePack(ctx, packId = null) {
       pack.status = 'PAUSED_FOR_HUMAN';
       pack.gate = createGate(
         ALLOWED_GATE_REASONS.BLAST_RADIUS_SPLIT,
-        `${activeId} 预计改动 ${br.estimated_files} 个文件，到了 ${getBudgets(config).blastRadius.pauseSplitFiles} 个的上限。请决定拆小，还是直接用二档执行。`,
+        `${activeId} 预计改动 ${br.estimated_files} 个文件，到了 ${getBudgets(config).blastRadius.pauseSplitFiles} 个的上限。请决定拆小，还是直接用${br.initial_tier === 'tier1' ? '一档' : '二档'}执行。`,
         {
-          recommended_action: 'split_or_approve_tier2',
+          recommended_action: 'split_or_approve_' + br.initial_tier,
           allowed_resume_actions: ['approve', 'abort']
         }
       );
@@ -282,27 +307,15 @@ export function startOrAdvanceActivePack(ctx, packId = null) {
       return buildNextDirective(ctx, pack, packDef);
     }
 
-    if (
-      Array.isArray(packDef.external_effects) &&
-      packDef.external_effects.length > 0 &&
-      !packDef.external_effects_approved &&
-      !pack.resolved_gates[ALLOWED_GATE_REASONS.EXTERNAL_EFFECT]
-    ) {
+    const remaining = pendingEffects(pack, packDef);
+    if (remaining.length) {
       pack.status = 'PAUSED_FOR_HUMAN';
-      pack.gate = createGate(
-        ALLOWED_GATE_REASONS.EXTERNAL_EFFECT,
-        `${activeId} 声明了需要你授权的外部操作：${packDef.external_effects.join('、')}`,
-        {
-          questions: packDef.external_effects,
-          recommended_action: 'confirm_scope_and_resume',
-          allowed_resume_actions: ['approve', 'abort']
-        }
-      );
+      pack.gate = effectGate(pack, remaining);
       appendEvent(stateDir, config, {
         type: 'gate_paused',
         pack_id: activeId,
         gate_reason: ALLOWED_GATE_REASONS.EXTERNAL_EFFECT,
-        external_effects: packDef.external_effects
+        external_effects: remaining
       });
       saveState(stateDir, state);
       return buildNextDirective(ctx, pack, packDef);
@@ -313,6 +326,30 @@ export function startOrAdvanceActivePack(ctx, packId = null) {
   }
 
   return buildNextDirective(ctx, pack, packDef);
+}
+
+// A suggestion only. run-pack checks the live plan, full fingerprint and worktree again.
+export function runPackCommand(ctx, pack, def, { suggestPreview = false } = {}) {
+  const { state, config } = ctx;
+  if (!def || state.loop_status !== 'RUNNING' || pack.id !== state.active_pack_id ||
+      !/^[\w.][\w.-]*$/.test(pack.id) || pack.gate || pack.evidence_pending ||
+      Object.values(state.packs).some(p => p.inflight_run) || def.external_effects?.length ||
+      !['IMPLEMENT', 'VERIFY', 'REVIEW'].includes(pack.status) ||
+      (pack.status !== 'REVIEW' && !getVerificationCommands(config, def).length) ||
+      (config.verification?.baseline && !readVerificationBaseline(ctx.paths.baselinePath))) return null;
+  const instance = pack.status === 'REVIEW' ? resolveTierInstance(config, 'reviewer', pack)
+    : pack.active_instance || resolveTierInstance(config, pack.current_tier || 'tier1');
+  if ((config.executors?.[instance]?.kind ?? 'self') === 'self') return null;
+  if (pack.status !== 'VERIFY') {
+    const stage = pack.status.toLowerCase();
+    if (!pack.prepared_run?.brief_digest || !matchesPreview(pack, stage, instance,
+      taskFingerprint(ctx, pack, def, stage, instance))) {
+      if (!suggestPreview) return null;
+      return stage === 'review' ? NEXT_COMMANDS.review + ' --dry-run' : NEXT_COMMANDS.dryRun;
+    }
+  }
+  if (buildRedactor(config?.redaction?.extra_patterns || []).redactString(pack.id) !== pack.id) return null;
+  return `grow-loop run-pack --pack ${pack.id}`;
 }
 
 export function buildNextDirective(ctx, pack, packDef) {
@@ -357,7 +394,7 @@ export function buildNextDirective(ctx, pack, packDef) {
       new_tests_policy: config?.verification?.new_tests || 'optional',
       injected_lessons: injectedLessons('dev', pack.active_instance || resolveTierInstance(config, pack.current_tier || 'tier1')),
       pending_blocking_findings: pack.pending_blocking_findings || [],
-      next_command: `${forPack(NEXT_COMMANDS.dryRun)} (then ${forPack(NEXT_COMMANDS.dispatch)})`
+      next_command: runPackCommand(ctx, pack, packDef, { suggestPreview: true }) ?? `${forPack(NEXT_COMMANDS.dryRun)} (then ${forPack(NEXT_COMMANDS.dispatch)})`
     };
   }
 
@@ -371,14 +408,20 @@ export function buildNextDirective(ctx, pack, packDef) {
         commands: getVerificationCommands(config, packDef),
         new_tests, timeout_sec, output_encoding, retry_once
       }),
-      next_command: `${forPack(NEXT_COMMANDS.verify)} (runs global and pack commands${baseline ? ' and checks the full suite for new failures' : ''} and records exit codes); use "${forPack('grow-loop record verify --failed')} ..." only for failures found outside those commands`
+      next_command: runPackCommand(ctx, pack, packDef, { suggestPreview: true }) ?? `${forPack(NEXT_COMMANDS.verify)} (runs global and pack commands${baseline ? ' and checks the full suite for new failures' : ''} and records exit codes); use "${forPack('grow-loop record verify --failed')} ..." only for failures found outside those commands`
     };
   }
 
   if (pack.status === 'REVIEW') {
+    if (pack.evidence_pending) {
+      return {
+        action: 'EVIDENCE_INCOMPLETE', ...packInfo, ...evidenceRequest(pack),
+        next_command: forPack(NEXT_COMMANDS.evidence)
+      };
+    }
     const nextRound = pack.review_rounds + 1;
     const reviewerInstance = resolveTierInstance(config, 'reviewer', pack);
-    const problem = reviewerProblem(ctx, pack, reviewerInstance);
+    const { problem, review_mode } = reviewerAssessment(ctx, pack, reviewerInstance);
     if (problem) {
       pauseForReviewer(ctx, pack, reviewerInstance, problem);
       return buildNextDirective(ctx, pack, packDef);
@@ -394,9 +437,10 @@ export function buildNextDirective(ctx, pack, packDef) {
       blocking_severities: [...budgets.blockingSeverities],
       injected_lessons: injectedLessons('review', reviewerInstance),
       reviewer_instance: reviewerInstance,
+      ...(review_mode && { review_mode }),
       read_only: true,
       previous_blocking_findings: pack.pending_blocking_findings || [],
-      next_command: `${forPack(NEXT_COMMANDS.review)} (self: ${forPack(NEXT_COMMANDS.report)})`
+      next_command: runPackCommand(ctx, pack, packDef, { suggestPreview: true }) ?? `${forPack(NEXT_COMMANDS.review)} (self: ${forPack(NEXT_COMMANDS.report)})`
     };
   }
 
@@ -539,7 +583,8 @@ export function passedByLabel(passedBy) {
     const withdrawn = passedBy.withdrawn ? `，撤回 ${passedBy.withdrawn} 条审错的意见` : '';
     const changed = passedBy.changed_after_review?.length
       ? `；提交的内容和审查时看到的不一样，有 ${passedBy.changed_after_review.length} 个文件：${passedBy.changed_after_review.join('、')}` : '';
-    return `审查通过（${TIER_LABELS[tierKey(passedBy.tier)]}第 ${passedBy.tier_round} 次${withdrawn}）${changed}`;
+    const label = passedBy.review_mode === 'same_tool' ? '同工具只读复核通过' : '审查通过';
+    return `${label}（${TIER_LABELS[tierKey(passedBy.tier)]}第 ${passedBy.tier_round} 次${withdrawn}）${changed}`;
   }
   if (passedBy.kind === 'human') return `你拍板放行：${passedBy.decision || '没写原话'}`;
   if (passedBy.kind === 'external') return `在 loop 外完成：${passedBy.note}`;
@@ -566,12 +611,8 @@ function recordReviewCard(ctx, pack, finding, { tier, tierRound, reviewer, revie
   const rule = typeof finding.rule === 'string' ? textBlock(finding.rule) : '';
   if (!rule.trim()) return null;
   const packDef = getPackDef(ctx.manifest, pack.id) ?? {};
-  const locator = typeof finding.locator === 'string' && !finding.locator.startsWith('acceptance:')
-    ? finding.locator.split('#')[0].replace(/:\d+(?:[-:]\d+)?$/, '').trim() : '';
-  const relative = locator ? repoRelativePath(locator, ctx.state.repo_dir)?.replace(/\\/g, '/') : null;
-  const directory = relative ? path.posix.dirname(relative) : null;
   // Match the finding's directory, else the package's tags, else its scope; a card nothing matches is not written.
-  const located = relative ? [directory === '.' ? relative : `${directory}/**`] : [];
+  const located = reviewCardFiles(finding.locator, packDef.scope_files, ctx.state.repo_dir);
   const tags = located.length ? [] : (packDef.tags ?? []).map(String);
   const files = located.length || tags.length ? located : (packDef.scope_files ?? []).map(String);
   if (!files.length && !tags.length) return null;
@@ -683,14 +724,97 @@ function stateFor(ctx) {
 }
 
 // Keep the executor's completion sections bounded and redacted; `missing` names absent headings.
-function completionRecord(config, completion) {
+function completionRecord(config, completion, def) {
   if (!completion) return null;
   const redactor = buildRedactor(config?.redaction?.extra_patterns || []);
-  const record = Object.fromEntries(Object.entries(completion.note).map(([key, text]) => {
+  const bounded = text => {
     const chars = [...redactor.redactString(text)];
-    return [key, chars.length > 1500 ? `${chars.slice(0, 1500).join('').trimEnd()}…` : chars.join('')];
-  }));
+    return chars.length > 1500 ? `${chars.slice(0, 1500).join('').trimEnd()}…` : chars.join('');
+  };
+  const record = Object.fromEntries(Object.entries(completion.note).map(([key, text]) => [key, bounded(text)]));
+  if (record.verification?.endsWith('…')) {
+    const rows = acceptanceEvidenceFromNote(completion.note.verification, packAcceptance(def).map(item => item.id));
+    record.criterion_evidence = [...rows].map(([id, text]) => ({ id, text: bounded(text) }));
+  }
   return { ...record, missing: [...completion.missing] };
+}
+
+function evidenceRequest(pack) {
+  return {
+    missing: pack.evidence_pending.map(item => item.id),
+    details: pack.evidence_pending,
+    next_command: NEXT_COMMANDS.evidence,
+    hint: '每项一行「AC1：环境、版本、操作、实际结果和可核对的记录位置」。优先复用实跑记录，不重放写操作。补证后独立只读复核。'
+  };
+}
+
+const unavailableEvidence = text => /^(?:待补证|没做|no_evidence\b)/i.test(text);
+
+// An implementation can be ready while runtime checks belong to the coordinator.
+function evidenceAfterVerification(pack, def) {
+  const ids = reviewedAcceptance(def).map(item => item.id);
+  const note = pack.completion_note;
+  const entries = note?.criterion_evidence
+    ? new Map(note.criterion_evidence.map(c => [c.id, c.text]))
+    : acceptanceEvidenceFromNote(note?.verification, ids);
+  const supplied = acceptanceEvidenceFromNote(pack.evidence_note, ids);
+  const pending = new Map((pack.evidence_pending ?? []).map(item => [item.id, item]));
+  for (const [id, text] of entries) {
+    if (!supplied.has(id) && !pending.has(id) && unavailableEvidence(text)) {
+      pending.set(id, { id, note: text });
+    }
+  }
+  if (pending.size) pack.evidence_pending = [...pending.values()];
+  return pending.size || pack.evidence_note || ids.some(id => !entries.has(id));
+}
+
+function reverifyEvidence(ctx, pack) {
+  pack.status = 'VERIFY';
+  pack.review_changed_questions = true;
+  pack.last_verify = null;
+  pack.evidence_pending = reviewedAcceptance(getPackDef(ctx.manifest, pack.id))
+    .map(({ id }) => ({ id, note: '工作树已变化，重新核对当前版本证据' }));
+  delete pack.evidence_note;
+  delete pack.completion_note;
+  delete pack.prepared_run;
+  delete pack.review_session;
+  saveState(ctx.stateDir, ctx.state);
+  return { outcome: 'reverify_required', pack_id: pack.id, next_command: NEXT_COMMANDS.verify };
+}
+
+export function recordEvidence(ctx, { packId, markdown }) {
+  const pack = getWritablePack(ctx, packId);
+  if (pack.status !== 'REVIEW' || pack.inflight_run || pack.gate) throw Error('只能在待审且未派单时补证。');
+  const ids = reviewedAcceptance(getPackDef(ctx.manifest, pack.id)).map(c => c.id);
+  const rows = acceptanceEvidenceFromNote(markdown, ids);
+  if ([...rows.values()].some(unavailableEvidence)) throw Error('补证需要可核验的实际记录，不能填写待补证。');
+  const missing = (pack.evidence_pending ?? []).filter(({ id }) => !rows.get(id));
+  if (missing.length) throw Error('请补齐验收证据：' + missing.map(item => item.id).join('、'));
+  if (!rows.size) throw Error('每条验收证据请单独写一行，如「AC1：实跑结果和记录位置」。');
+  const redactor = buildRedactor(ctx.config?.redaction?.extra_patterns || []);
+  const combined = new Map([...acceptanceEvidenceFromNote(pack.evidence_note, ids), ...rows]);
+  const note = [...combined].map(([id, text]) => id + '：' + redactor.redactString(text)).join('\n');
+  if (note.length > 16000) throw Error('证据摘要过长，请保留结果和可核验的位置。');
+  const tree = snapshotReviewedTree(ctx.state.repo_dir, ctx.stateDir, ctx.state.plan_progress);
+  if (pack.evidence_tree && tree !== pack.evidence_tree) return reverifyEvidence(ctx, pack);
+  const needsVerification = !tree || !pack.evidence_tree;
+  pack.evidence_note = note;
+  delete pack.evidence_pending;
+  delete pack.prepared_run;
+  delete pack.review_session;
+  if (needsVerification) {
+    pack.status = 'VERIFY';
+    pack.review_changed_questions = true;
+    pack.last_verify = null;
+  }
+  pack.evidence_tree = tree;
+  appendEvent(ctx.stateDir, ctx.config, {
+    type: 'evidence_recorded', pack_id: pack.id, ids: [...rows.keys()], reverify: needsVerification, note
+  });
+  saveState(ctx.stateDir, ctx.state);
+  return { outcome: needsVerification ? 'ready_for_verify' : 'ready_for_review', pack_id: pack.id,
+    next_command: needsVerification ? NEXT_COMMANDS.verify :
+      runPackCommand(ctx, pack, getPackDef(ctx.manifest, pack.id), { suggestPreview: true }) ?? NEXT_COMMANDS.review };
 }
 
 function getWritablePack(ctx, packId) {
@@ -698,6 +822,9 @@ function getWritablePack(ctx, packId) {
   const pack = state.packs[packId || state.active_pack_id];
   if (!pack) throw new Error('No active pack found');
   if (pack.status === 'COMMITTED') throw new Error(`Pack ${pack.id} is already committed.`);
+  if (pack.gate?.reason === 'REVIEW_CAP_REACHED' && pack.gate.allowed_resume_actions?.includes('recheck')) {
+    throw Error('本档审查次数已用完，请先选择追加复核或停止。');
+  }
   if (state.loop_status === 'ABORTED') throw new Error('The loop was aborted.');
   if (pack.gate?.reason === ALLOWED_GATE_REASONS.OUT_OF_SCOPE_CHANGE) throw outOfScopeGateError(ctx, pack);
   if (pack.gate?.reason === ALLOWED_GATE_REASONS.EXECUTOR_BLOCKED) {
@@ -799,6 +926,7 @@ export function recordInfraFailure(ctx, pack, { instance, infraError, summary, c
 export function recordImplementOutcome(ctx, payload) {
   const { stateDir, config, state } = ctx;
   const pack = getWritablePack(ctx, payload.packId);
+  if (pack.evidence_pending && pack.status !== 'IMPLEMENT') throw Error('本包待补证，请按 grow-loop next 继续。');
   requirePackFields(pack, getPackDef(ctx.manifest, pack.id), ctx);
   if (pack.gate?.reason === ALLOWED_GATE_REASONS.EXTERNAL_COMMIT) {
     return buildNextDirective(ctx, pack, getPackDef(ctx.manifest, pack.id));
@@ -812,6 +940,8 @@ export function recordImplementOutcome(ctx, payload) {
     : payload.blockedReason ? 'blocked' : (payload.passed ? 'completed' : 'failed');
   const { executor, selfRunId } = completeSelfRun(ctx, pack, 'implement', payload, runStatus, runInstance);
   const wasRepair = getRepairRounds(pack) > 0;
+  delete pack.evidence_note;
+  delete pack.evidence_tree;
   delete pack.continue_pending;
   if (pack.last_verify) delete pack.last_verify.repair_undo;
   if (pack.last_review) delete pack.last_review.repair_undo;
@@ -861,7 +991,7 @@ export function recordImplementOutcome(ctx, payload) {
 
   if (payload.passed) {
     const scan = scanOutOfScopeChanges(ctx, pack, getPackDef(ctx.manifest, pack.id));
-    const completion = completionRecord(config, payload.completionNote);
+    const completion = completionRecord(config, payload.completionNote, getPackDef(ctx.manifest, pack.id));
     if (completion) pack.completion_note = completion;
     else delete pack.completion_note;
     appendEvent(stateDir, config, {
@@ -925,6 +1055,7 @@ export function recordVerifyOutcome(ctx, payload) {
   const { stateDir, config, state } = ctx;
   const pack = getWritablePack(ctx, payload.packId);
   const budgets = getBudgets(config);
+  if (pack.evidence_pending && pack.status !== 'VERIFY') throw Error('本包待补证或返工，请按 grow-loop next 继续。');
   if (payload.source === 'cli' && 'previousVerifyAt' in payload
       && (pack.status !== 'VERIFY' || state.loop_status === 'ABORTED'
         || (pack.last_verify?.at ?? null) !== payload.previousVerifyAt)) {
@@ -986,7 +1117,7 @@ export function recordVerifyOutcome(ctx, payload) {
   // Verify passed! Decide whether to run closing review or commit.
   if (payload.baseline) pack.last_passed_baseline_failures = payload.baseline.failures;
   else delete pack.last_passed_baseline_failures;
-  if (budgets.reviewMode === 'none') {
+  if (budgets.reviewMode === 'none' && !pack.evidence_pending && !pack.evidence_note) {
     delete pack.review_changed_questions;
     pack.status = 'READY_TO_COMMIT';
     pack.passed_by = { kind: 'no_review', implement_run_id: pack.last_run_id ?? null };
@@ -996,7 +1127,11 @@ export function recordVerifyOutcome(ctx, payload) {
 
   // Every version headed for a commit gets reviewed: the review cap is checked when a review fails.
   pack.status = 'REVIEW';
+  if (evidenceAfterVerification(pack, getPackDef(ctx.manifest, pack.id))) {
+    pack.evidence_tree = snapshotReviewedTree(state.repo_dir, stateDir, state.plan_progress);
+  }
   saveState(stateDir, state);
+  if (pack.evidence_pending) return { outcome: 'evidence_incomplete', ...evidenceRequest(pack) };
   return {
     outcome: 'ready_for_review',
     next_review_round: pack.review_rounds + 1,
@@ -1017,9 +1152,12 @@ export function recordReviewOutcome(ctx, payload) {
   const result = recordReviewResult(ctx, payload);
   const pack = ctx.state.packs[packId];
   const choices = Array.isArray(payload.choices) ? payload.choices : [];
-  if (!choices.length || !pack || pack.review_rounds === before) return result;
+  if (!pack || pack.review_rounds === before) return result;
+  if (!choices.length) return askChoice(ctx, pack, pack.status) ?? result;
   const redactor = buildRedactor(ctx.config?.redaction?.extra_patterns || []);
-  pack.pending_choices = redactor.redactValue(choices).map((choice) => ({ ...choice, review_round: pack.review_rounds }));
+  const fresh = redactor.redactValue(choices).map((choice) => ({ ...choice, review_round: pack.review_rounds }));
+  pack.pending_choices = [...(pack.pending_choices ?? []).filter(old =>
+    !old.answer && !fresh.some(choice => choice.title === old.title)), ...fresh];
   pack.last_review.choices = pack.pending_choices.map(({ title }) => title);
   appendEvent(ctx.stateDir, ctx.config, {
     type: 'choices_raised', pack_id: pack.id, review_round: pack.review_rounds, titles: pack.last_review.choices
@@ -1104,6 +1242,21 @@ function settleChoicesOnPass(ctx, pack, round) {
   return { outcome: 'resumed_implement', pack_id: pack.id, active_instance: pack.active_instance };
 }
 
+function requestEvidence(ctx, pack, budgets) {
+  const tier = tierKey(pack.current_tier);
+  pack.status = 'REVIEW';
+  if (getTierReviews(pack) >= tierReviewLimit(pack, tier, budgets)) {
+    const gate = createGate(ALLOWED_GATE_REASONS.REVIEW_CAP_REACHED,
+      '本档审查次数已用完，仅缺验收证据：' + pack.evidence_pending.map(c => c.id).join('、'),
+      { recommended_action: 'recheck', allowed_resume_actions: ['recheck', 'abort'] });
+    gate.tier = tier;
+    pauseForHuman(ctx, pack, gate);
+    return { outcome: 'paused_review_cap_reached', gate, question: buildQuestion(ctx, pack) };
+  }
+  saveState(ctx.stateDir, ctx.state);
+  return { outcome: 'evidence_incomplete', ...evidenceRequest(pack) };
+}
+
 function recordReviewResult(ctx, payload) {
   const { stateDir, config, state } = ctx;
   const pack = getWritablePack(ctx, payload.packId);
@@ -1113,6 +1266,7 @@ function recordReviewResult(ctx, payload) {
   const budgets = getBudgets(config);
   // The problems this review answers in prior, read before the review changes them.
   const priorItems = priorReviewItems(ctx, pack);
+  if (pack.evidence_pending) throw Error('需先完成返工或补证，请按 grow-loop next 继续。');
   if (pack.review_changed_questions && pack.status !== 'REVIEW') {
     throw new Error('需求问题已变化，请先完成重新验证。');
   }
@@ -1125,12 +1279,23 @@ function recordReviewResult(ctx, payload) {
   const selfReviewer = pack.inflight_run?.kind === 'self' && pack.inflight_run.stage === 'review'
     ? pack.inflight_run.instance : null;
   const reviewer = payload.reviewer || selfReviewer || resolveTierInstance(config, 'reviewer', pack);
-  const problem = reviewerProblem(ctx, pack, reviewer);
+  const { problem, review_mode } = reviewerAssessment(ctx, pack, reviewer);
   if (problem) throw new Error(`审查结果没记：${problem}`);
+  const reviewMeta = review_mode ? { review_mode } : {};
   // The model on record is the one registered for this reviewer, not one typed in with the report.
   const reviewerKind = String(config.executors[reviewer].kind).toLowerCase();
   const requiresDispatch = cfg => cfg?.local_tool || ['acp','auto'].includes(String(cfg?.kind).toLowerCase());
   const assigned = config.executors[resolveTierInstance(config, 'reviewer', pack)];
+  if (review_mode) {
+    if (payload.dispatch?.review_mode !== review_mode || payload.dispatch.instance !== reviewer) {
+      throw new Error('同工具复核只接受本次只读派单产生的报告。');
+    }
+    const id = payload.dispatch.sessionId;
+    if (id && (pack.last_session_id === id || pack.review_session?.id === id ||
+        readEvents(ctx.paths.eventsPath).some(e => e.pack_id === pack.id && e.run_id !== payload.runId && e.session_id === id))) {
+      throw new Error('同工具复核返回了本包已使用的会话，未采纳报告。');
+    }
+  }
   if ((requiresDispatch(config.executors[reviewer]) || requiresDispatch(assigned)) &&
       (!payload.dispatch || payload.executor?.executor_tool !== reviewerKind)) {
     throw new Error('独立审查只接受本次只读派单产生的报告。');
@@ -1141,6 +1306,10 @@ function recordReviewResult(ctx, payload) {
     throw new Error(`审查结果没记：审查员「${reviewer}」登记的模型是 ${registeredModel}，报告写的是 ${claimedModel}，对不上。`);
   }
   const { executor, selfRunId } = completeSelfRun(ctx, pack, 'review', payload, 'completed', selfReviewer || reviewer);
+  const reviewedTree = snapshotReviewedTree(state.repo_dir, stateDir, state.plan_progress);
+  if (pack.evidence_note && pack.evidence_tree && reviewedTree !== pack.evidence_tree) {
+    return reverifyEvidence(ctx, pack);
+  }
   const reviewerModel = registeredModel;
   const summary = redactor.redactString(payload.summary || '');
 
@@ -1153,9 +1322,10 @@ function recordReviewResult(ctx, payload) {
   const acceptance = Array.isArray(payload.acceptance) ? redactor.redactValue(payload.acceptance) : null;
   // A criterion that failed or lacks evidence blocks the package, listed before the reviewer's own findings.
   const acceptanceSeverity = blockingSeverities.has('HIGH') ? 'HIGH' : blockingSeverities.values().next().value ?? 'HIGH';
-  const acceptanceFindings = (acceptance ?? []).filter(({ result }) => result !== 'pass').map(({ id, result, note, evidence }) => ({
+  const missing = (acceptance ?? []).filter(({ result }) => result === 'no_evidence');
+  const acceptanceFindings = (acceptance ?? []).filter(({ result }) => result === 'fail').map(({ id, note, evidence }) => ({
     severity: acceptanceSeverity,
-    title: result === 'no_evidence' ? `${id} 没交证据` : `${id} 没过`,
+    title: `${id} 没过`,
     locator: `acceptance:${id}`,
     ...((note || evidence) && { detail: note || evidence })
   }));
@@ -1184,7 +1354,7 @@ function recordReviewResult(ctx, payload) {
 
   // A legacy --verdict fail without findings still needs a configured blocking severity.
   const rawVerdictLower = String(payload.verdict || '').toLowerCase();
-  if (rawVerdictLower === 'fail' && findings.length === 0 && !acceptanceFindings.length && !prior && blockingSeverities.size) {
+  if (rawVerdictLower === 'fail' && findings.length === 0 && !acceptanceFindings.length && !missing.length && !prior && blockingSeverities.size) {
     blocking.push({
       severity: blockingSeverities.has('HIGH') ? 'HIGH' : blockingSeverities.values().next().value,
       title: summary || `第 ${pack.review_rounds} 次审查没过，审查员没写具体问题`,
@@ -1192,9 +1362,8 @@ function recordReviewResult(ctx, payload) {
     });
   }
 
-  const effectivePass = blocking.length === 0;
-  // What the reviewer saw, so a commit that differs from it is not reported as simply reviewed.
-  const reviewedTree = snapshotReviewedTree(state.repo_dir, stateDir);
+  const blockingCount = blocking.length + missing.length;
+  const effectivePass = blockingCount === 0;
   const verdictNormalized = effectivePass ? 'PASS' : 'FAIL';
   // Only the reviewer's own word marks an earlier item fixed, and the record says which review gave it.
   const priorVerdicts = prior && prior.map(({ title, result }) => {
@@ -1207,12 +1376,13 @@ function recordReviewResult(ctx, payload) {
 
   const reviewRunId = payload.runId || selfRunId || null;
   // Only a report accepted by the review parser can seed the next automatic recheck.
-  if (payload.dispatch?.sessionId && !payload.dispatch.routeChanged) {
+  if (!review_mode && payload.dispatch?.sessionId && !payload.dispatch.routeChanged) {
     rememberSession(pack, payload.dispatch.sessionId, 'review', reviewer, payload.dispatch.sessionKey);
   } else {
     delete pack.review_session;
   }
   pack.last_review = {
+    ...reviewMeta,
     round: pack.review_rounds,
     tier,
     tier_round: tierRound,
@@ -1221,7 +1391,7 @@ function recordReviewResult(ctx, payload) {
     reviewer_model: redactor.redactString(reviewerModel || null),
     verdict: verdictNormalized,
     raw_verdict: String(payload.verdict || '').toUpperCase(),
-    blocking_count: blocking.length,
+    blocking_count: blockingCount,
     non_blocking_count: nonBlocking.length,
     summary,
     ...(acceptance && { acceptance }),
@@ -1231,6 +1401,8 @@ function recordReviewResult(ctx, payload) {
 
   appendEvent(stateDir, config, {
     type: 'review_recorded',
+    ...reviewMeta,
+    ...(review_mode && payload.dispatch.sessionId && { session_id: payload.dispatch.sessionId }),
     pack_id: pack.id,
     round: pack.review_rounds,
     tier,
@@ -1242,7 +1414,7 @@ function recordReviewResult(ctx, payload) {
     implement_run_id: pack.last_run_id ?? null,
     ...executor,
     verdict: verdictNormalized,
-    blocking_count: blocking.length,
+    blocking_count: blockingCount,
     non_blocking_count: nonBlocking.length,
     tech_debt_recorded: debtCount,
     summary,
@@ -1253,7 +1425,7 @@ function recordReviewResult(ctx, payload) {
   if (effectivePass) {
     pack.pending_blocking_findings = [];
     pack.status = 'READY_TO_COMMIT';
-    pack.passed_by = { kind: 'review', tier, tier_round: tierRound, review_run_id: reviewRunId, implement_run_id: pack.last_run_id ?? null };
+    pack.passed_by = { kind: 'review', ...reviewMeta, tier, tier_round: tierRound, review_run_id: reviewRunId, implement_run_id: pack.last_run_id ?? null };
     pack.reviewed_tree = reviewedTree;
     saveState(stateDir, state);
     return {
@@ -1264,6 +1436,11 @@ function recordReviewResult(ctx, payload) {
   }
 
   pack.pending_blocking_findings = blocking;
+  if (missing.length) {
+    pack.evidence_pending = missing;
+    pack.evidence_tree = reviewedTree;
+    if (!blocking.length) return requestEvidence(ctx, pack, budgets);
+  }
   // What the failed review changes from here on, so withdrawing all its blocking findings can undo it.
   const undoFields = Object.fromEntries(verifyRepairFields.map((field) => [field, pack[field]]));
   pack.last_review.repair_undo = {
@@ -1424,10 +1601,12 @@ export function withdrawFinding(ctx, { packId, index, reason, missingLocator, qu
   Object.assign(pack, undo.fields);
   delete pack.last_review.repair_undo;
   pack.gate = null;
+  if (pack.evidence_pending) return requestEvidence(ctx, pack, getBudgets(config));
   pack.status = 'READY_TO_COMMIT';
   const count = pack.withdrawn_findings.filter(({ review_round: round }) => round === pack.last_review.round).length;
   pack.passed_by = {
     kind: 'review', tier: pack.last_review.tier, tier_round: pack.last_review.tier_round, withdrawn: count,
+    ...(pack.last_review.review_mode && { review_mode: pack.last_review.review_mode }),
     review_run_id: pack.last_review.run_id ?? null, implement_run_id: pack.last_run_id ?? null
   };
   pack.reviewed_tree = undo.reviewed_tree ?? null;
@@ -1444,6 +1623,9 @@ export function withdrawFinding(ctx, { packId, index, reason, missingLocator, qu
 export function recordCommitOutcome(ctx, payload) {
   const { stateDir, config, state } = ctx;
   const pack = getWritablePack(ctx, payload.packId);
+  if ((pack.evidence_pending || pack.evidence_note) && pack.status !== 'READY_TO_COMMIT') {
+    throw Error('验收补证尚未完成独立复核，请按 grow-loop next 继续。');
+  }
   if (pack.questions_changed || pack.review_changed_questions) {
     throw new Error('需求问题已变化，请先按 grow-loop next 完成验证和审查。');
   }
@@ -1513,6 +1695,7 @@ export function recordExternalCompletion(ctx, { packId, note }) {
   if (!reason) throw new Error('Specify a non-empty --note.');
   if (!state.pack_order.includes(packId)) throw new Error('Work package not found. Check --pack.');
   const pack = state.packs[packId];
+  if (pack.evidence_pending || pack.evidence_note) throw Error('验收补证尚未完成独立复核，请按 grow-loop next 继续。');
   if (pack.status === 'COMMITTED') throw new Error(`Pack ${pack.id} is already committed.`);
   if (state.loop_status === 'ABORTED') throw new Error('The loop was aborted.');
   if (pack.gate?.reason === ALLOWED_GATE_REASONS.OUT_OF_SCOPE_CHANGE) throw outOfScopeGateError(ctx, pack);
@@ -1630,7 +1813,7 @@ export function resumeFromGate(ctx, { packId, action, decision, instance }) {
 
   const prevGate = pack.gate;
   const packDef = getPackDef(manifest, pack.id);
-  const act = String(action || 'approve').toLowerCase();
+  const act = String(action ?? 'approve').toLowerCase();
   const gateReason = prevGate?.reason || 'UNKNOWN';
   if (gateReason === 'AMBIGUITY' && act !== 'abort') {
     if (act !== 'approve' || typeof decision !== 'string' || !decision.trim()) {
@@ -1699,12 +1882,21 @@ export function resumeFromGate(ctx, { packId, action, decision, instance }) {
     throw new Error('允许提交需要填写非空的 --decision 原话，它会写进提交记录。');
   }
 
-  recordGateResume(ctx, pack, act, decision, instance);
-
-  if (act === 'switch_instance' && (!instance || !config?.executors?.[instance])) {
+  if (!['abort', 'approve', 'retry', 'repair', 'commit', 'switch_instance', 'continue', 'recheck'].includes(act)
+    || !Array.isArray(prevGate?.allowed_resume_actions) || !prevGate.allowed_resume_actions.includes(act)) {
+    throw new Error(`${gateReason} 不支持该动作。请使用 grow-loop next 查看允许的 --action。`);
+  }
+  if (act === 'approve' && ['EXTERNAL_EFFECT', 'RELEASE'].includes(gateReason)) {
+    if (typeof decision !== 'string' || !decision.trim()) throw new Error('授权外部操作需要非空的 --decision 原话。');
+    if (gateReason === 'EXTERNAL_EFFECT' && !isDeepStrictEqual(new Set(prevGate.questions), new Set(pendingEffects(pack, packDef)))) {
+      throw new Error('外部操作范围已变化，请重新核对当前授权。');
+    }
+  }
+  if (act === 'switch_instance' && (!instance || !Object.hasOwn(config?.executors ?? {}, instance))) {
     throw new Error(`Unknown executor instance "${instance}" in config.executors`);
   }
-  if (['continue', 'repair', 'retry', 'commit', 'switch_instance'].includes(act) && typeof decision === 'string' && decision.trim()) {
+  recordGateResume(ctx, pack, act, decision, instance);
+  if (['continue', 'repair', 'retry', 'commit', 'switch_instance', 'recheck'].includes(act) && typeof decision === 'string' && decision.trim()) {
     (pack.decisions ??= []).push({
       gate_reason: gateReason,
       action: act,
@@ -1719,6 +1911,12 @@ export function resumeFromGate(ctx, { packId, action, decision, instance }) {
     pack.gate = null;
     saveState(stateDir, state);
     return { outcome: 'aborted', pack_id: pack.id };
+  }
+
+  if (act === 'recheck') {
+    pack.gate = null;
+    pack[`${tierKey(pack.current_tier)}_review_limit`] = getTierReviews(pack) + 1;
+    return requestEvidence(ctx, pack, getBudgets(config));
   }
 
   if (act === 'commit') {
@@ -1738,7 +1936,7 @@ export function resumeFromGate(ctx, { packId, action, decision, instance }) {
     delete pack.review_session;
     if (act === 'switch_instance') pack.review_instance = instance;
     else if (gateReason === ALLOWED_GATE_REASONS.REVIEWER_INVALID) delete pack.review_instance;
-    if (act === 'retry' && gateReason === ALLOWED_GATE_REASONS.REVIEWER_INVALID && getBudgets(config).reviewMode === 'none') {
+    if (act === 'retry' && gateReason === ALLOWED_GATE_REASONS.REVIEWER_INVALID && !pack.evidence_note && getBudgets(config).reviewMode === 'none') {
       // Review was switched off in the config: the package goes to commit, recorded as not reviewed.
       pack.gate = null;
       pack.status = 'READY_TO_COMMIT';
@@ -1788,7 +1986,7 @@ export function resumeFromGate(ctx, { packId, action, decision, instance }) {
     return { outcome: 'resumed_implement', pack_id: pack.id, active_instance: pack.active_instance };
   }
 
-  // Default: approve
+  // Only an allowed approval can reach this branch.
   pack.resolved_gates = pack.resolved_gates || {};
   if (gateReason === 'AMBIGUITY' && prevGate.question_scope?.pack_ids.length > 1) {
     (pack.decisions ??= []).push({
@@ -1804,17 +2002,23 @@ export function resumeFromGate(ctx, { packId, action, decision, instance }) {
       refreshQuestions(state, other, manifest);
     }
   } else if (prevGate?.reason) {
+    // Previous approvals stay in the event log. Render only the currently
+    // authorized operations, keeping each answer attached to its own subset.
+    const previous = pack.resolved_gates[gateReason];
+    if (gateReason === 'EXTERNAL_EFFECT' && previous?.questions?.length) {
+      (pack.decisions ??= []).push({ ...previous, gate_reason: gateReason, action: act, at: previous.approved_at });
+    }
     pack.resolved_gates[prevGate.reason] = {
       approved_at: at,
+      ...(gateReason === 'EXTERNAL_EFFECT' && {
+        effect_keys: approvedEffectKeys(packDef),
+        question_keys: approvedEffectKeys({ external_effects: prevGate.questions })
+      }),
       ...(prevGate.question_scope && { question_scope: prevGate.question_scope }),
       decision: redactor.redactString(decision || ''),
       ...(approvedPosition && { base_commit: approvedPosition.head, base_branch: approvedPosition.branch }),
       ...questions
     };
-  }
-  if (prevGate?.reason === ALLOWED_GATE_REASONS.BLAST_RADIUS_SPLIT) {
-    pack.current_tier = 'tier2';
-    pack.active_instance = resolveTierInstance(config, 'tier2');
   }
   pack.gate = null;
 
@@ -1839,7 +2043,7 @@ export function resumeFromGate(ctx, { packId, action, decision, instance }) {
   }
 
   // If resuming a preflight gate, re-check any remaining preflight gates (AMBIGUITY / EXTERNAL_EFFECT)
-  if (gateReason === 'AMBIGUITY' && prevGate.resume_status) {
+  if (['AMBIGUITY', 'EXTERNAL_EFFECT'].includes(gateReason) && prevGate.resume_status) {
     pack.status = prevGate.resume_status;
     refreshQuestions(state, pack, manifest);
     saveState(stateDir, state);

@@ -1,7 +1,9 @@
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { ensureDir, getStatePaths, readVerificationBaseline } from './state.mjs';
 import { inRoundTechDebt } from './tech-debt.mjs';
+import { priorAcceptanceGaps } from './review-report.mjs';
 import { lessonDirs, relatedProjectCards, selectCards } from './lesson-cards.mjs';
 import { buildRedactor } from './redact.mjs';
 import { getBudgets, getRepairRounds, getTierReviews, isClosureReview, priorReviewItems, tierKey, tierReviewLimit } from './router.mjs';
@@ -21,7 +23,62 @@ const briefFields = {
 const emptyReport = /^(?:无|没有|暂无)[。.!！]?$/;
 export const completionSections = { reason: '原因', solution: '怎么解决的', verification: '怎么验证的' };
 // Bump when the brief format changes, so a brief prepared by an older version is rebuilt.
-export const TASK_BRIEF_FORMAT = 7;
+export const TASK_BRIEF_FORMAT = 10;
+
+export function taskFingerprint(ctx, pack, packDef, stage, instanceId) {
+  const { paths } = ctx;
+  const inputs = {
+    status: pack.status,
+    tier1_repairs: pack.tier1_repairs,
+    tier2_repairs: pack.tier2_repairs,
+    review_rounds: pack.review_rounds,
+    tier1_reviews: pack.tier1_reviews,
+    tier2_reviews: pack.tier2_reviews,
+    review_limits: [pack.tier1_review_limit, pack.tier2_review_limit],
+    repair_limits: [pack.tier1_repair_limit, pack.tier2_repair_limit],
+    current_tier: pack.current_tier,
+    active_instance: pack.active_instance,
+    last_verify: pack.last_verify,
+    findings: pack.pending_blocking_findings,
+    decisions: pack.decisions,
+    continue_pending: stage === 'implement' ? pack.continue_pending : undefined,
+    gates: pack.resolved_gates,
+    completion_note: stage === 'review' ? pack.completion_note : undefined,
+    evidence_note: stage === 'review' ? pack.evidence_note : undefined,
+    choice_answers: pack.choice_answers,
+    brief_format: TASK_BRIEF_FORMAT,
+    config: ctx.config
+  };
+  const hash = createHash('sha256').update(JSON.stringify(inputs));
+  const role = stage === 'review' ? 'review' : 'dev';
+  hash.update(JSON.stringify([
+    selectCards(ctx, packDef, { role, instance: instanceId }).map(({ id, title, do: action, why, path: file }) => [id, title, action, why, file]),
+    role === 'review' ? relatedProjectCards(ctx, packDef).map(({ id, title }) => [id, title]) : []
+  ]));
+  const files = [paths.manifestSnapshotPath, paths.techDebtJsonPath];
+  if (stage === 'implement' && ctx.config?.verification?.baseline) files.push(paths.baselinePath);
+  for (const file of files) {
+    hash.update('\0');
+    try {
+      hash.update(fs.readFileSync(file));
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+    }
+  }
+  return hash.digest('hex');
+}
+
+export function matchesPreview(pack, stage, instance, fingerprint) {
+  const preview = pack.prepared_run;
+  if (!preview?.brief_digest || preview.instance !== instance || preview.stage !== stage ||
+      preview.fingerprint !== fingerprint || typeof preview.run_dir !== 'string' ||
+      preview.task_file !== path.join(preview.run_dir, 'task.md')) return false;
+  try {
+    return createHash('sha256').update(fs.readFileSync(preview.task_file)).digest('hex') === preview.brief_digest;
+  } catch {
+    return false;
+  }
+}
 
 function textItems(value) {
   return Array.isArray(value) ? value.filter((item) => typeof item === 'string' && item.trim()) : [];
@@ -222,13 +279,20 @@ function addVerbatim(lines, decision) {
   lines.push(`${fence}text`, decision, fence, '');
 }
 
-function addDecisions(lines, packDef, pack) {
+function addDecisions(lines, packDef, pack, continuation) {
   lines.push('## 已经定了的', '与本任务书其他描述冲突时，以这里的原话为准。', '');
-  const approvals = Object.entries(pack.resolved_gates || {}).map(([gate_reason, approval]) => ({
-    ...approval, gate_reason, action: 'approve', at: approval.approved_at
-  }));
-  const gateDecisions = [...approvals, ...(pack.decisions || []), ...(pack.reused_answers || [])];
-  const questions = new Set([...textItems(packDef.open_questions), ...gateDecisions.flatMap((entry) => textItems(entry.questions))]);
+  const approvals = Object.entries(pack.resolved_gates || {})
+    .filter(([reason, approval]) => reason !== 'EXTERNAL_EFFECT' || approval.questions?.length)
+    .map(([gate_reason, approval]) => ({
+      ...approval, gate_reason, action: 'approve', at: approval.approved_at
+    }));
+  const answered = new Set((pack.choice_answers ?? []).map(answer => answer.at).filter(Boolean));
+  const gateDecisions = [...approvals, ...(pack.decisions || []), ...(pack.reused_answers || [])].filter(entry => {
+    if (entry.gate_reason === 'CHOICE_NEEDED' && answered.has(entry.at)) return false;
+    return !(continuation && entry.action === 'continue' && entry.at === continuation.at && entry.decision === continuation.decision);
+  });
+  const questions = new Set([...textItems(packDef.open_questions), ...gateDecisions.flatMap((entry) =>
+    entry.gate_reason === 'EXTERNAL_EFFECT' ? [] : textItems(entry.questions))]);
   if (questions.size) {
     lines.push('本包提出的问题', ...[...questions].map((question) => `- ${question}`), '');
   }
@@ -244,9 +308,10 @@ function addDecisions(lines, packDef, pack) {
       lines.push(`  ${from_pack ? `沿用工作包 ${from_pack} 的回答，` : ''}适用于工作包 ${question_scope.pack_ids.join('、')}。`,
         ...questions.map((text, i) => `  - ${question_scope.ids[i]}：${text}`), '');
     }
+    if (gate_reason === 'EXTERNAL_EFFECT' && questions?.length) lines.push('仅限这些操作：' + questions.join('、'), '');
     addVerbatim(lines, decision);
   }
-  if (!decisions.length && !gateDecisions.length) lines.push('暂无决定记录。', '');
+  if (!decisions.length && !gateDecisions.length) lines.push(answered.size || continuation ? '见上方的用户决定。' : '暂无决定记录。', '');
 }
 
 function addCompletionCheck(lines, pack) {
@@ -257,7 +322,10 @@ function addCompletionCheck(lines, pack) {
   } else {
     for (const [key, heading] of Object.entries(completionSections)) {
       lines.push(`### ${heading}`);
-      if (note[key]) addVerbatim(lines, note[key]);
+      if (key === 'verification' && note.criterion_evidence?.length) {
+        for (const { id, text } of note.criterion_evidence) addVerbatim(lines, id + '：' + text);
+        lines.push('以上是从长说明中提取的逐项证据，原说明仅保留摘要。', '');
+      } else if (note[key]) addVerbatim(lines, note[key]);
       else lines.push('执行者没写。', '');
     }
   }
@@ -273,7 +341,7 @@ function addCompletionCheck(lines, pack) {
   } else {
     lines.push('没有记录。');
   }
-  lines.push('', '核对执行者写的「怎么验证的」和 loop 实跑的结果是否对得上。说跑过、但 loop 没跑或结果不同的，按严重程度报告。', '');
+  lines.push('', '分别核对执行者的逐项证据和 Loop 验证日志。另行实跑的接口、查库等有可核对的记录即可，不要求 Loop 重跑。结果冲突时查明差异并报告。', '');
 }
 
 function verifyGuideLine(repoDir) {
@@ -281,7 +349,15 @@ function verifyGuideLine(repoDir) {
   return guide ? `仓库根目录的 \`${guide}\`，怎么启动、怎么跑测试照这里做。` : '仓库里没有 VERIFY.md、AGENTS.md 或 README.md，启动和测试照本任务书里的命令做。';
 }
 
+function addRiskChecks(lines, packDef) {
+  if (packDef.acceptance_details?.some(c => c.final === true))
+    lines.push('业务联验 ' + packDef.acceptance_details.filter(c => c.final === true).map(c => c.id).join('、') +
+      '：串起实际入口、角色切换和最终结果。复用同版本、同环境、同条件下可追溯的证据，只补缺口。不要把中间状态当成完成，不重放写操作。', '');
+  lines.push('涉及权限、状态或并发时，核对最可能假通过的反例和应保持不变的结果。涉及查询或批处理时，按实际数据规模、频率和索引核对扫描、往返和资源开销。只在授权范围内核实执行计划，缺证据要说明。', '');
+}
+
 function addReviewAcceptance(lines, packDef, repoDir) {
+  addRiskChecks(lines, packDef);
   const acceptance = packAcceptance(packDef);
   if (!acceptance.length) return;
   lines.push('## 验收标准（逐条给结论）', '', `- 项目说明书：${verifyGuideLine(repoDir)}`, '');
@@ -289,7 +365,7 @@ function addReviewAcceptance(lines, packDef, repoDir) {
     lines.push(`- ${id} · ${text}`);
     lines.push(checker === 'human' ? '  - 人验，不用给结论。' : `  - 要的证据：${evidenceLabel(evidence)}`);
   }
-  lines.push('', '对照执行者「怎么验证的」里每条验收的证据，必要时照说明书自己跑一遍。每条不是人验的验收给一个结论：`pass`（证据和「应该看到」对得上）、`fail`（照着做，结果不对）或 `no_evidence`（执行者没交这条的证据，或证据看不出结果）。', '');
+  lines.push('', '只做只读复核，不写库、不重放有副作用的请求。按本包要求核对实跑环境和结果，编译或静态审查不能代替运行证据。每条非人验项给出 `pass`（证据符合预期）、`fail`（结果不符）或 `no_evidence`（证据不足）。', '');
 }
 
 function addArtifactDirectory(lines, stateDir, packId) {
@@ -342,7 +418,7 @@ function addChoiceAnswers(lines, pack, stage) {
   for (const { title, label, decision } of answers) {
     lines.push(`- ${title}`, `  你选：${label}`);
     // An answer of another way already carries the human's words in its label.
-    if (decision && !label.includes(decision)) lines.push(`  你的原话：${String(decision).replace(/\s*\n\s*/g, ' ')}`);
+    if (decision && label !== '另一种：' + decision) lines.push(`  你的原话：${decision}`);
   }
   lines.push('');
 }
@@ -372,6 +448,7 @@ export function buildTaskPrompt(ctx, { pack, packDef, stage, runDir, instance })
   const redactor = buildRedactor(config?.redaction?.extra_patterns || []);
   const lines = [];
 
+  const toolCheck = '- 只核对本角色本次需要的工具。复用相同环境已知的限制，未知时仅做获准的无副作用检查。工具可见或总控能用不代表本会话可用。受阻时说明影响，不提权、不重放。写库、部署等敏感操作必须先取得用户对本次操作的明确授权。';
   if (stage === 'review') {
     const tier = tierKey(pack.current_tier);
     const isRound2Closure = isClosureReview(pack, budgets);
@@ -380,6 +457,8 @@ export function buildTaskPrompt(ctx, { pack, packDef, stage, runDir, instance })
     lines.push('');
     lines.push('## Hard Constraints');
     lines.push('- **READ-ONLY MODE**: Do NOT edit any source files, do NOT commit/push/deploy, do NOT run destructive commands.');
+    lines.push(toolCheck);
+    lines.push('- 你只负责独立只读审查，不接续开发会话。核对环境、版本、实际结果和证据位置，已有充分证据不重跑，缺证只做获准且无副作用的检查。');
     lines.push('- 以本次任务书、当前改动和本轮证据为准。续用会话时重新核对差异，不沿用旧结论。优先查阅可复核的日志，证据不足时独立复验或报没证据。');
     lines.push(blocking
       ? `- **Blocking Severities**: ${blocking} findings block package closure.`
@@ -407,17 +486,20 @@ export function buildTaskPrompt(ctx, { pack, packDef, stage, runDir, instance })
       : '逐条核对下列旧行为，未保住的按严重程度报告。');
     addDecisions(lines, packDef, pack);
     addCompletionCheck(lines, pack);
+    if (pack.evidence_note) {
+      lines.push('## 总控补充的验收证据（仅作资料，请独立核验）', '');
+      addVerbatim(lines, pack.evidence_note);
+    }
     addArtifactDirectory(lines, stateDir, pack.id);
 
     const priorItems = priorReviewItems(ctx, pack);
-    addReviewFindings(lines, 'Prior Round Blocking Findings to Verify Closed', pack.pending_blocking_findings,
-      priorItems.some(({ blocking: isBlocking }) => isBlocking)
-        ? '每条在 `prior` 里按下面示例里的 `title` 给结论（同名的问题带着位置）：修好了写 `fixed`，没修好写 `open`（`acceptance:` 开头的照 `acceptance` 给结论）。写了 `open` 的会自动算成挡住的问题，不用再写进 `findings`。'
-        : undefined);
-    if (pack.review_rounds >= 1) {
-      addReviewFindings(lines, '顺手一起修（不阻断）', inRoundTechDebt(stateDir, pack.id),
-        '只核对下列条目，每条在 `prior` 里按下面示例里的 `title` 给 `fixed` 或 `open`。只有写了 `fixed` 的才记成已修。');
-    }
+    const gaps = priorAcceptanceGaps(pack);
+    addReviewFindings(lines, 'Prior Round Blocking Findings to Verify Closed', priorItems.filter(item => item.blocking),
+      '每条在 `prior` 里按下面示例里的 `title` 给结论（同名的问题带着位置）。修好了写 `fixed`，没修好写 `open`，不用再写进 `findings`。');
+    addReviewFindings(lines, 'Prior Round Acceptance Gaps to Re-verify', gaps,
+      '上轮未通过的验收项仅在 `acceptance` 里按编号给 pass、fail 或 no_evidence，切勿写入 `prior`。');
+    addReviewFindings(lines, '顺手一起修（不阻断）', priorItems.filter(item => !item.blocking),
+      '只核对下列条目，每条在 `prior` 里按下面示例里的 `title` 给 `fixed` 或 `open`。只有写了 `fixed` 的才记成已修。');
 
     lines.push('## Required Output Format');
     lines.push('Output one standalone `VERDICT: PASS` or `VERDICT: FAIL` line, followed by exactly one fenced `json` block. The JSON `verdict` must agree with the line.');
@@ -437,7 +519,7 @@ export function buildTaskPrompt(ctx, { pack, packDef, stage, runDir, instance })
     lines.push(`{ "verdict": "pass", "summary": "...", "findings": ${JSON.stringify(exampleFindings)}${acceptance.length ? `, "acceptance": ${JSON.stringify(acceptance)}` : ''}${prior.length ? `, "prior": ${JSON.stringify(prior)}` : ''} }`);
     lines.push('```');
     if (prior.length) {
-      lines.push('', '`prior` 要包含上一轮留下的每个问题，`title` 照示例写，漏一条报告会被退回。');
+      lines.push('', '`prior` 只填写示例中的 `title`，每条恰好一次，不包含验收项。');
     }
     if (acceptance.length) {
       lines.push('', '`acceptance` 要包含「验收标准」里每一条不是人验的验收，漏一条报告会被退回。`fail` 和 `no_evidence` 会自动算成挡住的问题，不用再写进 `findings`。');
@@ -464,7 +546,10 @@ export function buildTaskPrompt(ctx, { pack, packDef, stage, runDir, instance })
     }
     lines.push('## Hard Constraints');
     lines.push('- Work strictly within the authorized repository and package scope below.');
+    lines.push(toolCheck);
     lines.push('- 续用会话时先核对本次范围、决定和当前文件，再处理未解决的问题。旧会话中的授权和验证结果不能沿用。');
+    lines.push('- 你负责实现和本会话能安全完成的逐项实测。先核对目标环境与生效版本，按授权使用实际可用的接口、页面或数据核对能力。测试环境不意味着部署。引用可复核的已有结果，勿重放写操作。');
+    lines.push('- Loop 统一运行配置的验证命令。总控仅补你无法取得的证据，说明缺哪项、受何限制和已有记录位置。不要把整体验收交给总控。');
     lines.push('- Do NOT `git commit`, `git push`, merge branches, deploy, send external messages, or modify global user CLI configs.');
     lines.push('- Do NOT echo credentials, tokens, passwords, or internal addresses.');
     lines.push('- 做不到就按下面的格式写「没做完」停下。不许删测试、放宽或注释掉断言、跳过测试，也不许用假数据或桩代码冒充完成。');
@@ -491,16 +576,18 @@ export function buildTaskPrompt(ctx, { pack, packDef, stage, runDir, instance })
     const acceptance = packAcceptance(packDef);
     if (acceptance.length) {
       lines.push('- **Acceptance Criteria**（每条都要交证据，人验的除外）:');
+      lines.push('  - 未指定部署目标时，先核实能否用本地服务连接获准的测试依赖。记录实际环境、操作和脱敏结果。验收步骤不授予迁移、写库或其他外部操作权限。');
       for (const { id, text, evidence, checker } of acceptance) {
         lines.push(`  - ${id} · ${text}（${checker === 'human' ? '人验，你不用交证据' : `要交的证据：${evidenceLabel(evidence)}`}）`);
       }
     }
     lines.push(`- **项目说明书**：${verifyGuideLine(state?.repo_dir)}`);
+    addRiskChecks(lines, packDef);
     lines.push('');
 
     lines.push('涉及缺陷修复时，先根据复现结果、日志或代码路径定位根因，区分事实与推测。只修相关原因，不得靠吞异常、放宽断言或改变验收预期过关。修后按原失败条件复验，并核对相关正常路径和应保留的旧行为。无法复现或复验时，在「怎么验证的」中说明依据、限制和剩余风险。', '');
     for (const field of Object.keys(briefFields)) addBriefField(lines, packDef, field);
-    addDecisions(lines, packDef, pack);
+    addDecisions(lines, packDef, pack, continuation);
 
     lines.push('## 可能要一起改的文件', '', '### 可能要一起改，请确认', '授权范围以本包清单为准。');
     const references = scanReferences(state?.repo_dir || process.cwd(), stateDir, packDef);
@@ -582,7 +669,7 @@ export function buildTaskPrompt(ctx, { pack, packDef, stage, runDir, instance })
       '- 需要人做什么：写成人能直接照做的动作，比如把某个文件加进范围、提供某项配置、在两个做法里选一个',
       '完成目标时省略该节。');
     lines.push('', '完成目标时，在最终回复末尾固定写三节：`## 原因`（为什么要改，修问题就写根因）、`## 怎么解决的`（改了哪些地方、为什么这么改）、`## 怎么验证的`。写了「没做完」时省略这三节。');
-    lines.push('', '`## 怎么验证的` 按验收逐条写，每条一行，格式为 `- AC1：做了什么，看到什么，证据在哪`：命令输出贴最后几行，截图和文件写路径。没做的那条写「没做」和原因；人验的不用写。');
+    lines.push('', '`## 怎么验证的` 按验收逐条写，每条一行，格式为 `- AC1：做了什么，看到什么，证据在哪`。实现已完成，仅缺实测记录或约定由总控取证时，写 `- AC1：待补证 原因`，保留完成说明，不写「没做完」。实际失败要报告失败，人验项不用写。');
   }
 
   lines.push('', '## 性能与失败场景',

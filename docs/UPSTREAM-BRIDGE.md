@@ -75,7 +75,7 @@ Use a loop manifest for a hand-authored package list, or import a JSON handoff f
 | `scope_files` | Yes | File paths or glob patterns that define the package scope and appear in `task.md`. A package without at least one entry stops at `NEEDS_FILL` before it starts. Also used as a lower bound for `estimated_files`. Dispatch warns about directory entries here or in `co_change_files`. |
 | `pitfalls` | No | Array of string warnings that name specific code using backticks, file paths, or identifiers such as `itemRepo.findById` or `findById()`. |
 | `co_change_files` | No | Array of repo-relative file paths or glob patterns for files that the coordinator expects to change together. Keep authorized files in `scope_files`. |
-| `preserve_behaviors` | No | Array of strings describing existing behavior. Included in implementation, repair, and both review rounds. |
+| `preserve_behaviors` | No | Array of strings describing existing behavior and applicable plan constraints. Imported from the handoff and included in implementation, repair, and both review rounds. |
 | `decisions` | No | Array of objects with `question`, verbatim `decision`, and an optional `at` timestamp (ISO 8601 or `null`). Task briefs include these alongside package questions and recorded gate decisions. `init`, `import`, `manifest-ack` and other manifest writes reject an entry without a non-empty `question` and `decision`. |
 | `forwarded_findings` | No | Findings added by `forward`. Each entry has `from_pack_id`, `content`, `reason`, and `at` (ISO 8601 timestamp). They appear in initial and repair implementation prompts. |
 | `acceptance_criteria` | Yes | Observable verification criteria injected into `task.md` and checked during `VERIFY`/`REVIEW`. A package without at least one criterion stops at `NEEDS_FILL` before it starts. |
@@ -128,6 +128,8 @@ Run commands from the target repository or keep using the same `--repo` and `--s
 3. Run `grow-loop next`. `NEEDS_FILL` keeps the package pending and lists the remaining fields. Once the fields are complete, `next` clears `handoff.needs` and runs the regular preflight. Open questions trigger `AMBIGUITY`, and external effects trigger `EXTERNAL_EFFECT` before implementation.
 
 After a manual edit, use `grow-loop status` to review the diff before `manifest-ack`. Acknowledgment records the diff and reason as `manifest_changed` in `events.jsonl`, updates `manifest.snapshot.json`, and syncs the pack order and active pack. Committed and removed pack records are retained.
+
+Changing a criterion, checker or evidence requirement invalidates previous results for that package. Run `next` again to verify and review the revised criteria. Committed packages retain their historical acceptance table. New or changed external operations need a separate approval with the human's words. An acknowledgment alone cannot authorize them.
 
 See [how to fill the package brief](../SKILL.md#step-1--read-the-code-and-complete-the-package-brief) for the three code-reading fields and verbatim decisions.
 

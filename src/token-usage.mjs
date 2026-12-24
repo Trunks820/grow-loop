@@ -8,7 +8,8 @@ const labels = new Map(Object.entries({ codex: 'Codex', claude: 'Claude', agy: '
 // projection from the ledger. Evidence can also project pre-upgrade receipts.
 export function tokenSnapshot(result) {
   const { kind, agent, transport, usage, session_id } = result;
-  const acp = kind === 'acp' || transport === 'acp';
+  const acp = kind === 'acp' || transport === 'acp' ||
+    (kind === 'auto' && !transport && typeof session_id === 'string' && session_id.startsWith('acp:'));
   const provider = kind === 'auto' ? agent : kind;
   const tool = acp ? 'ACP' : labels.get(provider) ?? '其他';
   const raw = reportedUsage(usage);

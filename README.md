@@ -6,7 +6,7 @@
 [![Node.js >= 18](https://img.shields.io/badge/node-%3E%3D18-brightgreen.svg)](https://nodejs.org/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-`grow-loop` 帮助 Codex、Claude Code、DeepSeek Harness 等宿主按工作包完成代码交付。总控按 CLI 返回的动作派活，由 CLI 运行本机验证，再由审查者关包，总控登记本地提交。CLI 管理修复预算、人工门禁、教训和证据，其他宿主可以接着同一状态目录继续执行。[0.8.0 变更记录](CHANGELOG.md)
+`grow-loop` 帮助 Codex、Claude Code、DeepSeek Harness 等宿主按工作包完成代码交付。总控按 CLI 返回的动作派活，由 CLI 运行本机验证，再由审查者关包，总控登记本地提交。CLI 管理修复预算、人工门禁、教训和证据，其他宿主可以接着同一状态目录继续执行。[0.9.0 变更记录](CHANGELOG.md)
 
 ## 快速开始
 
@@ -30,11 +30,47 @@ node "/path/to/grow-loop/bin/grow-loop.mjs" init --handoff task.manifest.json --
 按总控协议配置执行器和验证命令，补齐包范围及任务书所需的内容，再探活和读取下一步。[总控执行协议](SKILL.md#coordinator-execution-protocol-mode-a)
 
 ```sh
-node /path/to/grow-loop/bin/grow-loop.mjs probe
+node /path/to/grow-loop/bin/grow-loop.mjs probe --routed
 node /path/to/grow-loop/bin/grow-loop.mjs next
 ```
 
-`next` 返回本包当前动作。按总控协议依次派发实现、运行验证、完成审查、登记本地提交，再读下一步。全部包完成后生成脱敏证据。外部操作遵守 [Approval Envelope 和 Zero-Custody 红线](SKILL.md#mandatory-security--governance-red-lines)。
+开工时，总控根据本次任务和验收要求，只检查实际需要的能力。先看可复用的记录，必要时在对应执行环境做获准的无副作用检查。`probe` 能确认执行器是否可用，无法证明它能调用业务工具。总控一次说明谁能做什么、哪些能力尚未验证，普通检查无需你回复。数据写入、部署等敏感操作须先明确询问并取得对应授权。
+
+`next` 返回本包当前动作。先预演、核对任务书，再按回执选择[一次推进一个包](#一次推进一个包)或分步执行。全部包完成后生成脱敏证据。外部操作遵守[授权与凭据规则](SKILL.md#mandatory-security--governance-red-lines)。
+
+## 在方案网页看进度
+
+用 `init --handoff` 或 `import --handoff` 读取 Grow Me 的 `task.manifest.json` 时，Loop 会在清单旁生成 `task.loop.html`。打开原来的方案页即可查看任务和验收进度。进度文件只带清单指纹、编号、状态和同步时间，不包含源码、日志或用户回答。请把它留在方案目录，不放进业务提交。
+
+已有工作区可在原仓库下运行 `grow-loop progress --handoff <原清单目录>/task.manifest.json`。沿用原来的 `--repo` 和 `--state-dir`。这条命令只关联并发布进度，不会重新初始化、派单或重跑验收。旧版独立网页需通过新版 Grow Me 服务打开，或用 Grow Me 的 `scripts/loop-progress.mjs` 生成带进度的阅读副本。
+
+进度文件写入失败不影响开发记录。复制到别处的单个 HTML 仍是静态方案。文件丢失时可用上述命令重新发布，核对最新状态可运行 `grow-loop report --brief`。
+
+## 一次推进一个包
+
+准备好执行器、验证命令和工作范围后，助手按 `next` 取当前包。以下以 P1 为例。先运行第一条命令，核对任务书、工具分工和授权范围。预演回执的 `next_command` 推荐 `run-pack` 时再运行第二条。沿用本次调用的仓库、工作区和宿主参数。
+
+```sh
+grow-loop dispatch --stage implement --dry-run
+grow-loop run-pack --pack P1
+```
+
+只推进当前包。开发完成后执行验证，检查执行者是否逐项写了证据，再交给独立审查员。审查明确打回时，按已有预算修复并复验。检查证据编号只能发现漏项，证据可信度仍由审查员判断。若明确配置了跳过审查，回执会如实标记。需要指定宿主时沿用 `--host`。
+
+人看进度用 `grow-loop report --brief`。总控恢复时先用 `grow-loop status --brief` 查看当前动作和派单记录，需要问题选项或完整清单再读 `grow-loop status --format shell`。原任务仍在运行就等它返回。进程退出却没有确认结果时，核对原回执、日志和实际改动，避免重复派单或重放写入。
+
+遇到人工决定、执行异常、验证失败或重试才通过时交回总控。`READY_TO_COMMIT` 表示等待总控核对，程序不会提交、发布、启动下一包或常驻后台。自执行、涉及敏感操作或无法保持长命令时，仍可逐步使用 `dispatch`、`verify` 和 `next`。
+
+### 只缺验收证据时
+
+收到 `EVIDENCE_INCOMPLETE`，先看缺少哪几项。总控复用已有实跑记录，按验收编号写清环境、版本、操作、实际结果和审查员可读的日志位置。不要重放写操作。以 P1 为例，证据文件放在工作树外。
+
+```sh
+grow-loop record evidence --pack P1 --note-file /path/to/evidence.md
+grow-loop next
+```
+
+登记证据后仍须独立复核。代码变化或无法核对 Git 基线时须重新验证，先确认验证命令不会重放写操作。只有缺证时不派开发返工、不升级开发，审查次数用完后由你决定是否再复核一次。若同时发现代码缺陷，先修复并验证，再补齐证据送审。
 
 ## 按名字分配角色
 
@@ -45,7 +81,15 @@ grow-loop agents available
 grow-loop use --tier1 grok --tier2 agy --reviewer claude
 ```
 
-可只指定一个角色。命令在当前工作区保存选择，不派单，不覆盖已有自定义命令。它会拒绝将同一个工具同时分配给开发和审查。正在进行的包仍沿用原执行实例。工具升级或移动后，用同一条命令重新确认。没有全局命令时，使用 `node bin/grow-loop.mjs` 替代 `grow-loop`。
+可只指定一个角色。命令在当前工作区保存选择，不派单，不覆盖已有自定义命令。正在进行的包仍沿用原执行实例。工具升级或移动后，用同一条命令重新确认。没有全局命令时，使用 `node bin/grow-loop.mjs` 替代 `grow-loop`。
+
+二档和审查员可以选同一个工具。只由一档开发的包照常派审。二档参与过开发时，Loop 自动另开只读会话复核。以 AGY 总控、Codex 同时负责二档和复核为例
+
+```sh
+grow-loop use --tier1 agy --tier2 codex --reviewer codex
+```
+
+工具选择不指定模型和推理强度。工作区 `config.json` 中分别设置 `executors.local-codex` 和 `executors.local-codex-reviewer` 的 `model`、`reasoning_effort`，例如开发用 medium、复核用 high。保留其余字段并核对分阶段设置。用同一模型的不同强度仍属于同模型复核。旧工作区若因同工具被拦，按上面的命令重新指定角色即可，无需重新初始化。
 
 Codex 和 Claude Code 保留专用调用。Grok、Antigravity、DeepSeek Harness 可按任务选择可用入口。Kimi、OpenCode 和 Gemini 需由本机版本提供兼容接口。审查必须支持只读。只检查到程序不代表已经登录或有额度。任务发出后失败不会自动换工具或换协议重发。保留原有执行器配置方式和手工登记入口。
 
@@ -150,7 +194,7 @@ Loop 负责正式验证。开发时按需定位和复现，避免为了交回再
 | 准备工作区 | `grow-loop init`、`grow-loop import`、`grow-loop manifest-ack` | [清单与交接](docs/UPSTREAM-BRIDGE.md) |
 | 核心想法 | `grow-loop ideas` | 可选。已确认的内容放进执行和审查任务书，不要求开工前再确认。[清单与交接](docs/UPSTREAM-BRIDGE.md#conversion) |
 | 查看和推进 | `grow-loop probe`、`grow-loop status`、`grow-loop next`、`grow-loop dispatch`、`grow-loop verify` | [运行工作包](SKILL.md#coordinator-execution-protocol-mode-a) |
-| 登记结果 | `grow-loop record implement`、`grow-loop record verify`、`grow-loop record review`、`grow-loop record commit` | [总控执行协议](SKILL.md#coordinator-execution-protocol-mode-a) |
+| 登记结果 | `grow-loop record implement`、`grow-loop record verify`、`grow-loop record evidence`、`grow-loop record review`、`grow-loop record commit` | [总控执行协议](SKILL.md#coordinator-execution-protocol-mode-a) |
 | 外部收口 | `grow-loop record external --pack <ID> --note "<在外面做了什么>"` | 登记已在 loop 外完成的包，解锁依赖它的后续包。 |
 | 中途改动 | `grow-loop pack insert`、`grow-loop pack tier`、`grow-loop pack scope`、`grow-loop forward`、`grow-loop todo add`、`grow-loop todo list`、`grow-loop todo dismiss` | [中途改动示例](#中途改动) |
 | 错题本 | `grow-loop lesson list`、`grow-loop lesson add`、`grow-loop lesson disable`、`grow-loop lesson share` | 新项目默认在仓库外私存，已有 `loop-lessons/` 和指定的项目目录继续使用。跨项目共用需要明确同意。[错题本](SKILL.md#step-5--keep-the-lesson-book) |

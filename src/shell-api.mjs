@@ -4,7 +4,7 @@ import { packNeeds } from './handoff.mjs';
 import { summarizeLessons } from './lesson-cards.mjs';
 import { buildRedactor } from './redact.mjs';
 import { EXECUTABLE_NOT_FOUND, infraErrorLabel, TOOL_SILENT_EXIT } from './adapters/base.mjs';
-import { getBudgets, getPackDef, getTierReviews, resumeFromGate, reviewerProblem, TIER_LABELS, tierKey } from './router.mjs';
+import { getBudgets, getPackDef, getTierReviews, resumeFromGate, reviewerProblem, runPackCommand, TIER_LABELS, tierKey } from './router.mjs';
 import { parseBlockedParts } from './task-builder.mjs';
 import { checkDependencies, explainBlock, selectActivePack } from './schedule.mjs';
 import { readEvents, readJsonSafe, readManifest, syncManifestIntoState, writeManifestWithReason } from './state.mjs';
@@ -14,6 +14,7 @@ export const NEXT_COMMANDS = Object.freeze({
   dispatch: 'grow-loop dispatch',
   dryRun: 'grow-loop dispatch --dry-run',
   verify: 'grow-loop verify',
+  evidence: 'grow-loop record evidence --note-file <证据.md>',
   review: 'grow-loop dispatch --stage review',
   report: 'grow-loop record review --report <report.md>',
   commit: 'grow-loop record commit --from-git',
@@ -29,8 +30,8 @@ const GATE_COPY = {
   },
   EXTERNAL_EFFECT: {
     title: '需要你确认会影响外部的操作',
-    approve: ['授权列出的操作并继续开工', null, '记下授权，然后开工。'],
-    recommend: ['approve', '核对上面每一项都是你要的，再授权。']
+    approve: ['授权列出的操作并继续开工', '请填写授权原话。', '记下授权，然后开工。'],
+    recommend: [null, '仅复用你已明确授权本次操作、目标和环境的原话。涉及敏感写入或部署且未获明确授权时，必须先询问你。']
   },
   BLAST_RADIUS_SPLIT: {
     title: '这个包改动较多，需要你决定怎么做',
@@ -46,6 +47,11 @@ const GATE_COPY = {
     title: '审查次数到上限，还有问题没过',
     commit: [null, null, '带着这些问题去本地提交；提交记录写明是你拍板放行的，附上你的原话。'],
     recommend: ['repair', '你认同这些问题就再修一轮；你认为是审错了，就选允许提交，并在原话里写明理由。']
+  },
+  evidenceCap: {
+    title: '仅缺验收证据，审查次数已用完',
+    recheck: ['补证后再独立复核一次', null, '总控补证后仅追加一次只读复核，不扣开发修复次数。'],
+    recommend: ['recheck', '已有可核验的实跑记录或能安全补齐时再追加。此选择不授权写入或部署。']
   },
   INFRA_BLOCKED: {
     title: '执行工具遇到环境问题',
@@ -78,8 +84,8 @@ const GATE_COPY = {
   },
   RELEASE: {
     title: '发布相关操作需要你批准',
-    approve: ['记录发布批准并继续任务', null, '记下你的批准，继续任务。'],
-    recommend: [null, '只有确定要推送、合并或部署时才批准。']
+    approve: ['记录发布批准并继续任务', '请填写授权原话。', '记下你的批准，继续任务。'],
+    recommend: [null, '推送、合并或部署须有你明确批准该操作和目标的原话，不能从测试要求推断。']
   }
 };
 
@@ -216,6 +222,9 @@ function gateFacts(ctx, pack) {
         state: [repairCounts(pack), versionLine(gate.last_failure?.source ?? ''), ...lastFailureLines(pack, gate)]
       };
     case 'REVIEW_CAP_REACHED': {
+      if (gate.allowed_resume_actions?.includes('recheck')) {
+        return { why: gate.summary, state: pack.evidence_pending.map(c => c.id + '：' + (c.note || c.evidence || '缺证')) };
+      }
       // A gate from 0.2.5 could pause after a verified repair that nobody reviewed.
       const tier = gate.tier ?? pack.current_tier;
       const reviewed = Boolean(gate.tier);
@@ -289,7 +298,10 @@ function stopBody(packId, { why, state }, choices, recommendation) {
 function gateQuestion(ctx, pack) {
   const { gate } = pack;
   const redactor = buildRedactor(ctx.config?.redaction?.extra_patterns || []);
-  const copy = GATE_COPY[gate.reason];
+  const copy = gate.reason === 'BLAST_RADIUS_SPLIT' && pack.initial_tier === 'tier1'
+    ? { ...GATE_COPY.BLAST_RADIUS_SPLIT, approve: ['允许一档直接执行这个包', null, '这个包直接交给一档执行。'] }
+    : gate.allowed_resume_actions?.includes('recheck') && gate.reason === 'REVIEW_CAP_REACHED'
+      ? GATE_COPY.evidenceCap : GATE_COPY[gate.reason];
   const effects = [];
   const options = (gate.allowed_resume_actions ?? []).flatMap((action) => {
     if (action === 'switch_instance') {
@@ -399,7 +411,36 @@ export function dispatchStillRunning(run) {
   }
 }
 
-function currentStop(ctx, pack, question) {
+// A CLI exit is not a recorded transition. Match the latest start by run ID,
+// ignoring late finishes of superseded runs and unrelated ledger activity.
+export function dispatchReceipt(pack, events) {
+  if (!pack || pack.inflight_run?.kind === 'self') return null;
+  const run = pack.inflight_run;
+  const index = events.findLastIndex(e => e.pack_id === pack.id && e.type === 'dispatch_started');
+  const start = run && run.run_id !== events[index]?.run_id ? null : events[index];
+  if (!run && (!start?.run_id || start.executor_tool === 'self')) return null;
+  const id = run?.run_id ?? start?.run_id;
+  let finish, recorded = false;
+  for (let i = index + 1; start && i < events.length; i++) {
+    const e = events[i];
+    if (e.pack_id !== pack.id || (e.run_id && e.run_id !== id)) continue;
+    if (e.type === 'dispatch_finished') finish = e;
+    if (['implement_completed', 'implement_blocked', 'review_recorded', 'infra_failure',
+      'repair_scheduled', 'escalated_to_tier2', 'gate_paused', 'gate_resumed',
+      'pack_completed_externally'].includes(e.type)) recorded = true;
+  }
+  const alive = dispatchStillRunning(run);
+  const since = Date.now() - Date.parse(finish?.ts);
+  return {
+    run_id: id, stage: run?.stage ?? start?.stage, started_at: run?.started_at ?? start?.started_at ?? start?.ts,
+    finished_at: finish?.ts ?? null, status: finish?.status ?? null,
+    run_ms: Number.isFinite(finish?.elapsed_seconds) ? Math.round(finish.elapsed_seconds * 1000) : null,
+    since_finish_ms: since >= 0 ? since : null,
+    unconfirmed: run ? !alive : !recorded
+  };
+}
+
+function currentStop(ctx, pack, question, dispatch) {
   const { loop_status: loopStatus } = ctx.state;
   if (question) {
     const isPackGate = pack?.status === 'PAUSED_FOR_HUMAN' && !ctx.manifestChange;
@@ -418,12 +459,19 @@ function currentStop(ctx, pack, question) {
   }
   const phase = pack.status === 'READY_TO_COMMIT' ? 'COMMIT' : pack.status;
   const run = pack.inflight_run;
-  if (dispatchStillRunning(run)) {
+  if (dispatch?.unconfirmed && ['IMPLEMENT', 'VERIFY', 'REVIEW'].includes(phase)) {
+    return { phase, waiting_for: 'coordinator', reason: 'DISPATCH_UNCONFIRMED', next_command: null };
+  }
+  if (run && run.kind !== 'self' && !dispatch?.unconfirmed) {
     return { phase, waiting_for: 'executor', reason: 'DISPATCH_RUNNING', next_command: null };
   }
   if (run?.kind === 'self' && !run.route_changed) {
     const command = run.stage === 'review' ? NEXT_COMMANDS.report : 'grow-loop record implement --passed --note-file <完成说明.md>';
     return { phase, waiting_for: 'coordinator', reason: 'SELF_RUN_PENDING', next_command: command };
+  }
+  if (phase === 'REVIEW' && pack.evidence_pending) {
+    return { phase, waiting_for: 'coordinator', reason: 'EVIDENCE_INCOMPLETE',
+      missing: pack.evidence_pending.map(c => c.id), next_command: NEXT_COMMANDS.evidence };
   }
   const commands = {
     IMPLEMENT: pack.prepared_run?.stage === 'implement' ? NEXT_COMMANDS.dispatch : NEXT_COMMANDS.dryRun,
@@ -431,7 +479,9 @@ function currentStop(ctx, pack, question) {
     REVIEW: NEXT_COMMANDS.review,
     COMMIT: NEXT_COMMANDS.commit
   };
-  return { phase, waiting_for: 'coordinator', reason: null, next_command: commands[phase] ?? NEXT_COMMANDS.next };
+  const batch = ['IMPLEMENT', 'VERIFY', 'REVIEW'].includes(phase)
+    ? runPackCommand(ctx, pack, getPackDef(ctx.manifest, pack.id), { suggestPreview: true }) : null;
+  return { phase, waiting_for: 'coordinator', reason: null, next_command: batch ?? commands[phase] ?? NEXT_COMMANDS.next };
 }
 
 function coreIdeasStatus(manifest, state) {
@@ -446,13 +496,24 @@ function coreIdeasStatus(manifest, state) {
   };
 }
 
-export function buildShellStatus(ctx) {
+export function buildShellStatus(ctx, { brief = false, events = readEvents(ctx.paths.eventsPath) } = {}) {
   const { state, config, manifest, paths } = ctx;
   const activeId = state.active_pack_id ?? selectActivePack(state, manifest);
   const activePack = state.packs[activeId];
   const question = buildQuestion(ctx, activePack);
-  const lessons = summarizeLessons(ctx, readEvents(paths.eventsPath));
   const redactor = buildRedactor(config?.redaction?.extra_patterns || []);
+  const dispatch = dispatchReceipt(activePack, events);
+  const now = { pack_id: redactor.redactString(activeId), ...currentStop(ctx, activePack, question, dispatch) };
+  const receipt = dispatch ? { dispatch: redactor.redactValue(dispatch) } : {};
+  if (brief && ['NEEDS_FILL', 'BLOCKED_DEPENDENCY'].includes(question?.kind)) {
+    now.waiting_for = 'coordinator';
+    now.next_command = NEXT_COMMANDS.next;
+  }
+  if (brief) return {
+    schema: 'grow-loop.brief/1', loop_status: state.loop_status, now, ...receipt,
+    ...(question && { question: { id: question.id, kind: question.kind, title: question.title } })
+  };
+  const lessons = summarizeLessons(ctx, events);
   const packDefs = new Map(manifest.packs.map((pack) => [pack.id, pack]));
   const packs = state.pack_order.map((id) => {
     const pack = state.packs[id];
@@ -480,7 +541,7 @@ export function buildShellStatus(ctx) {
     schema: 'grow-loop.status/1',
     loop_status: state.loop_status,
     active_pack_id: redactor.redactString(state.active_pack_id ?? null),
-    now: { pack_id: redactor.redactString(activeId), ...currentStop(ctx, activePack, question) },
+    now, ...receipt,
     packs,
     pending: {
       manifest_change: ctx.manifestChange ?? null,

@@ -14,7 +14,8 @@ const lines = require('node:readline').createInterface({input:process.stdin});
 const [mode, log] = process.argv.slice(2);
 const send = msg => console.log(JSON.stringify({jsonrpc:'2.0',...msg}));
 let current = 'edit';
-const sid = 'fixture-session';
+const sid = mode==='review' && fs.existsSync(log) && fs.readFileSync(log, 'utf8').includes('session/prompt')
+  ? 'fixture-review-session' : 'fixture-session';
 const modes = () => ({currentModeId:current,availableModes:mode==='unsafe'?[{id:'plan'}]:[{id:'read-only'},{id:'edit'}]});
 const config = value => [{id:'family',category:'model',type:'select',currentValue:value,options:[{value:'small'},{value:'large'}]}];
 const info = () => ({sessionId:sid,modes:modes(),configOptions:config('small')});
@@ -148,8 +149,13 @@ test('selecting by name needs no protocol, preserves configured routes and binds
   const config = JSON.parse(fs.readFileSync(files.config, 'utf8'));
   assert.equal(config.executors['local-sky'].kind, 'auto');
   assert.equal(config.routing.tier2, 'self');
-  assert.throws(() => r.cli('use', '--reviewer', 'sky', '--host', 'cursor'));
-  assert.deepEqual(JSON.parse(fs.readFileSync(files.config,'utf8')),config);
+  const shared = r.cli('use', '--reviewer', 'sky', '--host', 'cursor');
+  assert.ok(shared.warnings?.length);
+  const saved = JSON.parse(fs.readFileSync(files.config,'utf8'));
+  assert.equal(saved.routing.reviewer, 'local-sky-reviewer');
+  assert.equal(saved.routing.same_tool_review.reviewer, saved.routing.reviewer);
+  assert.deepEqual(saved.executors['local-sky'],config.executors['local-sky']);
+  assert.throws(() => r.cli('use', '--allow-same-tool-review'));
   config.executors.other = {kind:'acp',agent:'sky',model:'default'};
   config.routing.reviewer = 'other';
   fs.writeFileSync(files.config, JSON.stringify(config));
@@ -162,6 +168,31 @@ test('selecting by name needs no protocol, preserves configured routes and binds
   r.cli('record','verify','--passed','--allow-self-report');
   assert.match(JSON.stringify(r.cli('next')), /REVIEWER_INVALID/);
   assert.equal(r.calls().split('\n').filter(m=>m==='session/prompt').length,1);
+
+  // Explicit same-tool review still needs a separate read-only session.
+  const same = rig(t, 'review');
+  same.cli(...same.registration);
+  const single = same.cli('init', '--manifest', manifest);
+  const choose = (...extra) => same.cli('use','--tier2','sky','--tier1','sky','--reviewer','sky','--host','cursor',...extra);
+  choose();
+  const readConfig = () => JSON.parse(fs.readFileSync(single.files.config,'utf8'));
+  const approved = readConfig();
+  assert.equal(approved.routing.same_tool_review.reviewer, 'local-sky-reviewer');
+  assert.notEqual(approved.routing.tier2, approved.routing.reviewer);
+  assert.equal(choose('--allow-same-tool-review').same_tool_review, approved.routing.reviewer);
+  assert.equal(choose().same_tool_review, approved.routing.reviewer);
+  same.cli('next');
+  const dev = same.cli('dispatch');
+  same.cli('record','verify','--passed','--allow-self-report');
+  assert.equal(same.cli('next').review_mode, 'same_tool');
+  assert.throws(()=>same.cli('dispatch','--stage','review','--resume',dev.result.session_id,'--host','cursor'));
+  const checked = same.cli('dispatch','--stage','review','--host','cursor');
+  assert.equal(checked.result.read_only,true);
+  assert.notEqual(checked.result.session_id,dev.result.session_id);
+  assert.equal(checked.transition.outcome,'review_passed');
+  assert.equal(checked.review_mode,'same_tool');
+  assert.equal(JSON.parse(fs.readFileSync(single.files.state,'utf8')).packs.selected.last_review.review_mode,'same_tool');
+  assert.doesNotMatch(same.calls(), /session\/resume|session\/load/);
 });
 
 test('Loop ACP returns a normal completion note and rejects an alias of the implementer at review',t=>{
@@ -199,18 +230,20 @@ test('a reviewer selected by name cannot be replaced by a hand-written review', 
   const r = rig(t,'review');
   r.cli(...r.registration);
   const files=workspace(r,false);
-  r.cli('use','--reviewer','sky','--host','cursor');
+  // An unused fallback developer must not disqualify the reviewer.
+  r.cli('use','--tier2','sky','--reviewer','sky','--host','cursor');
   r.cli('record','implement','--passed');
   r.cli('record','verify','--passed','--allow-self-report');
   const report = path.join(r.home,'hand.md');
   fs.writeFileSync(report, 'VERDICT: PASS\n' + '~~~json\n{"verdict":"PASS","summary":"OK","findings":[],"acceptance":[{"id":"AC1","result":"pass","evidence":"verified"}]}\n~~~'.replaceAll('~',String.fromCharCode(96)));
-  assert.throws(() => r.cli('record','review','--reviewer','local-sky','--report',report), /只读派单/);
+  assert.throws(() => r.cli('record','review','--reviewer','local-sky-reviewer','--report',report), /只读派单/);
   const config=JSON.parse(fs.readFileSync(files.config,'utf8'));
   config.executors.legacy={kind:'custom-cmd',executable:process.execPath,model:'default'};
   fs.writeFileSync(files.config,JSON.stringify(config));
   assert.throws(() => r.cli('record','review','--reviewer','legacy','--report',report), /只读派单/);
   const run = r.cli('dispatch','--stage','review','--host','cursor');
   assert.equal(run.result.read_only,true);
+  assert.notEqual(run.review_mode,'same_tool');
   assert.equal(run.transition.outcome,'review_passed');
 });
 
@@ -247,4 +280,16 @@ test('ACP permission and transport errors stop Loop without spending a repair',t
   assert.equal(run.result.infra_error,'ACP_PERMISSION');
   assert.equal(run.transition.outcome,'paused_infra_blocked');
   assert.equal(JSON.parse(fs.readFileSync(files.state)).packs.A.tier1_repairs,0);
+  const partial=rig(t,'truncated');
+  partial.cli(...partial.registration);
+  const spec=path.join(partial.home,'spec.json');
+  fs.writeFileSync(spec,JSON.stringify({project:'acp',packs:[{id:'A',goal:'Check failure usage',scope_files:['a.txt'],acceptance_criteria:['Receipt available']}]}));
+  partial.cli('init','--manifest',spec);
+  partial.cli('use','--tier1','sky');
+  partial.cli('next');
+  const failed=partial.cli('dispatch');
+  assert.equal(failed.result.status,'infra_error');
+  assert.equal(failed.result.transport,'acp');
+  assert.deepEqual(failed.result.usage,{input_tokens:120,output_tokens:15,cache_read_tokens:0});
+  assert.equal(failed.result.final_md,null);
 });

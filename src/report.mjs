@@ -5,6 +5,28 @@ import { buildShellStatus } from './shell-api.mjs';
 import { getPackDef, getRepairRounds, getTierReviews, passedByLabel } from './router.mjs';
 import { summarizeLessons } from './lesson-cards.mjs';
 import { tokenSummary, usageRows } from './token-usage.mjs';
+import { checksFor } from './plan-progress.mjs';
+
+function finalChecks(state, manifest, show, brief = false) {
+  const results = [];
+  for (const def of manifest.packs) {
+    const finals = def.acceptance_details?.filter(d => d.final === true) ?? [];
+    if (!finals.length) continue;
+    const pack = state.packs[def.id];
+    const checks = new Map(checksFor(def, def, pack));
+    for (const { id } of finals) {
+      const result = checks.get(id) ?? 'unverified';
+      const reviewed = pack?.status === 'COMMITTED' && pack.passed_by?.kind === 'review';
+      results.push({ id: show(def.id) + '/' + show(id), result: result === 'passed' && !reviewed ? 'unverified' : result });
+    }
+  }
+  if (!results.length) return [];
+  const open = results.filter(x => x.result !== 'passed');
+  const labels = { human: '待人验', stale: '待重验', failed: '未通过', revised: '标准已变', evidence: '待补证', unverified: '未确认' };
+  const summary = '业务联验 · 审查通过 ' + (results.length - open.length) + '/' + results.length;
+  if (brief) return [summary + (open.length ? ' · 另有 ' + open.length + ' 项待核对' : '')];
+  return ['- ' + summary, ...open.map(x => '  - ' + x.id + ' · ' + labels[x.result])];
+}
 
 const PHASE_LABELS = {
   PENDING: '没开始',
@@ -108,7 +130,7 @@ export function buildProgressReport(ctx, { brief = false } = {}) {
   const manifest = readManifest(paths.manifestSnapshotPath) ?? ctx.manifest;
   if (brief) return briefReport({ ...ctx, manifest }, show);
   const events = readEvents(paths.eventsPath);
-  const shell = buildShellStatus(ctx);
+  const shell = buildShellStatus(ctx, { events });
   const aborted = state.loop_status === 'ABORTED';
   const packs = state.pack_order.map((id) => state.packs[id]);
 
@@ -132,6 +154,7 @@ export function buildProgressReport(ctx, { brief = false } = {}) {
   const cell = (text) => show(text).replace(/\|/g, '\\|').replace(/\r?\n/g, ' ');
   const totalReworks = packs.reduce((total, pack) => total + getRepairRounds(pack), 0);
   const totalReviews = packs.reduce((total, pack) => total + (pack.review_rounds ?? 0), 0);
+  const sameTool = events.filter(e => e.type === 'review_recorded' && e.review_mode === 'same_tool');
 
   // Event fields were redacted with the rules of their day; apply today's rules as well.
   const verifies = events.filter(({ type }) => type === 'verify_recorded');
@@ -157,6 +180,7 @@ export function buildProgressReport(ctx, { brief = false } = {}) {
     if (packKind === 'external') return 'loop 外完成';
     if (packKind === 'stopped') return label('ABORTED');
     if (packKind === 'active' && pack.status === 'PENDING') return '已派活';
+    if (pack.status === 'REVIEW' && pack.evidence_pending) return '总控补证';
     if (pack.status === 'PAUSED_FOR_HUMAN' && pack.gate?.reason === 'CHOICE_NEEDED') return '要你定';
     return label(pack.status);
   };
@@ -173,7 +197,9 @@ export function buildProgressReport(ctx, { brief = false } = {}) {
     `- 当前：${currentLine}`,
     `- 现在等你：${shell.question && !aborted ? show(shell.question.title) : '无'}`,
     `- 返工：共 ${totalReworks} 次（loop 让执行者回头修的轮数）；审查共 ${totalReviews} 轮`,
+    ...(sameTool.length ? [`- 同工具只读复核 ${sameTool.length} 轮（${[...new Set(sameTool.map(e => show(e.pack_id)))].join('、')}），未验证跨模型独立性。`] : []),
     `- 机器验证：${verifyLine}`,
+    ...finalChecks(state, manifest, show),
     ...timingLines(packs, events),
     ...tokenSummary(usageRows(events)),
     `- 完成说明缺段：${notes.length ? notes.join('、') : '无'}`,
@@ -219,12 +245,15 @@ function briefReport(ctx, show) {
     }).length;
     const reviewed = done.filter(p => p.passed_by?.kind === 'review' && !p.passed_by.changed_after_review?.length).length;
     lines.push(`实跑验证通过 ${verified} 包 · 审查通过 ${reviewed} 包`);
+    lines.push(...finalChecks(state, ctx.manifest, show, true));
     const debt = readJsonSafe(ctx.paths.techDebtJsonPath, {items:[]}).items.filter(i => i.status !== 'FIXED').length;
     lines.push(`返修 ${state.pack_order.reduce((n,id) => n + getRepairRounds(state.packs[id]), 0)} 次 · 待办 ${pending.open_todos} 条 · 技术债 ${debt} 条`);
   } else {
     const id = active ? compact(active.id, 14) : '';
     const title = active && active.title !== active.id && !question ? ' ' + compact(active.title, 18) : '';
-    lines.push([total, id + title, question ? '' : label(now.phase)].filter(Boolean).join(' · '));
+    const phase = now.reason === 'DISPATCH_UNCONFIRMED' ? '派单结果待核对，勿重派' :
+      now.reason === 'EVIDENCE_INCOMPLETE' ? '总控补证' : label(now.phase);
+    lines.push([total, id + title, question ? '' : phase].filter(Boolean).join(' · '));
     if (active && !question && ['REVIEW','COMMIT'].includes(now.phase)) {
       const verify = active.last_verify;
       const result = verify?.passed ? (verify.source === 'cli' ? '实跑验证通过' : '验证自报通过') : '';

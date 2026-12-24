@@ -68,7 +68,10 @@ test('documented grow-loop commands and options exist on the CLI', () => {
   const help = execFileSync(process.execPath, [CLI_PATH, '--help'], { encoding: 'utf8' });
   const commands = new Map();
   for (const [, command, subcommand, options] of help.matchAll(/^  grow-loop ([a-z][a-z-]*)(?: +([a-z][a-z-]*)(?= |$))?(.*)$/gm)) {
-    commands.set(subcommand ? `${command} ${subcommand}` : command, new Set(options.match(/--[a-z][a-z0-9-]*/g)));
+    const key = subcommand ? `${command} ${subcommand}` : command;
+    const known = commands.get(key) ?? new Set();
+    for (const flag of options.match(/--[a-z][a-z0-9-]*/g) ?? []) known.add(flag);
+    commands.set(key, known);
   }
 
   // The help line for record is abbreviated. Read the options from each actual branch.
@@ -126,7 +129,9 @@ test('documented grow-loop commands and options exist on the CLI', () => {
 });
 
 function makeTempDir(prefix = 'grow-loop-test-') {
-  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  // Windows runners may expose TEMP as an 8.3 alias. Use the real fixture path
+  // so the log-retention checks can still reject redirected workspaces.
+  return fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
 }
 
 function runCli(args, cwd) {
@@ -683,10 +688,22 @@ test('init --handoff preserves plan order and gates preflight until required fie
     const effect = cli('resume', '--decision', 'Use the test fixture', '--action', 'approve').next;
     assert.equal(effect.gate.reason, ALLOWED_GATE_REASONS.EXTERNAL_EFFECT);
     assert.deepEqual(effect.gate.questions, first.external_effects);
+    assert.match(fail('resume', '--action', 'aprove', '--decision', 'typo').stderr, /EXTERNAL_EFFECT/);
+    assert.match(fail('resume', '--action', 'approve').stderr, /--decision/);
+    partial.packs[0].external_effects.push('Upload the fixture');
+    writeJsonAtomic(paths.manifestPath, partial);
+    cli('manifest-ack', '--reason', 'Add upload');
+    assert.deepEqual(cli('next').gate.questions, partial.packs[0].external_effects);
+    assert.match(fail('answer', '--question', effect.question.id, '--option', 'approve', '--text', 'Old').stderr, /已经变化/);
     const implementation = cli('resume', '--decision', 'Approve replacing the fixture', '--action', 'approve').next;
     assert.equal(implementation.action, 'IMPLEMENT');
     assert.equal(implementation.tier, 'tier2');
     assert.ok(implementation.warnings.some((warning) => warning.includes('避坑提示')));
+    partial.packs[0].external_effects.push('Send the receipt');
+    writeJsonAtomic(paths.manifestPath, partial);
+    cli('manifest-ack', '--reason', 'Add receipt');
+    assert.deepEqual(cli('next').gate.questions, ['Send the receipt']);
+    assert.equal(cli('resume', '--action', 'approve', '--decision', 'Send it').status, 'IMPLEMENT');
   } finally {
     fs.rmSync(repoDir, { recursive: true, force: true });
   }
@@ -1498,7 +1515,10 @@ test('mid-loop pack commands audit insertions, pending tier overrides, scope and
       assert.equal(cli('next').pack_id, id);
       cli('record', 'commit', '--sha', '123456789');
     }
-    assert.equal(cli('next').gate.reason, ALLOWED_GATE_REASONS.BLAST_RADIUS_SPLIT);
+    const split = cli('next');
+    assert.equal(split.gate.reason, ALLOWED_GATE_REASONS.BLAST_RADIUS_SPLIT);
+    assert.match(split.question.body, /一档/);
+    assert.doesNotMatch(split.question.body, /二档/);
     assert.equal(cli('resume', '--decision', '批准按现有范围继续').next.gate.reason, ALLOWED_GATE_REASONS.AMBIGUITY);
     cli('resume', '--decision', '保留旧入口');
     assert.equal(cli('next').tier, 'tier1');
@@ -1723,7 +1743,8 @@ test('running Codex dispatch keeps its task and route while final markdown produ
     assert.equal(cli('record', 'implement', '--failed').outcome, 'paused_budget_exceeded');
     assert.equal(cli('status').packs[0].repairs, '2/2');
 
-    cli('resume', '--action', 'retry');
+    assert.match(runCliFailure(['resume', '--action', 'retry'], repoDir).stderr, /BUDGET_EXCEEDED/);
+    cli('resume', '--action', 'repair', '--decision', '允许再修一次');
     fs.writeFileSync(finalPath, '## 没做完：无\n### 超范围没改（0 项）\n- 无\n- 没有\n- 暂无。', 'utf8');
     const emptyReport = cli('dispatch');
     assert.equal(emptyReport.transition.outcome, 'ready_for_verify');
@@ -3826,6 +3847,8 @@ test('要你定: the loop stops for each choice, an answer is not a repair, and 
     assert.deepEqual([pack().status, pack().tier1_repairs, pack().tier1_reviews, pack().tier1_review_limit], ['IMPLEMENT', 0, 1, 3]);
     assert.equal(pack().passed_by, undefined);
     const dev = brief(cli('dispatch', '--dry-run'));
+    assert.equal(dev.split('放弃的包也得有个交代').length, 2);
+    assert.equal(dev.split('弹窗问一次再放行').length, 2);
     assert.match(dev, /## 你定的\n用户对审查员提的取舍做了决定，照着改。\n\n- 删掉方案后算不算完工\n  你选：不算完工\n  你的原话：放弃的包也得有个交代\n- 取消最后一栋后能不能放行\n  你选：另一种：弹窗问一次再放行\n\n## Package Specification/);
     cli('record', 'implement', '--passed');
     cli('record', 'verify', '--passed');
@@ -4355,10 +4378,13 @@ test('initial, repair and review briefs keep verbatim decisions after an audited
     const interrupted = cli('record', 'implement', '--infra-error', 'INFRA_TIMEOUT');
     assert.equal(interrupted.outcome, 'paused_infra_blocked');
     const repairDecision = '沿用本地入口；w3private 仅用于当前排查。';
-    assert.equal(cli('resume', '--action', 'repair', '--decision', repairDecision).outcome, 'resumed_implement');
+    assert.match(runCliFailure(['resume', '--action', 'repair', '--decision', repairDecision], repoDir).stderr, /INFRA_BLOCKED/);
+    assert.equal(cli('resume', '--action', 'retry', '--decision', repairDecision).outcome, 'resumed_implement');
+    cli('record', 'implement', '--failed', '--summary', '需要修复');
+    cli('record', 'implement', '--failed', '--summary', '用完一档修复次数');
     const repair = task();
     assert.match(repair, /REPAIR.*tier1/);
-    assert.match(repair, /INFRA_BLOCKED.*repair/);
+    assert.match(repair, /INFRA_BLOCKED.*retry/);
     assert.ok(repair.includes('沿用本地入口；[REDACTED:INTERNAL] 仅用于当前排查。'));
     assert.doesNotMatch(repair, /w3private/);
 
@@ -4396,7 +4422,8 @@ test('resume saves nonempty decisions for repair, retry, commit and switch_insta
   const { repoDir, ctx } = setupCtx([{ id: 'A' }]);
   try {
     const pack = ctx.state.packs.A;
-    const gate = { reason: ALLOWED_GATE_REASONS.BUDGET_EXCEEDED };
+    const gate = { reason: ALLOWED_GATE_REASONS.BUDGET_EXCEEDED, allowed_resume_actions: ['repair', 'commit', 'abort'] };
+    const infra = { reason: ALLOWED_GATE_REASONS.INFRA_BLOCKED, allowed_resume_actions: ['retry', 'switch_instance', 'abort'] };
     const expected = [
       ['repair', 'resumed_implement', 'IMPLEMENT'],
       ['retry', 'resumed_implement', 'IMPLEMENT'],
@@ -4404,18 +4431,19 @@ test('resume saves nonempty decisions for repair, retry, commit and switch_insta
       ['switch_instance', 'switched_instance', 'IMPLEMENT']
     ];
     for (const [action, outcome, status] of expected) {
-      Object.assign(pack, { status: 'PAUSED_FOR_HUMAN', gate });
+      const active = gate.allowed_resume_actions.includes(action) ? gate : infra;
+      Object.assign(pack, { status: 'PAUSED_FOR_HUMAN', gate: active });
       const decision = `  已确认：${action}。  `;
       assert.equal(resumeFromGate(ctx, { action, decision, instance: 'tier1-backup' }).outcome, outcome);
       const persisted = readJsonSafe(ctx.paths.statePath).packs.A;
       assert.equal(persisted.status, status);
       assert.equal(persisted.gate, null);
       const saved = persisted.decisions.at(-1);
-      assert.deepEqual({ ...saved, at: undefined }, { action, gate_reason: gate.reason, decision, at: undefined });
+      assert.deepEqual({ ...saved, at: undefined }, { action, gate_reason: active.reason, decision, at: undefined });
       assert.ok(Number.isFinite(Date.parse(saved.at)));
     }
     assert.equal(pack.active_instance, 'tier1-backup');
-    Object.assign(pack, { status: 'PAUSED_FOR_HUMAN', gate });
+    Object.assign(pack, { status: 'PAUSED_FOR_HUMAN', gate: infra });
     resumeFromGate(ctx, { action: 'retry', decision: '   ' });
     assert.equal(readJsonSafe(ctx.paths.statePath).packs.A.decisions.length, 4);
   } finally {
@@ -5048,6 +5076,8 @@ test('self dispatch records implementation time, refuses a self review, and comm
     writeJsonAtomic(paths.configPath, cfg);
 
     cli('next');
+    assert.equal(cli('run-pack', '--pack', 'self-pack').action, 'HOST_REQUIRED');
+    assert.equal(cli('run-pack', '--pack', 'external-pack').action, 'CHECK_STATUS');
     const preview = cli('dispatch', '--dry-run');
     const taskFile = preview.dry_run.task_file;
     assert.ok(fs.readFileSync(taskFile, 'utf8').includes(path.join(paths.artifactsDir, 'self-pack').replaceAll('\\', '/')));
@@ -6283,12 +6313,37 @@ test('practice scenarios for batch 1 stop or commit where VERIFY.md says', () =>
   try {
     assert.equal(practice('list').trim().split(/\r?\n/).length, 18);
 
+    const single = path.join(root, 'one-pack');
+    practice('tier1-review-cap', '--out', single);
+    const drive = () => runCli(['run-pack', '--pack', 'P1'], single);
+    assert.equal(drive().action, 'PREFLIGHT_REQUIRED');
+    runCli(['next'], single);
+    assert.equal(drive().action, 'PREVIEW_REQUIRED');
+    const preview = runCli(['dispatch', '--dry-run'], single);
+    assert.equal(preview.next_command, 'grow-loop run-pack --pack P1');
+    assert.equal(runCli(['status', '--brief'], single).now.next_command, preview.next_command);
+    const taskFile = path.join(preview.run_dir, 'task.md');
+    const original = fs.readFileSync(taskFile);
+    fs.appendFileSync(taskFile, 'changed after preview');
+    assert.equal(drive().action, 'PREVIEW_REQUIRED');
+    fs.writeFileSync(taskFile, original);
+    assert.match(runCliFailure(['run-pack', '--pack', 'P1', '--dry-run'], single).stderr, /不支持/);
+    assert.equal(runCli(['run-pack', '--pack', 'P2'], single).action, 'CHECK_STATUS');
+    const receipt = drive();
+    assert.equal(receipt.action, 'READY_TO_COMMIT', JSON.stringify(receipt));
+    assert.equal(receipt.steps[0].run_dir, preview.run_dir);
+    assert.deepEqual(receipt.steps.map(step => step.stage), Array(3).fill(['implement', 'verify', 'review']).flat());
+    assert.equal(receipt.passed_by, 'review');
+    assert.equal(runCli(['next'], single).action, 'COMMIT');
+    assert.equal(drive().steps.length, 0);
+
     const t1 = path.join(root, 't1');
     assert.match(practice('tier1-review-cap', '--out', t1, '--run'), /派审查（二档第 1 次）：通过，可以提交[\s\S]*全部完成/);
     assert.match(runCliText(['report'], t1), /\| P1 \| 已提交 \| 2 \| 一档审 2 次，二档审 1 次 \| 0 次 \| 审查通过（二档第 1 次） \|/);
 
     const t2 = path.join(root, 't2');
     assert.match(practice('tier2-review-cap', '--out', t2, '--run'), /为什么停：二档的 2 次审查都没过。[\s\S]*最后一版已审过。/);
+    assert.equal(runCli(['run-pack', '--pack', 'P1'], t2).action, 'PAUSE_FOR_HUMAN');
     const { question } = runCli(['status', '--format', 'shell', '--repo', t2]);
     runCli(['answer', '--question', question.id, '--option', 'repair', '--text', '再修一轮', '--repo', t2]);
     practice('continue', '--out', t2);
@@ -6519,11 +6574,13 @@ test('a grow-me handoff keeps each criterion\'s evidence and checker', () => {
       project: 'p', upstream_source: 'grow-me session s / revision 1',
       packs: [{ id: 'W', title: 'W', goal: 'g', depends_on: [], acceptance_criteria: ACCEPTANCE_PACK.acceptance_criteria,
         acceptance_details: [...ACCEPTANCE_PACK.acceptance_details, { id: 'AC4', evidence: 'not-a-list', checker: 'robot' }],
+        preserve_behaviors: ['C1 · 只能发送一次'],
         open_questions: [], external_effects: [], scope_files: [], tags: [] }]
     });
     const init = runCli(['init', '--handoff', handoff], repoDir);
     const [pack] = readJsonSafe(init.files.manifest).packs;
     assert.deepEqual(pack.acceptance_details, [...ACCEPTANCE_PACK.acceptance_details, { id: 'AC4', evidence: [], checker: 'ai' }]);
+    assert.deepEqual(pack.preserve_behaviors, ['C1 · 只能发送一次']);
   } finally {
     fs.rmSync(repoDir, { recursive: true, force: true });
   }
@@ -6539,6 +6596,7 @@ test('implementation and review briefs carry the acceptance table and the projec
     const implement = brief(cli('dispatch', '--dry-run'));
     assert.match(implement, /- AC1 · 运行 npm test，最后一行是 ok（要交的证据：命令输出）/);
     assert.match(implement, /- AC3 · 回执读起来像人写的（人验，你不用交证据）/);
+    assert.match(implement, /本地服务连接获准的测试依赖/);
     assert.match(implement, /\*\*项目说明书\*\*：仓库根目录的 `VERIFY\.md`/);
     assert.match(implement, /`## 怎么验证的` 按验收逐条写，每条一行，格式为 `- AC1：做了什么，看到什么，证据在哪`/);
     cli('record', 'implement', '--passed');
@@ -6547,6 +6605,8 @@ test('implementation and review briefs carry the acceptance table and the projec
     assert.match(review, /## 验收标准（逐条给结论）\n\n- 项目说明书：仓库根目录的 `VERIFY\.md`/);
     assert.match(review, /- AC2 · 报名页显示「报名成功」\n {2}- 要的证据：截图/);
     assert.match(review, /- AC3 · 回执读起来像人写的\n {2}- 人验，不用给结论。/);
+    assert.match(review, /不要求 Loop 重跑/);
+    assert.match(review, /不写库、不重放有副作用的请求/);
     assert.match(review, /"acceptance": \[\{"id":"AC1","result":"pass"/);
     assert.doesNotMatch(review, /"id":"AC3"/);
   } finally {
@@ -6572,7 +6632,7 @@ test('a review report must give a result for each criterion the reviewer checks'
   assert.match(parseReviewReport(reviewMarkdown('pass', [], []), undefined, { acceptanceIds: ids }).errors.join('\n'), /漏了 AC1 的结论/);
 });
 
-test('a criterion that failed or has no evidence blocks the package and comes first in the repair brief', () => {
+test('missing evidence blocks closure and asks the coordinator for evidence without a repair', () => {
   const { repoDir, ctx } = setupCtx([ACCEPTANCE_PACK]);
   const cli = (...args) => runCli(args, repoDir);
   const report = path.join(repoDir, 'review.md');
@@ -6581,12 +6641,12 @@ test('a criterion that failed or has no evidence blocks the package and comes fi
     cli('record', 'implement', '--passed');
     cli('record', 'verify', '--passed', '--allow-self-report');
     fs.writeFileSync(report, reviewMarkdown('pass', [], acceptanceResults(['pass', 'no_evidence'])));
-    assert.equal(cli('record', 'review', '--report', report, '--reviewer', 'reviewer-cli').outcome, 'repair_tier1');
+    assert.equal(cli('record', 'review', '--report', report, '--reviewer', 'reviewer-cli').outcome, 'evidence_incomplete');
     const pack = readJsonSafe(ctx.paths.statePath).packs.W;
-    assert.deepEqual(pack.pending_blocking_findings.map(({ title, locator }) => [title, locator]), [['AC2 没交证据', 'acceptance:AC2']]);
+    assert.equal(pack.tier1_repairs, 0);
     assert.deepEqual(pack.last_review.acceptance, acceptanceResults(['pass', 'no_evidence']));
-    const repair = fs.readFileSync(path.join(cli('dispatch', '--dry-run').run_dir, 'task.md'), 'utf8');
-    assert.match(repair, /## 要修的问题\n- \*\*\[HIGH\]\*\* AC2 没交证据/);
+    const pending = cli('next');
+    assert.deepEqual([pending.action, pending.missing], ['EVIDENCE_INCOMPLETE', ['AC2']]);
   } finally {
     fs.rmSync(repoDir, { recursive: true, force: true });
   }
@@ -6599,7 +6659,8 @@ test('the evidence pack has an acceptance table with the executor evidence, the 
   const note = path.join(repoDir, 'note.md');
   try {
     cli('next');
-    fs.writeFileSync(note, '## 原因\n加回执\n## 怎么解决的\n改了报名页\n## 怎么验证的\n- AC1：跑了 npm test，最后一行 ok 12\n- AC2：截图在 shots/ok.png\n');
+    fs.writeFileSync(note, '## 原因\n加回执\n## 怎么解决的\n改了报名页\n## 怎么验证的\n- AC1：跑了 npm test，最后一行 ok 12\n' +
+      '说明'.repeat(800) + '\n- AC2：截图在 shots/ok.png\n');
     cli('record', 'implement', '--passed', '--note-file', note);
     cli('record', 'verify', '--passed', '--allow-self-report');
     fs.writeFileSync(report, reviewMarkdown('pass', [], acceptanceResults([])));
@@ -6610,6 +6671,15 @@ test('the evidence pack has an acceptance table with the executor evidence, the 
     assert.match(section, /\| AC1 · 运行 npm test，最后一行是 ok \| 执行者交、审查员核对 \| 跑了 npm test，最后一行 ok 12 \| 通过：AC1 的证据 \| {2}\|/);
     assert.match(section, /\| AC2 · 报名页显示「报名成功」 \| 执行者交、审查员核对 \| 截图在 shots\/ok\.png \| 通过：AC2 的证据 \| {2}\|/);
     assert.match(section, /\| AC3 · 回执读起来像人写的 \| 你 \| 人验 \| 人验 \| {2}\|/);
+    const changed = readJsonSafe(ctx.paths.manifestPath);
+    changed.packs[0].acceptance_criteria[0] = 'AC1 · 并发报名只扣一次名额';
+    writeJsonAtomic(ctx.paths.manifestPath, changed);
+    cli('manifest-ack', '--reason', '补充并发条件');
+    assert.equal(cli('next').action, 'VERIFY');
+    cli('evidence');
+    const updated = fs.readFileSync(ctx.paths.evidenceMdPath, 'utf8').split('### 8. 验收对照表')[1];
+    assert.match(updated, /并发报名只扣一次名额/);
+    assert.doesNotMatch(updated, /通过：AC1|最后一行 ok 12/);
   } finally {
     fs.rmSync(repoDir, { recursive: true, force: true });
   }
@@ -6764,6 +6834,16 @@ test('practice scenarios for batch 2 stop where VERIFY.md says', () => {
   const brief = (result) => fs.readFileSync(path.join(result.run_dir, 'task.md'), 'utf8');
   try {
     practice('self-review', '--out', out('self'), '--run');
+    for (const [name, expected] of [['missing-evidence', 'EVIDENCE_INCOMPLETE'], ['verify-fail-no-card', 'CHECK_VERIFICATION']]) {
+      const dir = out('auto-' + name);
+      practice(name, '--out', dir);
+      runCli(['next'], dir);
+      runCli(['dispatch', '--dry-run'], dir);
+      const receipt = runCli(['run-pack', '--pack', 'P1'], dir);
+      assert.equal(receipt.action, expected, JSON.stringify(receipt));
+      assert.deepEqual(receipt.steps.map(step => step.stage), ['implement', 'verify']);
+      if (name === 'missing-evidence') assert.deepEqual(receipt.missing, ['AC2']);
+    }
     assert.match(practice('events', '--out', out('self'), '--types', 'review_report_invalid'), /审查报告无效|review_report_invalid/);
     assert.match(runCliText(['report'], out('self')), /\| P1 \| 审查中 \| 0 \| 一档审 0 次，二档审 0 次 \|/);
 
@@ -6777,7 +6857,7 @@ test('practice scenarios for batch 2 stop where VERIFY.md says', () => {
     assert.match(practice('review-missing-ac', '--out', out('miss'), '--run'), /漏了 AC3 的结论/);
 
     practice('missing-evidence', '--out', out('me'), '--run');
-    assert.match(brief(runCli(['dispatch', '--dry-run', '--repo', out('me')])), /## 要修的问题\n- \*\*\[HIGH\]\*\* AC2 没交证据/);
+    assert.match(runCli(['status', '--format', 'shell', '--repo', out('me')]).now.next_command, /record evidence --note-file/);
 
     practice('acceptance-in-review', '--out', out('end'), '--run', '--to-end');
     runCli(['evidence', '--repo', out('end')]);
@@ -6863,7 +6943,7 @@ test('review results come only from a report by a reviewer whose kind and model 
     assert.equal(readJsonSafe(ctx.paths.statePath).packs.W.review_rounds, 0);
     // Even with no blocking severities configured, a criterion without evidence blocks.
     const result = cli(...reviewArgs('pass', [], 'reviewer-cli', [{ id: 'AC1', result: 'no_evidence', note: '没交' }]));
-    assert.equal(result.outcome, 'repair_tier1');
+    assert.equal(result.outcome, 'evidence_incomplete');
     assert.equal(readJsonSafe(ctx.paths.statePath).packs.W.last_review.reviewer_model, 'reviewer-mock-model');
   } finally {
     fs.rmSync(repoDir, { recursive: true, force: true });

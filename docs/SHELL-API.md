@@ -2,6 +2,14 @@
 
 `grow-loop status --format shell` 输出一个 JSON 对象。`grow-loop status` 继续输出原有格式。读取状态和提交回答时，请沿用同一组 `--repo`、`--state-dir` 参数或工作区环境设置。总控在包停住时按问题和选项回填，再继续执行。[总控执行协议](../SKILL.md#coordinator-execution-protocol-mode-a)
 
+总控续接优先用 `grow-loop status --brief`。回执 `grow-loop.brief/1` 只有 `loop_status`、同一份 `now`、可选的 `dispatch` 和问题摘要（编号、类型、标题）。要展示问题或回填时再取完整壳接口，按原问题核对选项。已满足连续执行条件时 `now.next_command` 优先给出绑定当前包的 `run-pack`。命令只作提示，不能据此推断已经授权。
+
+后台命令交还控制时继续等原进程。回执丢失或宿主恢复后先读 `status --brief`，按已登记阶段继续。若有 `dispatch`，用 `run_id`、`stage` 对照原派单。只显示当前包最近一次外部派单，`started_at`、`finished_at` 是记录时间，`run_ms` 来自执行器，`since_finish_ms` 是结束到这次查询的间隔（可能包含后续工作），缺记录为 `null`。这些数值不能证明宿主何时收到回执或会唤醒总控。
+
+`DISPATCH_RUNNING` 等原命令。`DISPATCH_UNCONFIRMED` 表示在途进程已失联，或日志有派出记录却缺少后续处理记录。这两种情况都没有下一条派发命令。核对原进程、该次输出、事件记录和工作区，不能凭退出状态推定验收成功，也不能自动重派。确认需要重新执行后再沿用手动派单流程。
+
+精简回执遇到 `NEEDS_FILL` 或 `BLOCKED_DEPENDENCY`，先由总控用 `grow-loop next` 查看缺项或依赖，结合原资料判断能否自行补齐。缺少业务决定或授权时才询问用户。不要自动填答案、确认清单或跳过门禁。完整壳接口保留原有人工处理提示。
+
 ## 状态 `grow-loop.status/1`
 
 | 字段 | 类型 | 含义 |
@@ -33,7 +41,9 @@
 
 清单待确认时优先显示 `MANIFEST_CHANGED`。状态读取展示当前已登记的停点。运行 `next` 会执行开工检查，提交阶段还会检查 Git，因此下一条命令可能发现新的门禁。
 
-`next_command` 沿用 `next` 的建议。实现阶段先建议 `grow-loop dispatch --dry-run`，已有预演后建议正式 `grow-loop dispatch`。等待 `self` 时，实施成功后把完成说明写进文件，运行 `grow-loop record implement --passed --note-file <完成说明.md>`，自审完成后运行 `grow-loop record review --report <report.md>`。`grow-loop record commit --from-git` 在完成本地提交后登记。`NEEDS_FILL` 时先改清单，再运行建议的 `manifest-ack`。
+`next_command` 沿用 `next` 的建议。实现阶段先预演，标准外部执行器在任务书核对通过后优先用 `run-pack`，沿用原工作区和宿主。预演过期时重新预演。手动流程仍可逐步派单。等待 `self` 时，实施成功后把完成说明写进文件，运行 `grow-loop record implement --passed --note-file <完成说明.md>`。必须明确选择一个结果，误用 `--report` 不会消耗修复次数。审查交给独立审查员。`grow-loop record commit --from-git` 在完成本地提交后登记。`NEEDS_FILL` 时先改清单，再运行建议的 `manifest-ack`。
+
+审查仅缺证时，`next` 和 `run-pack` 返回 `EVIDENCE_INCOMPLETE`。`now.phase` 仍是 `REVIEW`，`waiting_for` 为 `coordinator`，`reason` 为 `EVIDENCE_INCOMPLETE`。总控按 `missing` 中的验收编号补齐可复核记录，每项一行，例如 `AC2：测试版本、操作、实测结果、日志位置`。运行 `grow-loop record evidence --note-file <证据.md>` 后按 `next` 继续。登记证据不代表通过审查。
 
 ### `packs[]`
 
@@ -103,10 +113,10 @@
 | `kind` | 选项和回填效果 |
 | --- | --- |
 | `AMBIGUITY` | 正文列出需回答的问题。`approve` 按回答开工（必填），`abort` 终止流程。 |
-| `EXTERNAL_EFFECT` | 正文列出有外部影响的操作。`approve` 授权列出的操作并继续，`abort` 终止。 |
+| `EXTERNAL_EFFECT` | 正文列出仍需授权的操作。`approve` 需要授权原话，`abort` 终止。操作清单变更后重新取题，旧授权只覆盖仍在清单中的原操作。 |
 | `BLAST_RADIUS_SPLIT` | `approve` 允许整包按高档执行，`abort` 终止，以便重新拆包。 |
 | `BUDGET_EXCEEDED` | 正文给出两档各修了几次，和最后一次没过的原话（测试命令和前几行报错，或审查挡住的问题）。`repair` 再修一轮：当前档再修一次，修完自动测试、自动送审；`commit` 允许进入本地提交阶段（原话必填，写进提交记录）；`abort` 终止。再修一轮之后还不过，会回来问人，不再自动修。 |
-| `REVIEW_CAP_REACHED` | 正文给出两档各审了几次、最后一版有没有审过、挡住的问题和位置。`repair` 再修一轮，修、测、审各一次，审查只看还没解决的问题和新带进来的问题；`commit` 允许进入本地提交阶段（原话必填，写进提交记录）；`abort` 终止。 |
+| `REVIEW_CAP_REACHED` | 仅缺证时可选 `recheck` 追加一次独立复核，或 `abort` 终止。其他情况按实际选项处理，`repair` 再修、测、审各一次，`commit` 允许进入本地提交阶段（原话必填，写进提交记录），`abort` 终止。 |
 | `INFRA_BLOCKED` | 正文给出两档各修了几次和工具原话；环境问题不扣修复次数。`retry` 用当前实例重试，`switch_instance:<标识>` 选择一个已配置的其他实例并重新执行，`abort` 终止。每个实例各有一个选项。 |
 | `EXECUTOR_BLOCKED` | 正文显示执行者没做完的原因（固定两行：卡在哪、需要人做什么；没写第二行时正文会提示）。`continue` 在扩范围或补好条件后让执行者接着写（原话必填，不扣修复次数），`retry` 用当前实例从头重新执行，`approve` 确认代码已写完并接受现有改动进入验证，`switch_instance:<标识>` 换一个已配置的实例重新实现，`abort` 终止。 |
 | `EXTERNAL_COMMIT` | 正文列出外部提交及其文件、冲突文件。`approve` 以当前 Git HEAD 为基线并回到原阶段（必填），`abort` 终止。 |

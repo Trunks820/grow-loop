@@ -4,7 +4,7 @@ import { getStatePaths, readEvents, readJsonSafe } from './state.mjs';
 import { summarizeLessons } from './lesson-cards.mjs';
 import { buildRedactor } from './redact.mjs';
 import { completionSections } from './task-builder.mjs';
-import { getPackDef, getTierReviews, passedByLabel, TIER_LABELS, tierKey } from './router.mjs';
+import { getTierReviews, passedByLabel, TIER_LABELS, tierKey } from './router.mjs';
 import { acceptanceEvidenceFromNote, packAcceptance } from './acceptance.mjs';
 import { packTimings } from './report.mjs';
 import { tokenSummary, usageRows } from './token-usage.mjs';
@@ -43,8 +43,32 @@ export function generateEvidencePack(ctx, outputPath) {
   const { stateDir, config, manifest, state } = ctx;
   const paths = getStatePaths(stateDir);
   const events = readEvents(paths.eventsPath);
-  const finalImplementations = new Map(events.filter(({ type }) => type === 'implement_completed')
-    .map((event) => [event.pack_id, event]));
+  const definitions = new Map(manifest.packs.map(def => [def.id, def]));
+  const finalImplementations = new Map();
+  const verifications = new Map();
+  const reviews = new Map();
+  const staleNotes = new Set();
+  // Read the ledger in order. A changed criterion invalidates the earlier
+  // verdict even if a later edit restores the original wording or ID.
+  for (const event of events) {
+    const id = event.pack_id;
+    if (event.type === 'manifest_changed') {
+      for (const affected of event.acceptance_invalidated ?? []) {
+        staleNotes.add(affected);
+        verifications.delete(affected);
+        reviews.delete(affected);
+      }
+    } else if (event.type === 'implement_completed') {
+      finalImplementations.set(id, event);
+      staleNotes.delete(id);
+      verifications.delete(id);
+      reviews.delete(id);
+    } else if (event.type === 'evidence_recorded') {
+      // A previous verdict cannot stand in for review of a later supplement.
+      reviews.delete(id);
+    } else if (event.type === 'verify_recorded') verifications.set(id, event);
+    else if (event.type === 'review_recorded') reviews.set(id, event);
+  }
   const versionsByRun = new Map(events.filter(({ type, executor_version }) => ['dispatch_started', 'dispatch_finished'].includes(type) && executor_version !== undefined)
     .map(({ pack_id, run_id, executor_version }) => [`${pack_id}/${run_id}`, executor_version]));
   const lessonBook = summarizeLessons(ctx, events);
@@ -120,7 +144,7 @@ export function generateEvidencePack(ctx, outputPath) {
     lines.push('|---|---|---|---|---|---|---|---|');
     for (const e of reviewEvents) {
       lines.push(
-        `| ${esc(e.ts)} | ${esc(e.pack_id)} | ${e.tier ? `${TIER_LABELS[tierKey(e.tier)]} ${e.tier_round}/${e.max_rounds}` : `${e.round}/${e.max_rounds}`} | \`${esc(e.reviewer)}\` | **${esc(e.verdict)}** | ${e.blocking_count} | ${e.non_blocking_count} | ${esc(e.summary)} |`
+        `| ${esc(e.ts)} | ${esc(e.pack_id)} | ${e.tier ? `${TIER_LABELS[tierKey(e.tier)]} ${e.tier_round}/${e.max_rounds}` : `${e.round}/${e.max_rounds}`} | \`${esc(e.reviewer)}\`${e.review_mode === 'same_tool' ? '（同工具只读复核）' : ''} | **${esc(e.verdict)}** | ${e.blocking_count} | ${e.non_blocking_count} | ${esc(e.summary)} |`
       );
     }
   }
@@ -292,9 +316,8 @@ export function generateEvidencePack(ctx, outputPath) {
       }
     }
     // Only a verification after the last implementation checks the work these notes describe.
-    const implementedAt = events.lastIndexOf(finalImplementations.get(id));
-    const verify = events.findLast((event, index) => index > implementedAt &&
-      event.type === 'verify_recorded' && event.pack_id === id);
+    if (staleNotes.has(id)) lines.push('- 上述说明对应变更前的验收标准。');
+    const verify = verifications.get(id);
     lines.push(`- loop 验证：${verify
       ? `${verify.passed ? 'PASS' : 'FAIL'} · ${verify.source === 'cli' ? 'CLI 实跑' : '自报'} · \`${esc(verify.command || '无记录')}\``
       : '这一轮还没验证'}`, '');
@@ -303,29 +326,31 @@ export function generateEvidencePack(ctx, outputPath) {
   // 8. Each criterion with the executor's evidence, the reviewer's result, and a column for the human.
   lines.push('### 8. 验收对照表');
   lines.push('');
-  lines.push('每条验收：执行者在「怎么验证的」里给的证据、最后一次审查员给的结论。「你确认」一栏留给你填。');
+  lines.push('逐项列出执行者的验证记录、总控补证及审查员结论。「你确认」一栏留给你填。');
   lines.push('');
   const resultLabels = { pass: '通过', fail: '没过', no_evidence: '没证据' };
   let acceptancePacks = 0;
   for (const id of state.pack_order) {
-    const acceptance = packAcceptance(getPackDef(manifest, id));
+    const acceptance = state.packs[id].committed_acceptance ?? packAcceptance(definitions.get(id));
     if (!acceptance.length) continue;
     acceptancePacks += 1;
-    const note = finalImplementations.get(id)?.completion_note;
-    const executorEvidence = acceptanceEvidenceFromNote(note?.verification, acceptance.map(({ id: criterion }) => criterion));
-    // Only a review of the last implementation judges the evidence beside it.
-    const implementedAt = events.lastIndexOf(finalImplementations.get(id));
-    const review = events.findLast((event, index) => index > implementedAt && event.type === 'review_recorded'
-      && event.pack_id === id && Array.isArray(event.acceptance));
+    const note = staleNotes.has(id) ? null : finalImplementations.get(id)?.completion_note;
+    const executorEvidence = note?.criterion_evidence
+      ? new Map(note.criterion_evidence.map(item => [item.id, item.text]))
+      : acceptanceEvidenceFromNote(note?.verification, acceptance.map(({ id: criterion }) => criterion));
+    const supplement = acceptanceEvidenceFromNote(state.packs[id].evidence_note, acceptance.map(c => c.id));
+    const review = reviews.get(id);
     const results = new Map((review?.acceptance ?? []).map((item) => [item.id, item]));
     lines.push(`#### ${esc(id)} · ${esc(state.packs[id].title)}`, '');
-    lines.push('| 验收 | 谁来验 | 执行者给的证据 | 审查员结论 | 你确认 |');
+    lines.push('| 验收 | 谁来验 | 验收证据 | 审查员结论 | 你确认 |');
     lines.push('|---|---|---|---|---|');
     for (const { id: criterion, text, checker } of acceptance) {
       const result = results.get(criterion);
       const reviewer = checker === 'human' ? '人验'
         : result ? `${resultLabels[result.result] ?? result.result}${result.evidence || result.note ? `：${result.evidence || result.note}` : ''}` : '这一版还没审';
-      const given = executorEvidence.get(criterion) ?? (checker === 'human' ? '人验' : '没写');
+      const extra = supplement.get(criterion);
+      const given = [executorEvidence.get(criterion), extra && '总控补证：' + extra].filter(Boolean).join(' / ')
+        || (checker === 'human' ? '人验' : staleNotes.has(id) ? '标准已变，待补证据' : '没写');
       lines.push(`| ${esc(`${criterion} · ${text}`)} | ${checker === 'human' ? '你' : '执行者交、审查员核对'} | ${esc(given)} | ${esc(reviewer)} |  |`);
     }
     lines.push('');
